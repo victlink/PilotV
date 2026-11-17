@@ -1,0 +1,388 @@
+/**
+ * Direct executor bridge — lets the composer pick an external CLI agent
+ * (opencode / workbuddy) as if it were a model, and run it WITHOUT any LLM
+ * call in the PilotDeck kernel.
+ *
+ * Wiring: a synthetic provider `local-executor` is registered in
+ * pilotdeck.yaml with models `opencode` and `workbuddy`. When
+ * createModelRuntime sees that provider, it delegates stream()/complete()
+ * here. The agent loop still runs, but it never talks to an LLM: it feeds
+ * the user's text to the CLI and receives a single assistant text message
+ * back (finishReason stop, no tool calls), so the turn ends naturally.
+ *
+ * Why here: ModelRuntime is the narrowest seam that both the streaming and
+ * non-streaming paths funnel through. Intercepting here keeps the agent
+ * loop, session store and artifact review loop untouched.
+ *
+ * Model policy (from executorRoutes.modelPolicy in pilotdeck.yaml, written
+ * by Settings > Work types):
+ *   - "pilotv" (default): pass --model with the PilotV-routed model mapped
+ *     to the CLI's native id.
+ *   - "default": do not pass --model, let the CLI use its own default.
+ * It also honours a per-route `model` for the selected work type, falling
+ * back to the global policy. This mirrors cli/executor-mcp.mjs semantics.
+ */
+
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { getWorkBuddyEffectiveModel, runWorkBuddyPrompt } from "./workbuddyDesktop.js";
+import type {
+  CanonicalModelEvent,
+  CanonicalModelRequest,
+  CanonicalModelResponse,
+} from "../protocol/canonical.js";
+
+const DIRECT_PROVIDER = "local-executor";
+
+const DEFAULT_BINS: Record<string, string> = {
+  opencode: "C:/Users/music/AppData/Local/Programs/ai.opencode.desktop/resources/opencode-cli.exe",
+  workbuddy: "C:/Program Files/WorkBuddy/resources/app.asar.unpacked/cli/bin/codebuddy",
+};
+
+// PilotV-side model id -> CLI native id. Kept in sync with executor-mcp.mjs.
+const MODEL_MAP: Record<string, Record<string, string>> = {
+  workbuddy: {
+    "MiniMax/MiniMax-M3.1-Flash": "minimax-m3.1-flash",
+    "oMlx/Qwen3.8-27B": "custom-local:Qwen3.8-27B",
+    "custom-local:MiniMax-M3.1-Flash": "custom-local:MiniMax-M3.1-Flash",
+    "minimax-m3.1-flash": "minimax-m3.1-flash",
+  },
+  opencode: {
+    "MiniMax/MiniMax-M3.1-Flash": "minimax-cn/MiniMax-M3.1-Flash",
+    "minimax-cn/MiniMax-M3.1-Flash": "minimax-cn/MiniMax-M3.1-Flash",
+    "oMlx/Qwen3.8-27B": "omlx/Qwen3.8-27B",
+    "omlx/Qwen3.8-27B": "omlx/Qwen3.8-27B",
+  },
+};
+
+export function isDirectExecutor(provider: string): boolean {
+  return provider === DIRECT_PROVIDER;
+}
+
+function resolveBin(kind: string, env: NodeJS.ProcessEnv): string {
+  const override = kind === "opencode" ? env.PILOTV_OPENCODE_BIN : env.PILOTV_WORKBUDDY_BIN;
+  return override || DEFAULT_BINS[kind] || "";
+}
+
+function mapModel(kind: string, pilotVModel?: string): string | undefined {
+  if (!pilotVModel) return undefined;
+  return (MODEL_MAP[kind] || {})[pilotVModel];
+}
+
+/** Minimal indentation reader for the executorRoutes block in pilotdeck.yaml. */
+function readExecutorRoutes(env: NodeJS.ProcessEnv): { modelPolicy?: string; routes: Array<{ tool?: string; match?: string[]; model?: string }> } {
+  const home = env.PILOTDECK_HOME || path.join(os.homedir(), ".pilotdeck");
+  const cfg = path.join(home, "pilotdeck.yaml");
+  const empty = { modelPolicy: undefined as string | undefined, routes: [] as Array<{ tool?: string; match?: string[]; model?: string }> };
+  if (!existsSync(cfg)) return empty;
+  try {
+    const lines = readFileSync(cfg, "utf8").split(/\r?\n/);
+    let inBlock = false;
+    let policy: string | undefined;
+    const routes: Array<{ tool?: string; match?: string[]; model?: string }> = [];
+    let current: { tool?: string; match?: string[]; model?: string } | null = null;
+    let parsingMatch = false;
+    const strip = (v: string) => v.trim().replace(/^["']|["']$/g, "");
+    for (const raw of lines) {
+      const line = raw.replace(/#.*$/, "").replace(/\s+$/, "");
+      if (!line.trim()) continue;
+      const indent = line.length - line.trimStart().length;
+      const trimmed = line.trim();
+      if (/^executorRoutes\s*:/.test(trimmed)) { inBlock = true; continue; }
+      if (!inBlock) continue;
+      if (indent === 0) break;
+      const itemLine = trimmed.match(/^-\s+(.*)$/);
+      if (itemLine) {
+        const inline = itemLine[1];
+        if (/^[A-Za-z_][\w-]*\s*:/.test(inline)) {
+          if (current) routes.push(current);
+          current = {};
+          parsingMatch = false;
+          const m = inline.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/);
+          if (m && m[1] === "match") {
+            const val = m[2].trim();
+            current.match = val.startsWith("[") ? val.replace(/^\[|\]$/g, "").split(",").map(strip).filter(Boolean) : [];
+            parsingMatch = !val;
+          } else if (m) (current as Record<string, unknown>)[m[1]] = strip(m[2]);
+        } else if (current && parsingMatch) {
+          current.match = current.match || [];
+          current.match.push(strip(inline));
+        }
+        continue;
+      }
+      if (parsingMatch && current && /^\s+-\s/.test(raw)) {
+        current.match = current.match || [];
+        current.match.push(strip(trimmed.replace(/^-\s*/, "")));
+        continue;
+      }
+      const field = trimmed.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/);
+      if (!field) { parsingMatch = false; continue; }
+      const key = field[1];
+      const value = field[2];
+      if (key === "modelPolicy") { policy = strip(value); parsingMatch = false; }
+      else if (key === "match") {
+        if (!current) current = {};
+        const val = value.trim();
+        current.match = val.startsWith("[") ? val.replace(/^\[|\]$/g, "").split(",").map(strip).filter(Boolean) : [];
+        parsingMatch = !val;
+      } else if (current && indent >= 4) {
+        (current as Record<string, unknown>)[key] = strip(value);
+        parsingMatch = false;
+      }
+    }
+    if (current) routes.push(current);
+    return { modelPolicy: policy, routes };
+  } catch {
+    return empty;
+  }
+}
+
+/** Read the global PilotV fallback model (router.scenarios.default). */
+function readPilotVModel(env: NodeJS.ProcessEnv): string | undefined {
+  const home = env.PILOTDECK_HOME || path.join(os.homedir(), ".pilotdeck");
+  const cfg = path.join(home, "pilotdeck.yaml");
+  if (!existsSync(cfg)) return undefined;
+  try {
+    const lines = readFileSync(cfg, "utf8").split(/\r?\n/);
+    let inRouter = false;
+    let inScenarios = false;
+    for (const raw of lines) {
+      const line = raw.replace(/#.*$/, "").replace(/\s+$/, "");
+      if (!line.trim()) continue;
+      const indent = line.length - line.trimStart().length;
+      if (/^router\s*:/.test(line.trim())) { inRouter = true; inScenarios = false; continue; }
+      if (inRouter && indent === 0 && !/^router\s*:/.test(line.trim())) break;
+      if (inRouter && /^scenarios\s*:/.test(line.trim())) { inScenarios = true; continue; }
+      if (inRouter && inScenarios) {
+        const m = line.trim().match(/^default\s*:\s*(.+)$/);
+        if (m) return m[1].trim().replace(/^["']|["']$/g, "");
+      }
+    }
+  } catch { /* ignore */ }
+  return undefined;
+}
+
+function pickWorkTypeModel(kind: string, prompt: string, env: NodeJS.ProcessEnv): string | undefined {
+  const cfg = readExecutorRoutes(env);
+  const text = String(prompt || "").toLowerCase();
+  let best: { tool?: string; model?: string } | null = null;
+  let bestScore = 0;
+  for (const route of cfg.routes) {
+    if (route.tool !== kind) continue;
+    let score = 0;
+    for (const kw of route.match || []) {
+      const k = String(kw || "").toLowerCase().trim();
+      if (!k) continue;
+      if (text.includes(k) || (/^[a-z0-9 ._-]+$/.test(k) && new RegExp(`(^|[^a-z0-9])${k}([^a-z0-9]|$)`, "i").test(text))) score += 1;
+    }
+    if (score > bestScore) { bestScore = score; best = route; }
+  }
+  // Per-route model wins; else global policy decides.
+  if (best?.model) return mapModel(kind, best.model) || best.model;
+  if (cfg.modelPolicy === "default") return undefined;
+  return mapModel(kind, readPilotVModel(env));
+}
+
+function lastUserText(request: CanonicalModelRequest): string {
+  for (let i = request.messages.length - 1; i >= 0; i -= 1) {
+    const msg = request.messages[i];
+    if (msg.role !== "user") continue;
+    const parts: string[] = [];
+    for (const block of msg.content) {
+      if ((block as { type?: string }).type === "text") parts.push(String((block as { text?: string }).text || ""));
+    }
+    const joined = parts.join("\n").trim();
+    if (joined) return joined;
+  }
+  return "";
+}
+
+function buildArgs(kind: string, prompt: string, model?: string): string[] {
+  if (kind === "opencode") {
+    const a = ["run", "--format", "json", "--auto"];
+    if (model) a.push("--model", model);
+    a.push(prompt);
+    return a;
+  }
+  const a = ["-p", "--output-format", "json", "-y"];
+  if (model) a.push("--model", model);
+  a.push(prompt);
+  return a;
+}
+
+/** Extract readable assistant text from a CLI's stdout (JSONL or plain). */
+export function extractText(stdout: string): string {
+  const raw = stdout.trim();
+  if (!raw) return "";
+  const chunks: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const obj = JSON.parse(t) as Record<string, unknown>;
+      // Only these keys carry assistant prose. Other keys (type, cost,
+      // modelID, sessionID, time, tokens...) are metadata and are skipped.
+      const TEXT_KEYS = new Set(["text", "content", "output", "result", "delta", "message", "part", "reasoningContent"]);
+      const SKIP_KEYS = new Set(["type", "error", "modelID", "providerID", "sessionID", "callID", "id", "time", "cost"]);
+      const collect = (value: unknown): void => {
+        if (typeof value === "string") { chunks.push(value); return; }
+        if (Array.isArray(value)) { value.forEach(collect); return; }
+        if (value && typeof value === "object") {
+          const r = value as Record<string, unknown>;
+          // Prefer explicit text keys in declaration order.
+          let descended = false;
+          for (const key of Object.keys(r)) {
+            if (SKIP_KEYS.has(key)) continue;
+            if (TEXT_KEYS.has(key) || typeof r[key] === "object") {
+              collect(r[key]);
+              descended = true;
+            }
+          }
+          if (!descended) return;
+        }
+      };
+      if (obj.type === "error" || obj.isError === true) {
+        chunks.push(String(obj.error ?? obj.message ?? t));
+        continue;
+      }
+      // If this event is a text delta, grab just its text; otherwise walk all
+      // non-metadata keys so nested assistant/message/content shapes work.
+      if (typeof obj.text === "string") chunks.push(obj.text);
+      else collect(obj);
+    } catch {
+      chunks.push(t);
+    }
+  }
+  return chunks.join("").trim();
+}
+
+/**
+ * Resolve a CLI binary into an executable + argv pair.
+ * On Windows, Node scripts that are shipped without an extension and carry a
+ * `#!/usr/bin/env node` shebang (e.g. WorkBuddy's `codebuddy`) cannot be
+ * launched by CreateProcess with shell:false — spawn() fails with ENOENT even
+ * though the file exists. Detect that case (no/win-non-exec extension) and run
+ * the script explicitly through the current node.exe instead. Real .exe/.cmd
+ * binaries (opencode) are spawned directly as before.
+ */
+function spawnSpec(bin: string, argv: string[]): { cmd: string; args: string[] } {
+  const ext = path.extname(bin).toLowerCase();
+  const winExecutable = [".exe", ".com", ".cmd", ".bat"].includes(ext);
+  if (process.platform === "win32" && !winExecutable) {
+    return { cmd: process.execPath, args: [bin.replace(/\//g, "\\"), ...argv] };
+  }
+  return { cmd: bin, args: argv };
+}
+
+async function runCli(bin: string, argv: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ stdout: string; stderr: string; code: number }> {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      const { cmd, args } = spawnSpec(bin, argv);
+      child = spawn(cmd, args, { cwd: env.PILOTV_EXECUTOR_CWD || undefined, env, windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      resolve({ stdout: "", stderr: String((error as Error)?.message || error), code: -1 });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    const cap = 2_000_000;
+    child.stdout.on("data", (c) => { if (stdout.length < cap) stdout += c.toString("utf8"); });
+    child.stderr.on("data", (c) => { if (stderr.length < cap) stderr += c.toString("utf8"); });
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.on("error", (error) => { clearTimeout(timer); resolve({ stdout, stderr: `${stderr}\n${error.message}`, code: -1 }); });
+    child.on("close", (exitCode) => { clearTimeout(timer); resolve({ stdout, stderr, code: exitCode ?? -1 }); });
+  });
+}
+
+/** Run the external CLI and return the assistant text plus a diagnostic tag. */
+export async function executeDirect(request: CanonicalModelRequest, env: NodeJS.ProcessEnv = process.env): Promise<{ text: string; model: string; error?: string }> {
+  const kind = request.model === "workbuddy" ? "workbuddy" : "opencode";
+  const prompt = lastUserText(request);
+  if (!prompt) return { text: "", model: kind, error: "No user message to send to the executor." };
+  const model = pickWorkTypeModel(kind, prompt, env);
+
+  // WorkBuddy first goes through the desktop app's already-authenticated CLI.
+  // A standalone CLI cannot decrypt the desktop login state, so running it
+  // directly would fail with "Authentication required"; the desktop runtime is
+  // already signed in and can serve the turn.
+  if (kind === "workbuddy") {
+    const desktop = await runWorkBuddyViaDesktop(prompt, model, env);
+    if (desktop) return desktop;
+  }
+
+  const bin = resolveBin(kind, env);
+  if (!bin || !existsSync(bin)) {
+    return { text: "", model: kind, error: `${kind} CLI not found at ${bin || "(unset)"}. Set PILOTV_${kind.toUpperCase()}_BIN.` };
+  }
+  const argv = buildArgs(kind, prompt, model);
+  const result = await runCli(bin, argv, env, 300_000);
+  const text = extractText(result.stdout);
+  if (result.code !== 0 || !text) {
+    const detail = [result.stderr, result.stdout].map((s) => s.trim()).filter(Boolean).join("\n").slice(0, 4000);
+    return { text: text || detail, model: model || "(executor default)", error: detail ? `CLI exit ${result.code}: ${detail}` : `CLI exit ${result.code} with no output` };
+  }
+  return { text, model: model || "(executor default)" };
+}
+
+/**
+ * Run a turn on the WorkBuddy desktop runtime.
+ *
+ * The turn goes over ACP into a dedicated session, so it never lands in the
+ * user's own conversation. The model is pinned per session, which is what
+ * actually makes the requested model take effect.
+ *
+ * The executor's own default model is used first; only when that fails do we
+ * retry with the PilotV-configured model.
+ *
+ * Returns null when no authenticated desktop session is available, so the
+ * caller can fall back to the standalone CLI.
+ */
+async function runWorkBuddyViaDesktop(
+  prompt: string,
+  model: string | undefined,
+  env: NodeJS.ProcessEnv,
+): Promise<{ text: string; model: string; error?: string } | null> {
+  const probe = await getWorkBuddyEffectiveModel(env);
+  if (!probe.modelId) return null; // no desktop runtime reachable
+
+  const first = await runWorkBuddyPrompt(prompt, { timeoutMs: 300_000 }, env);
+  if (!first.error && first.text) {
+    return { text: first.text, model: first.model || probe.modelId };
+  }
+
+  // Fallback: retry once with the PilotV-configured model.
+  if (model) {
+    const second = await runWorkBuddyPrompt(prompt, { timeoutMs: 300_000, modelId: model }, env);
+    if (!second.error && second.text) {
+      return { text: second.text, model: second.model || model };
+    }
+  }
+
+  return {
+    text: first.text,
+    model: model || probe.modelId,
+    error: `WorkBuddy desktop run failed: ${first.error || "no output"}`,
+  };
+}
+
+export async function* streamDirect(request: CanonicalModelRequest, env: NodeJS.ProcessEnv = process.env): AsyncGenerator<CanonicalModelEvent> {
+  yield { type: "request_started", provider: request.provider, model: request.model };
+  yield { type: "message_start", role: "assistant" };
+  const result = await executeDirect(request, env);
+  const text = result.error ? `[执行器错误] ${result.error}\n\n${result.text}` : result.text;
+  if (text) yield { type: "text_delta", text };
+  yield { type: "message_end", finishReason: "stop" };
+}
+
+export async function completeDirect(request: CanonicalModelRequest, env: NodeJS.ProcessEnv = process.env): Promise<CanonicalModelResponse> {
+  const result = await executeDirect(request, env);
+  const text = result.error ? `[执行器错误] ${result.error}\n\n${result.text}` : result.text;
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    finishReason: "stop",
+  };
+}
