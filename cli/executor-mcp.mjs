@@ -360,6 +360,20 @@ function spawnSpec(bin, argv) {
   return { cmd: bin, args: argv };
 }
 
+// WorkBuddy's bin/codebuddy shim defaults to require('../dist/codebuddy') (a
+// TUI bundle that isn't shipped); the desktop build only has
+// codebuddy-lite-wb.mjs. Pin the lite-wb route so the fallback CLI loads the
+// bundle that exists and reports the real problem ("Authentication required")
+// instead of a misleading MODULE_NOT_FOUND. The supported path is the desktop
+// ACP runtime; this only keeps the fallback diagnosable.
+function cliEnvFor(bin, env) {
+  const name = path.basename(bin).toLowerCase();
+  if (name === 'codebuddy' || name.startsWith('codebuddy')) {
+    return { ...env, CODEBUDDY_FORCE_LITE_WB_BUNDLE: '1' };
+  }
+  return env;
+}
+
 function runCli(bin, argv, { cwd, timeoutMs, env }) {
   return new Promise((resolve) => {
     let child;
@@ -367,7 +381,7 @@ function runCli(bin, argv, { cwd, timeoutMs, env }) {
       const { cmd, args } = spawnSpec(bin, argv);
       child = spawn(cmd, args, {
         cwd: cwd || undefined,
-        env,
+        env: cliEnvFor(bin, env),
         windowsHide: true,
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],

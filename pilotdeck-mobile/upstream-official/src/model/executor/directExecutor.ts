@@ -276,12 +276,32 @@ function spawnSpec(bin: string, argv: string[]): { cmd: string; args: string[] }
   return { cmd: bin, args: argv };
 }
 
+/**
+ * WorkBuddy's `bin/codebuddy` is an entry shim: without an explicit route it
+ * does `require('../dist/codebuddy')` (the TUI bundle), but the desktop app
+ * only ships `codebuddy-lite-wb.mjs` in dist/. That mismatch surfaces as
+ * `Cannot find module '../dist/codebuddy'`, which hides the real problem.
+ *
+ * Pin the lite-wb route so the shim loads the bundle that actually exists.
+ * A standalone CLI still cannot decrypt the desktop login state and will
+ * report "Authentication required" — that is expected; the working path is
+ * the desktop ACP runtime in runWorkBuddyViaDesktop(). This fallback only
+ * makes sure the failure is accurate and diagnosable.
+ */
+function cliEnvFor(bin: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const name = path.basename(bin).toLowerCase();
+  if (name === "codebuddy" || name.startsWith("codebuddy")) {
+    return { ...env, CODEBUDDY_FORCE_LITE_WB_BUNDLE: "1" };
+  }
+  return env;
+}
+
 async function runCli(bin: string, argv: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve) => {
     let child;
     try {
       const { cmd, args } = spawnSpec(bin, argv);
-      child = spawn(cmd, args, { cwd: env.PILOTV_EXECUTOR_CWD || undefined, env, windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+      child = spawn(cmd, args, { cwd: env.PILOTV_EXECUTOR_CWD || undefined, env: cliEnvFor(bin, env), windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"] });
     } catch (error) {
       resolve({ stdout: "", stderr: String((error as Error)?.message || error), code: -1 });
       return;
