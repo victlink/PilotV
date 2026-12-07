@@ -36,8 +36,15 @@ from aiohttp import web
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("ARTIFACTS_DATA_DIR") or os.path.join(HERE, ".artifacts-data")
 
-# 物化并发上限：截图 / 转码是 CPU 密集，别把 console 主进程打满
-MATER_WORKERS = int(os.environ.get("ARTIFACTS_MATERIALIZE_WORKERS", "2"))
+# 物化并发上限：截图 / 转码是 CPU 密集，别把 console 主进程打满。
+#
+# 2 个太少：一条 page 成果的截图最长要 45 秒（见 _shot_page 的超时），
+# 队列里排着几十条 page 时，用户打开成果台要等好几分钟。
+# 8 是实测下来既不压垮机器、又能把积压吃掉的速度。
+MATER_WORKERS = int(os.environ.get("ARTIFACTS_MATERIALIZE_WORKERS", "8"))
+
+# 单条成果物化的整体超时（秒）。超过就判失败、推状态、让 worker 换下一条。
+MATER_ITEM_TIMEOUT = float(os.environ.get("ARTIFACTS_MATERIALIZE_ITEM_TIMEOUT", "60"))
 
 _store = None
 _mat = None
@@ -217,9 +224,17 @@ class Materializer:
 
     def __init__(self, store):
         self.store = store
-        self.queue: asyncio.Queue = asyncio.Queue(maxsize=128)
+        # 队列不设上限：排队是「慢」，丢弃是「丢」。
+        # 原来 maxsize=128，队列一满 submit() 就把这条成果判死（queue full），
+        # 而 _fail() 的状态推进又不可靠 —— 结果是成果永远停在 pending，
+        # 缩略图是占位图，正文拿不到，看起来就像「成果丢了 / 只显示一部分」。
+        # 真实库上因此积压了 541 条（487 条三维），全是 queue full。
+        # 慢一点用户能等，丢一条用户只会觉得坏了。
+        self.queue: asyncio.Queue = asyncio.Queue()
         self._workers: list[asyncio.Task] = []
         self.failed = 0
+        # 队列满过多少次：这是「曾经丢过成果」的证据，不能只记在日志里。
+        self.overflow = 0
 
     async def start(self):
         loop = asyncio.get_running_loop()
@@ -233,12 +248,58 @@ class Materializer:
         self._workers = []
 
     def submit(self, artifact_id):
+        """登记一条待物化的成果。
+
+        队列满不再丢任务：无上限队列 + 非阻塞 put 永远不会 QueueFull，
+        这里保留 put_nowait 只是为了不让调用方（watcher / ingester 的定时循环）
+        被一个慢任务卡住。
+        """
         try:
             self.queue.put_nowait(artifact_id)
-        except asyncio.QueueFull:
-            # 队列满：骨架卡也别一直挂着，给占位图并放行
+        except asyncio.QueueFull:  # pragma: no cover - 队列无上限时不会走到
             self.failed += 1
+            self.overflow += 1
             self._fail(artifact_id, RuntimeError("materialize queue full"))
+
+    def requeue_pending(self) -> int:
+        """把库���仍停在 pending 的成果重新排队。返回排了多少条。
+
+        用途：启动自愈。pending 本来表示「等物化」，但物化失败时状态没被推出去
+        （历史缺陷，见 store.materialize_done），成果就永久停在这儿 ——
+        缩略图是占位图、正文拿不到，看起来像成果丢了。
+
+        只挑 status='pending' 的；已 ready 的不重复排（缩略图已经在了）。
+        三维排最后：三维的缩略图只是占位（真实渲染在浏览器里现做），
+        而图片／文档的缩略图是用户第一眼要看到的东西，先做它们。
+        """
+        try:
+            pendings = self.store.list(status="pending", limit=1000)
+        except Exception as exc:
+            print(f"[artifacts] 读取 pending 失败: {exc}", flush=True)
+            return 0
+
+        # 三维排最后：它的缩略图是占位图，价值最低；而图片／图纸／文档
+        # 的缩略图是用户第一眼要看的，必须先出来。
+        def priority(art: dict) -> int:
+            kind = art.get("kind") or ""
+            if kind == "model3d":
+                return 2
+            if kind in ("image", "drawing", "doc", "page"):
+                return 0
+            return 1
+
+        pendings.sort(key=priority)
+        count = 0
+        for art in pendings:
+            aid = art.get("id")
+            if not aid:
+                continue
+            try:
+                self.queue.put_nowait(aid)
+                count += 1
+            except Exception:
+                continue
+        return count
 
     async def _worker(self, idx):
         while True:
@@ -247,7 +308,16 @@ class Materializer:
                 art = self.store.get(artifact_id, with_annotations=False)
                 if not art or art["status"] == "rejected":
                     continue
-                await self._render(art)
+                # 单条物化的整体超时：不让一条卡死的成果占住一个 worker。
+                #
+                # 截图本身有 45 秒超时（_shot_page），PDF 探测有 30 秒
+                # （_probe_pdf），再叠加别的慢路径，一条完全可能把 worker
+                # 占上几分钟。队列堵着的时候，用户等的就是这几条。
+                try:
+                    await asyncio.wait_for(self._render(art), timeout=MATER_ITEM_TIMEOUT)
+                except asyncio.TimeoutError:
+                    self.failed += 1
+                    self._fail(artifact_id, TimeoutError(f"物化超时（>{MATER_ITEM_TIMEOUT:.0f}s）"))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # 兜底：任何渲染异常都必须把卡片推出 pending
@@ -260,18 +330,30 @@ class Materializer:
                 self.queue.task_done()
 
     def _fail(self, artifact_id, exc):
-        """物化失败也要有图（占位图）+ ready：卡在 pending 的骨架最伤体感。"""
+        """物化失败也要有图（占位图）+ ready：卡在 pending 的骨架最伤体感。
+
+        这一步必须把成果推出 pending —— 它是「物化失败」这条路径上唯一
+        推进状态的机会。之前它被 store.materialize_done 里的
+        「有 error 就不推进状态」吃掉了，于是失败一次就永久挂着。
+        """
         thumb = os.path.join(DATA_DIR, "thumbs", f"{artifact_id}.svg")
         if not _thumb_file(artifact_id):
             try:
                 self._placeholder(thumb, "!", "物化失败", str(exc)[:40])
             except Exception:
-                return
+                # 连占位图都写不出来也要把状态推掉，不能让成果装死。
+                pass
         try:
-            self.store.materialize_done(artifact_id, thumb_path=thumb,
+            self.store.materialize_done(artifact_id, thumb_path=thumb if _thumb_file(artifact_id) else None,
                                         error=f"{type(exc).__name__}: {exc}", status="ready")
-        except Exception:
-            pass
+        except Exception as inner:
+            # 最后一道兜底：直接改库把状态推掉。宁可留下一个不带缩略图的
+            # ready，也不要留下一条永远 pending 的成果。
+            print(f"[artifacts] 物化失败后推进状态也失败 {artifact_id}: {inner}", flush=True)
+            try:
+                self.store.force_status(artifact_id, "ready", note="materialize_failed")
+            except Exception:
+                pass
 
     async def _render(self, art):
         art_id = art["id"]
@@ -3271,6 +3353,22 @@ def mount(app, console_root=None):
     async def _startup(a):
         if _mat is not None:
             await _mat.start()
+            # 启动自愈：把历史上卡在 pending 的成果重新排队。
+            #
+            # 为什么必须有这一步：pending 是个「等物化」的状态，但物化可能
+            # 失败（转换器缺失、进程被杀、队列曾被打满）。失败的那次没有把
+            # 状态推出去（见 store.materialize_done 的历史缺陷），于是成果
+            # 永远停在 pending —— 缩略图是占位图、正文也拿不到。
+            # 本机实测积压 541 条（487 条三维），全部来自 queue full。
+            #
+            # 重启一次就能救回来，所以每次启动都做一次自愈；已经物化过的
+            # 不会重复排（只挑 status=pending 的）。
+            try:
+                requeued = _mat.requeue_pending()
+                if requeued:
+                    print(f"[artifacts] 启动自愈：重新排队 {requeued} 条 pending 成果", flush=True)
+            except Exception as exc:
+                print(f"[artifacts] 启动自愈失败（忽略）: {exc}", flush=True)
         _orch = a.get("artifacts_room_orchestrator")
         if _orch is not None:
             try:

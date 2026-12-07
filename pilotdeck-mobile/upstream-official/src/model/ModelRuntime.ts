@@ -10,6 +10,7 @@ import { ModelRequestError } from "./protocol/errors.js";
 import type { MultimodalConstraints } from "./protocol/multimodal.js";
 import { normalizeProviderBaseUrl } from "./normalizeProviderBaseUrl.js";
 import { complete, streamModel, type ModelRuntimeOptions } from "./streaming/streamModel.js";
+import { completeDirect, isDirectExecutor, streamDirect } from "./executor/directExecutor.js";
 
 export interface ModelRuntime {
   stream(request: CanonicalModelRequest, options?: ModelRuntimeOptions): AsyncIterable<CanonicalModelEvent>;
@@ -46,8 +47,16 @@ export function createModelRuntime(
     requestContext: { ...options.requestContext, ...callOptions?.requestContext },
   });
   return {
-    stream: (request, callOptions) => streamModel(request, config, mergeOptions(callOptions)),
-    complete: (request, callOptions) => complete(request, config, mergeOptions(callOptions)),
+    // Local executor providers bypass the LLM kernel entirely: the request is
+    // handed to an external CLI and its output is surfaced as a plain assistant
+    // text message. No provider URL/API key is involved (placeholder config only
+    // exists so listModelCatalog/validation can offer these as model choices).
+    stream: (request, callOptions) => isDirectExecutor(request.provider)
+      ? streamDirect(request)
+      : streamModel(request, config, mergeOptions(callOptions)),
+    complete: (request, callOptions) => isDirectExecutor(request.provider)
+      ? completeDirect(request)
+      : complete(request, config, mergeOptions(callOptions)),
     getCapabilities: (providerId, modelId) => getModel(providerId, modelId).capabilities,
     getMultimodal: (providerId, modelId) => getModel(providerId, modelId).multimodal,
     getProviderProtocol: (providerId) => config.providers[providerId]?.protocol,

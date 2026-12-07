@@ -165,6 +165,42 @@ python3 scripts/artifacts_cli.py import out/ --agent opencode --dry-run
 
 通知（`artifacts_notify.py`）默认全关：`ARTIFACTS_NOTIFY_WEBHOOK`（飞书/Lark 自定义机器人）、`ARTIFACTS_NOTIFY_SECRET`、`ARTIFACTS_NOTIFY_EVENTS`、`ARTIFACTS_NOTIFY_AGENTS`、`ARTIFACTS_NOTIFY_BASE_URL`。推送永不阻塞请求，失败不影响发布。
 
+## 敏感信息（Bitwarden / bw）
+
+PilotV 里 **agent 默认的敏感信息记录/读取通道是 Bitwarden 保险库**，通过 `bw` CLI 访问，
+再以 stdio MCP 暴露给会话。密码、API key、token 一律存这里，不写进仓库文件、`.env` 或聊天。
+
+| 部件 | 位置 |
+|---|---|
+| bw CLI | `%USERPROFILE%\.pilotv-tools`（npm `@bitwarden/cli`，不依赖系统 PATH 的 node） |
+| MCP 服务 | `cli/secrets-mcp.mjs`，注册在 `~/.pilotdeck/mcp.json` 的 `mcpServers.secrets` |
+| agent 规范 | `~/.pilotdeck/skills/secrets/SKILL.md`（源码 `cli/secrets-skill/SKILL.md`） |
+| 会话密钥 | `~/.pilotdeck/secrets/bw-session`（仅当前用户可读，过期后需重新 unlock） |
+
+装一次（已经装过会覆盖成同一版本）：
+
+```bash
+npm install -g @bitwarden/cli --prefix "%USERPROFILE%\.pilotv-tools"
+node cli/pilotv.mjs secrets setup --server https://<你的 Vaultwarden>
+node cli/pilotv.mjs secrets login          # 会提示邮箱 + 主密码
+node cli/pilotv.mjs secrets unlock         # 会话写入 ~/.pilotdeck/secrets/bw-session
+node cli/secrets-verify.mjs                # 用 PilotV 自己的 McpClient 真握手、真调 secret_status
+```
+
+日常读写走 `pilotv secrets`（`status / list / get / set / delete / sync`）；
+`set` 推荐 `--stdin`，值不进 shell 历史也不进 `ps`。
+
+会话里 agent 看到的是 6 个工具：`secret_status`、`secret_list`、`secret_get`、`secret_set`、
+`secret_sync`、`secret_run`。**优先 `secret_run`** —— 密文只进子进程环境变量，stdout/stderr
+里出现的密文会被替换成 `***`；`secret_get` 才把明文交给模型。
+
+安全边界：
+
+- **主密码只进 bw 自己的交互提示**。MCP 不接受会话密钥/主密码参数，登录与解锁永远由人在终端完成。
+- **写条目走 stdin**：`bw create/edit item` 的 base64 JSON 不放进 argv，避免被 `ps` 看到。
+- **MCP 不可用 ≠ 可以先写进文件**：技能里明确要求让用户修好 bw，或由用户自己把值放进环境变量。
+- 这里读的是**当前 bw 账号**的保险库；不是团队共享库，也不会自动导出（`bw export` 天然含全部密文，禁止落仓）。
+
 ## 部署
 
 | 脚本 | 干什么 |

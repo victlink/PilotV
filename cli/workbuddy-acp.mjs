@@ -124,6 +124,72 @@ let cachedAt = 0;
 const RUNTIME_TTL_MS = 20000;
 
 /**
+ * WorkBuddy 5.11.x keeps the signed-in CLI gateway inside the desktop process
+ * (in-main daemon / prewarm pool) instead of registering it with the sidecar's
+ * `session.list`. When that list is empty the old discovery returned nothing
+ * and the executor fell back to a standalone CLI, which cannot decrypt the
+ * desktop login and prints "Authentication required".
+ *
+ * Discover those in-process gateways from the credentials the desktop app
+ * exports to its children, and from an optional published snapshot for
+ * gateways started outside this process tree.
+ */
+async function discoverDirectGateways(env) {
+  const password = env.CODEBUDDY_GATEWAY_PASSWORD || env.WORKBUDDY_GATEWAY_PASSWORD || '';
+  const candidates = [];
+  const addFromUrl = (value) => {
+    if (!value) return;
+    try {
+      const u = new URL(value);
+      if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+        candidates.push({ endpoint: `http://127.0.0.1:${u.port || 80}`, password });
+      }
+    } catch { /* malformed url - ignore */ }
+  };
+
+  if (password) {
+    addFromUrl(env.CODEBUDDY_GATEWAY_URL || env.WORKBUDDY_GATEWAY_URL || '');
+    addFromUrl(env.CODEBUDDY_SERVICE_PROXY_URL || '');
+  }
+
+  const cfgDir = env.PILOTDECK_HOME || path.join(os.homedir(), '.pilotdeck');
+  const snapshot = path.join(cfgDir, 'workbuddy-gateway.json');
+  if (fs.existsSync(snapshot)) {
+    try {
+      const info = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
+      const pw = info.password || password;
+      if (info.endpoint && pw) {
+        candidates.push({ endpoint: String(info.endpoint).replace(/\/$/, ''), password: pw });
+      }
+    } catch { /* stale or malformed snapshot - ignore */ }
+  }
+
+  const found = [];
+  const seen = new Set();
+  for (const c of candidates) {
+    if (!c.endpoint || !c.password || seen.has(c.endpoint)) continue;
+    seen.add(c.endpoint);
+    try {
+      const res = await fetch(`${c.endpoint}/api/v1/auth/status`, {
+        headers: { Authorization: `Bearer ${c.password}` },
+        signal: AbortSignal.timeout(4000),
+      });
+      const body = await res.json();
+      if (!body?.authenticated) continue;
+      found.push({
+        endpoint: c.endpoint,
+        password: c.password,
+        sessionId: '(in-process)',
+        pid: 0,
+        busy: false,
+        writerOccupied: false,
+      });
+    } catch { /* gateway went away - ignore */ }
+  }
+  return found;
+}
+
+/**
  * Discover running WorkBuddy CLI gateways owned by the desktop app.
  * Returns an array ordered by preference: sessions whose ACP writer is free
  * come first, so we never fight the desktop app for a session.
@@ -131,19 +197,26 @@ const RUNTIME_TTL_MS = 20000;
 export async function discoverWorkBuddyRuntimes(env = process.env) {
   if (cachedRuntime && Date.now() - cachedAt < RUNTIME_TTL_MS) return cachedRuntime;
 
+  const direct = await discoverDirectGateways(env);
+  const finish = (runtimes) => {
+    cachedRuntime = runtimes;
+    cachedAt = Date.now();
+    return runtimes;
+  };
+
   const pidFile = readPidFile(env);
-  if (!pidFile) return [];
+  if (!pidFile) return finish(direct);
   const pipe = controlPipePath(env, pidFile.controlPipeUuid);
 
   let sessions;
   try {
     sessions = await sidecarRpc(pipe, 'session.list', undefined, 10000);
   } catch {
-    return [];
+    return finish(direct);
   }
-  if (!Array.isArray(sessions) || sessions.length === 0) return [];
 
-  const found = [];
+  const found = direct.slice();
+  if (!Array.isArray(sessions)) return finish(found);
   for (const session of sessions) {
     const base = String(session.acpEndpoint || '').replace(/\/api\/v1\/acp\/?$/, '');
     if (!base) continue;

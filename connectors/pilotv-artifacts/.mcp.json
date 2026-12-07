@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "pilotv-artifacts": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${CODEBUDDY_PLUGIN_ROOT}/server/mcp-stdio.mjs"
+      ],
+      "cwd": "${CODEBUDDY_PLUGIN_ROOT}",
+      "env": {
+        "PILOTV_ARTIFACTS_DATA": "${CODEBUDDY_PLUGIN_DATA}",
+        "NODE_NO_WARNINGS": "1"
+      }
+    }
+  }
+}

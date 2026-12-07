@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#4C8DFF"/>
+      <stop offset="1" stop-color="#2450C8"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <!-- 成果台：堆叠的成果卡片 -->
+  <rect x="13" y="17" width="26" height="20" rx="3" fill="#FFFFFF" opacity="0.45"/>
+  <rect x="19" y="24" width="26" height="20" rx="3" fill="#FFFFFF" opacity="0.72"/>
+  <rect x="25" y="31" width="26" height="20" rx="3" fill="#FFFFFF"/>
+  <!-- 批注标记 -->
+  <circle cx="43" cy="20" r="7" fill="#FFB020" stroke="#2450C8" stroke-width="2"/>
+  <path d="M40.6 17.4h4.8M40.6 20.6h3.2" stroke="#7A4A00" stroke-width="1.6" stroke-linecap="round"/>
+</svg>

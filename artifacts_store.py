@@ -984,11 +984,25 @@ class ArtifactStore:
         self._audit("artifact.materialized", artifact_id, "system",
                     {"thumb": bool(thumb_path), "error": error})
         art = self.get(artifact_id, with_annotations=False)
-        if error is None and status:
+        # 状态推进必须与「有没有出错」无关。
+        #
+        # 原来这里是 `if error is None and status:` —— 物化失败时状态就永远不推进，
+        # 成果永久停在 pending：缩略图是占位图、正文拿不到，看起来就像成果丢了。
+        # 真实库上因此积压了 541 条（全是 queue full 触发的 _fail）。
+        #
+        # 失败也要推进到 ready：骨架卡最伤体感，而「物化失败」这个事实已经
+        # 写在 meta.materialize_error 里了，页面据此提示用户，不该靠状态挂着。
+        if status:
             try:
-                art = self.set_status(artifact_id, status, actor="system", note="materialized")
+                art = self.set_status(artifact_id, status, actor="system",
+                                      note="materialized" if error is None else "materialize_failed")
             except ValueError:
-                pass
+                # 状态机不允许这个流转（已被人改成别的状态）时不要掩盖它：
+                # 记一笔，别让这条成果继续挂在 pending 上装死。
+                try:
+                    self.merge_meta(artifact_id, {"materialize_error": str(error)[:300]})
+                except Exception:
+                    pass
         self.bus.publish("artifact.ready", {"artifact": art, "error": error})
         return art
 
@@ -1079,6 +1093,36 @@ class ArtifactStore:
             self._db.execute("UPDATE artifacts SET meta_json=? WHERE id=?",
                              (json.dumps(meta, ensure_ascii=False), artifact_id))
         return True
+
+    def force_status(self, artifact_id: str, status: str, actor=None, note="") -> dict:
+        """绕开状态机直接改状态（只给「不能一直挂着」的最后兜底用）。
+
+        正常流转走 set_status：它会校验合法性并记账。这里是给
+        「物化失败后连 set_status 都失败」兜底的 —— 宁可状态跳得不合规，
+        也不能让一条成果永远停在 pending 装死。
+
+        谁改了状态一定要留痕：这是绕过了状态机，必须能在审计里看见。
+        """
+        if status not in STATUSES:
+            raise ValueError(f"未知 status: {status}")
+        now = now_iso()
+        with self._lock:
+            row = self._db.execute("SELECT status FROM artifacts WHERE id=?",
+                                   (artifact_id,)).fetchone()
+            if not row:
+                raise KeyError(artifact_id)
+            old = row["status"]
+            if old == status:
+                return self.get(artifact_id, with_annotations=False)
+            self._db.execute("UPDATE artifacts SET status=?, updated_at=? WHERE id=?",
+                             (status, now, artifact_id))
+            self._db.commit()
+        self._audit("artifact.status", artifact_id, actor or "system",
+                    {"from": old, "to": status, "note": note, "forced": True})
+        art = self.get(artifact_id, with_annotations=False)
+        self.bus.publish("artifact.status",
+                         {"artifact_id": artifact_id, "from": old, "to": status, "note": note})
+        return art
 
     def stored_path_of(self, artifact_id: str) -> str:
         """落盘文件绝对路径（没有文件则空串）。"""

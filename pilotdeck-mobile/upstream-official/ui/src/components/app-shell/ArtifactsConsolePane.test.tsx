@@ -230,7 +230,7 @@ describe('按文件类型筛选', () => {
     expect(within(screen.getByRole('group', { name: '成果操作' })).getByText('2 / 2（共 3）')).toBeTruthy();
   });
 
-  it('记住上次选的类型', async () => {
+  it('重新打开回到「全部类型」，不把上次的筛选带出来', async () => {
     loadSessionArtifacts.mockResolvedValue(mixed());
 
     const first = render(<ArtifactsConsolePane sessionId="session-1" />);
@@ -240,11 +240,13 @@ describe('按文件类型筛选', () => {
 
     render(<ArtifactsConsolePane sessionId="session-1" />);
     const reopened = await screen.findByLabelText('按类型筛选') as HTMLSelectElement;
-    expect(reopened.value).toBe('video');
-    expect(optionTexts('选择成果')).toEqual(['1. 演示视频']);
+    // 打开就该看到全部成果：记住筛选会让别的类型看起来像丢了。
+    expect(reopened.value).toBe('');
+    expect(optionTexts('选择成果').length).toBeGreaterThan(1);
   });
 
-  it('记住的类型在这个会话没有对应成果时退回全部，不给一块空白画面', async () => {
+  it('老版本留在 localStorage 的类型筛选不再生效，打开就是全部', async () => {
+    // 升级前用户可能把类型筛成了「视频」，升级后不能继续被这个旧值卡住。
     window.localStorage.setItem('pdconsole.artifacttype.v1', 'video');
     loadSessionArtifacts.mockResolvedValue([artifact('a1', '封面图'), doc('a2', '说明文档')]);
 
@@ -323,8 +325,8 @@ describe('成果范围', () => {
     await waitFor(() => expect(scopeOptions()).toEqual(['当前会话（0）', '本项目（2）', '全部对话（2）']));
   });
 
-  it('同一秒发了好几份时，会话视图只留最后一份，跨会话一份都不少', async () => {
-    // 一秒之内连发三份：会话内看是「一轮」，跨会话看是三份真成果。
+  it('同一秒发了不同文件时，会话视图也一份不少', async () => {
+    // 一秒之内连发三份不同文件：它们是并列成果，不能按秒折叠掉。
     const batch = [
       { id: 'b1', title: 'logo.svg', ts: '2026-10-01T00:00:00Z' },
       { id: 'b2', title: 'logo-dark.svg', ts: '2026-10-01T00:00:00Z' },
@@ -337,11 +339,11 @@ describe('成果范围', () => {
 
     render(<ArtifactsConsolePane sessionId="session-1" projectName="project-1" />);
 
-    // 当前会话的数字按折叠后的条数写，和会话视图看到的对得上。
-    await waitFor(() => expect(scopeOptions()).toEqual(['当前会话（2）', '本项目（3）', '全部对话（3）']));
+    // 不同文件不该被同一秒的分组吃掉：三个范围都应是三份。
+    await waitFor(() => expect(scopeOptions()).toEqual(['当前会话（3）', '本项目（3）', '全部对话（3）']));
     const picker = await screen.findByLabelText('选择成果');
     expect(within(picker).getAllByRole('option').map(option => option.textContent))
-      .toEqual(['1. logo.svg', '2. preview.html']);
+      .toEqual(['1. logo.svg', '2. logo-dark.svg', '3. preview.html']);
 
     // 切到本项目：三份都在，数字和列表长度一样。
     fireEvent.change(screen.getByLabelText('成果范围'), { target: { value: 'project' } });

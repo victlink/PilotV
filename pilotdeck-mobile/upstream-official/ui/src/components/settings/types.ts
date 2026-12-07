@@ -5,6 +5,7 @@ export type SettingsMenuKey =
   | 'usage'
   | 'agent'
   | 'agentRoute'
+  | 'workTypeRoute'
   | 'agentMemory'
   | 'agentResident'
   | 'agentSearch'

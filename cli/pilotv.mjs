@@ -26,6 +26,9 @@ const USAGE = `pilotv —— PilotV 统一入口
   pilotv setup [--apply]                本机从 clone 到可用还缺什么（默认只出计划）
                                           --apply 只代跑幂等且不需要提权的几步（清单/插件/体检）
                                           --no-ssh 只按端口探测；--dev-dir 远端开发目录
+  pilotv secrets <子命令>                敏感信息默认通道（Bitwarden CLI）
+                                          status / login / unlock / lock / list / get / set / delete / sync / setup
+                                          详见 pilotv secrets --help
   pilotv --help                          
 
 退出码：0 = 没有失败项（提醒不算失败）；1 = 有失败项；2 = 命令用法不对。
@@ -52,6 +55,12 @@ function parseArgs(argv) {
 
 export async function main(argv = process.argv.slice(2)) {
   const { command, options } = parseArgs(argv);
+  // 子命令的 --help 归子命令自己解释：顶层 usage 里没有 secret_* 的字段说明。
+  if (command === 'secrets' && options.help) {
+    const { SECRETS_USAGE } = await import('./secrets-command.mjs');
+    process.stdout.write(SECRETS_USAGE);
+    return 0;
+  }
   if (!command || options.help || command === '--help' || command === '-h') {
     process.stdout.write(USAGE);
     return command ? 0 : 2;
@@ -106,6 +115,11 @@ export async function main(argv = process.argv.slice(2)) {
     if (options.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     else process.stdout.write(`${result.summary}\n`);
     return result.exitCode ?? (result.ok ? 0 : 1);
+  }
+
+  if (command === 'secrets') {
+    const { runSecrets } = await import('./secrets-command.mjs');
+    return runSecrets(options);
   }
 
   process.stderr.write(`pilotv: 不认识的操作 "${command}"\n\n${USAGE}`);

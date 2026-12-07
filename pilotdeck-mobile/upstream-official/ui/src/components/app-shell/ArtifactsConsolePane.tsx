@@ -30,12 +30,28 @@ function notePosition(notes: Annotation[]): number {
   return seqs.length ? Math.max(...seqs) + 1 : 1;
 }
 
-/** 类型筛选的选择记在这里：成果一多，每次进来都要重挑一遍是白费事。 */
+/**
+ * 类型筛选的初始值：**永远是「全部」**。
+ *
+ * 早先这里从 localStorage 恢复上次选的类型，理由是「成果一多，每次进来都要
+ * 重挑一遍是白费事」。但真实反馈是相反的：用户点过一次「三维模型」之后，
+ * 以后每次打开成果台都只看得到三维模型 —— 图纸、图片、文档明明都在库里，
+ * 界面上就是不出现，用户以为成果丢了。
+ *
+ * 筛选是随手的临时动作，不该变成会跨会话生效的持久设定。所以：
+ *   - 打开就是全部；
+ *   - 当次选了照常筛，关掉重开回到全部。
+ *
+ * 旧版本留下的 'pdconsole.artifacttype.v1' 不再读取，等于自动帮老用户解卡。
+ */
 const TYPE_FILTER_KEY = 'pdconsole.artifacttype.v1';
 
 function readStoredType(): string {
-  try { return typeof window === 'undefined' ? '' : (window.localStorage.getItem(TYPE_FILTER_KEY) || ''); }
-  catch { return ''; }   // 隐私模式下不让读就算了，只是这次不记住
+  // 仍清掉旧值：不读它，但也别让它在 localStorage 里留着误导以后的人。
+  try {
+    if (typeof window !== 'undefined') window.localStorage.removeItem(TYPE_FILTER_KEY);
+  } catch { /* 隐私模式下不让动就算了 */ }
+  return '';
 }
 
 async function readJson(response: Response, what: string): Promise<any> {
@@ -176,10 +192,8 @@ function SessionArtifacts({
     return map;
   }, [scopedItems]);
 
-  useEffect(() => {
-    try { if (typeof window !== 'undefined') window.localStorage.setItem(TYPE_FILTER_KEY, typeFilter); }
-    catch { /* 存不进去就算了，这次照样筛 */ }
-  }, [typeFilter]);
+  // 刻意不持久化类型筛选：记住它会让用户下次打开只看到某一类成果，
+  // 看起来就像别的成果全丢了。筛选只在本次页面生命周期内生效。
 
   // 刷新后列表可能变短（新一轮的中间过程被收起来了），别停在空位上。
   useEffect(() => {

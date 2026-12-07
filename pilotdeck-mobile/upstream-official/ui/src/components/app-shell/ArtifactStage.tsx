@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { SlidersHorizontal } from 'lucide-react';
-import { artifactModelSourceUrl, artifactRawUrl, isCadArtifact, isEditableDocument, isOversizedEditableDocument, isUnconvertible3d, mediaType, type Artifact } from './artifactsMedia';
+import { artifactModelSourceUrl, artifactRawUrl, artifactAvailability, isCadArtifact, isEditableDocument, isOversizedEditableDocument, isUnconvertible3d, mediaType, type Artifact } from './artifactsMedia';
 import {
   annotationPart,
   annotationRect,
@@ -167,6 +167,16 @@ export default function ArtifactStage({
   const [toolsOpen, setToolsOpen] = useState(true);
   // 三维自动旋转：讲解一个装配体时手不动也能看清各面，比反复拖拽省事。
   const [autoRotate, setAutoRotate] = useState(false);
+
+  // 这份成果现在能不能显示内容，以及不能的话为什么。
+  //
+  // 以前这里没有这一步：所有类型都直接进各自的渲染分支，于是「库里没有
+  // 文件内容」的空壳记录也去渲染一张图 —— 浏览器拿到 404，图裂开，
+  // 用户看到的是一块白板（或「暂时无法预览」），像是成果台坏了。
+  // 服务端其实早就把 displayable / displayable_reason 算好了，前端没用。
+  const availability = artifactAvailability(artifact);
+  // 没有内容可显示时，不进任何渲染分支：直接说清楚原因。
+  const unavailable = availability.state === 'missing';
 
   // A session with no artifact gets a sheet of paper instead of a media viewer.
   const blank = !artifact;
@@ -703,17 +713,17 @@ export default function ArtifactStage({
         {blank && <div className="h-full w-full rounded bg-white" />}
         {/* 文档类成果（markdown / HTML / 纯文本）走自己的渲染与编辑路，
             预览和编辑共用同一个组件：切档时不卸载，正文和未保存的改动都留着。 */}
-        {!blank && documentArtifact && <ArtifactDocumentEditor
+        {!blank && !unavailable && documentArtifact && <ArtifactDocumentEditor
           artifact={documentArtifact}
           mode={editing ? 'edit' : 'preview'}
           onExit={() => setEditing(false)} />}
-        {!blank && type === 'image' && <img ref={mediaRef as { current: HTMLImageElement | null }} src={rawUrl} alt={label} className="block object-contain" draggable={false} />}
-        {!blank && type === 'video' && <video ref={mergeRefs(videoRef, mediaRef as { current: HTMLVideoElement | null })} src={rawUrl} className="block object-contain" playsInline
+        {!blank && !unavailable && type === 'image' && <img ref={mediaRef as { current: HTMLImageElement | null }} src={rawUrl} alt={label} className="block object-contain" draggable={false} />}
+        {!blank && !unavailable && type === 'video' && <video ref={mergeRefs(videoRef, mediaRef as { current: HTMLVideoElement | null })} src={rawUrl} className="block object-contain" playsInline
           onTimeUpdate={event => setVideoTime(event.currentTarget.currentTime)}
           onLoadedMetadata={event => setVideoLength(playableDuration(event.currentTarget))}
           onDurationChange={event => setVideoLength(playableDuration(event.currentTarget))}
           onPlay={() => setVideoPlaying(true)} onPause={() => setVideoPlaying(false)} />}
-        {!blank && type === 'audio' && <audio src={rawUrl} controls className="w-full" />}
+        {!blank && !unavailable && type === 'audio' && <audio src={rawUrl} controls className="w-full" />}
         {/* 页面成果靠自身滚动看下面的内容。之前那个 min-h-[420px] 在矮容器里
             会被 overflow-hidden 直接切掉，看上去就是「显示不完整」。
 
@@ -730,7 +740,7 @@ export default function ArtifactStage({
             能改成文本的 HTML 不再走这里，而是交给 ArtifactDocumentEditor：
             预览仍然是同样隔离的 iframe（HtmlDocumentPreview，少一个
             allow-downloads），多出来的是同一个页面里就能改、能存。 */}
-        {!blank && type === 'iframe' && !documentArtifact && <iframe src={rawUrl} title={label} className="h-full w-full border-0 bg-background"
+        {!blank && !unavailable && type === 'iframe' && !documentArtifact && <iframe src={rawUrl} title={label} className="h-full w-full border-0 bg-background"
           sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads" />}
         {/* 三维成果走统一的展示台（ArtifactModelViewer）：
             旋转 / 平移 / 缩放 / 全屏由 three 的 OrbitControls 与外层工具条负责；
@@ -740,7 +750,7 @@ export default function ArtifactStage({
             glTF/GLB 也统一走 /viewer —— 所有三维成果从同一个口子出。
 
             全屏时把操作面板收起来：只留模型，Esc 或右上角那个小按钮退出。 */}
-        {!blank && type === 'model3d' && <Suspense fallback={
+        {!blank && !unavailable && type === 'model3d' && <Suspense fallback={
           <p className="p-4 text-sm text-muted-foreground">正在载入三维展示台…</p>
         }>
           <ArtifactModelViewer
@@ -754,10 +764,24 @@ export default function ArtifactStage({
             onError={setViewerError}
           />
         </Suspense>}
-        {!blank && (type === 'drawing' || type === 'unsupported') && <p className="p-4 text-sm text-muted-foreground">
+        {/* 没有文件内容可显示：说清为什么，而不是留一块白板。
+            之前这类成果（空文件名 / 0 字节 / 已清理）会照常走渲染分支，
+            浏览器拿到 404，图裂开，用户像是成果丢了。 */}
+        {!blank && unavailable && <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
+          <p className="text-sm text-muted-foreground">{availability.reason}</p>
+          {artifact.source?.path && <p className="max-w-full break-all text-xs text-muted-foreground/80">
+            来源：{artifact.source.path}
+          </p>}
+        </div>}
+        {!blank && !unavailable && (type === 'drawing' || type === 'unsupported') && <p className="p-4 text-sm text-muted-foreground">
           这个格式（{artifact.file_name || artifact.kind || '未知'}）暂时无法在页面里预览，可用上方「下载原文件」查看。
         </p>}
         {viewerError && <p role="alert" className="absolute inset-x-2 bottom-2 z-20 rounded bg-destructive/90 p-2 text-xs text-destructive-foreground">{viewerError}</p>}
+        {/* 还在物化（服务端在生成缩略图/元信息）：说清这是在等，而不是坏了。
+            正文和原文件通常已经能取到，所以这里只是提示，不挡住内容。 */}
+        {!blank && availability.state === 'pending' && <p role="status" className="absolute inset-x-2 top-14 z-20 rounded bg-background/90 px-2 py-1 text-[11px] text-muted-foreground">
+          {availability.reason}
+        </p>}
 
         {/* Ink sits above the marker layer: numbered notes stay readable on top
             of a busy drawing via z-index, while the canvas wins hit-testing so a

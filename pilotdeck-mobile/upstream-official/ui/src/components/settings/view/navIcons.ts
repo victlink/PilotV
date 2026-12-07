@@ -27,6 +27,7 @@ export const SETTINGS_NAV_ICONS: Partial<Record<SettingsMenuKey, string>> = {
   modelPool: modelPoolIcon,
   usage: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3v17h17M8 16v-5m5 5V7m5 9V4"/></svg>',
   agentRoute: agentRouteIcon,
+  workTypeRoute: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="14" width="7" height="6" rx="1.5"/><path d="M6.5 10v4a3 3 0 0 0 3 3H14"/><path d="M14 4h4a3 3 0 0 1 3 3v4"/></svg>',
   agentMemory: agentMemoryIcon,
   agentResident: agentResidentIcon,
   agentSearch: agentSearchIcon,

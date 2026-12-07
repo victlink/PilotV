@@ -1,0 +1,12 @@
+{
+  "description": "PilotV 连接器索引（自建市场，可通过 zip 或 HTTPS 地址分发）",
+  "name": "pilotv-connectors",
+  "plugins": [
+    {
+      "description": "PilotV 成果台：把做好的交付物登记成可评审的成果，人能在网页上框选批注，改完发新版本自动继承意见。内置三维模型、图纸、图片、视频、网页和文本正文预览。",
+      "name": "pilotv-artifacts",
+      "source": ".",
+      "version": "1.0.0"
+    }
+  ]
+}

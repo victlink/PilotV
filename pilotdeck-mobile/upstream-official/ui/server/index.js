@@ -954,7 +954,14 @@ app.put('/api/ccr/config', authenticateToken, (_req, res) => {
     });
 });
 
-memoryDashboardRouter.get('/', authenticateToken, (req, res) => {
+// Memory dashboard 是纯静态前端（html/js/css），本身不含任何用户数据，
+// 真正的数据接口统一挂在 /api/memory 并在挂载点强制 authenticateToken。
+// 这里不能给静态资源加认证：app.js 通过 ESM `import "./trace-i18n.js"` 加载
+// 二级模块时，浏览器发出的 referer 是 app.js 的 URL（不带 token query），
+// 原本靠 referer 提取 token 的逻辑会拿到空 token → 401 → 整个模块图加载
+// 失败 → iframe 只剩空壳（表现为「记忆页面没有内容」）。静态资源放行即可，
+// 安全边界仍由 /api/memory 那一层守住。
+memoryDashboardRouter.get('/', (req, res) => {
     const indexPath = path.join(MEMORY_DASHBOARD_DIR, 'index.html');
     if (!fs.existsSync(indexPath)) {
         res.status(404).type('text/plain').send('Memory dashboard assets not bundled.');
@@ -963,7 +970,7 @@ memoryDashboardRouter.get('/', authenticateToken, (req, res) => {
     res.sendFile(indexPath);
 });
 
-memoryDashboardRouter.use(authenticateToken, express.static(MEMORY_DASHBOARD_DIR, {
+memoryDashboardRouter.use(express.static(MEMORY_DASHBOARD_DIR, {
     setHeaders: (res, filePath) => {
         if (filePath.endsWith('.html')) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');

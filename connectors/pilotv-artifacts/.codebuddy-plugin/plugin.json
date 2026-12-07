@@ -1,0 +1,42 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "description": "PilotV 成果台：把做好的交付物登记成可评审的成果，人能在网页上框选批注，改完发新版本自动继承意见。内置三维模型、图纸、图片、视频、网页和文本正文预览。",
+  "author": {
+    "name": "PilotV"
+  },
+  "keywords": [
+    "mcp",
+    "skills"
+  ],
+  "name": "pilotv-artifacts",
+  "version": "1.0.0",
+  "extensions": {
+    "ai.workbuddy": {
+      "display": {
+        "description_en": "PilotV Artifacts Console: register finished deliverables as reviewable artifacts, let people annotate them on a web page, and publish revisions that inherit the feedback. Built-in previews for 3D models, drawings, images, videos, web pages and text.",
+        "description_zh": "PilotV 成果台：把做好的交付物登记成可评审的成果，人能在网页上框选批注，改完发新版本自动继承意见。内置三维模型、图纸、图片、视频、网页和文本正文预览。",
+        "examples_en": [
+          "Publish the STEP model I just exported to the artifacts console and give me the review link.",
+          "Read the body of the report I published earlier so I can revise it.",
+          "Wait for the reviewer to send this artifact back for rework.",
+          "Show me all deliverables in the console that are still marked rework.",
+          "Compare the two versions of this deliverable and tell me which comments are still open."
+        ],
+        "examples_zh": [
+          "把我刚导出的 STEP 模型登记到成果台，给我评审链接。",
+          "读一下我之前发布的那份报告的正文，我要改。",
+          "等评审人把这件成果打回返工。",
+          "成果台里还有哪些成果是返工状态？",
+          "对比一下这个成果的两个版本，看看还有哪些意见没解决。"
+        ],
+        "name": "PilotV 成果台",
+        "name_en": "PilotV Artifacts",
+        "name_zh": "PilotV 成果台"
+      },
+      "policy": {
+        "minWorkbuddyVersion": "4.24.0"
+      },
+      "schemaVersion": "1.0.0"
+    }
+  }
+}

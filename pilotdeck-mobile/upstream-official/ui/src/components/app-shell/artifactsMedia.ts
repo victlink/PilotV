@@ -29,6 +29,19 @@ export type Artifact = {
   parent_id?: string | null;
   entry?: { url?: string | null; thumb_url?: string | null; meta?: Record<string, unknown> | null } | null;
   open_notes?: number | null;
+  /**
+   * 服务端判定的「能不能给人看」：有没有真文件可显示。
+   *
+   * 以前前端只看 mime + 扩展名，于是「库里没有文件内容」的空壳记录会被当成
+   * 一份正常的图纸/文档渲染出来 —— 用户看到的是一块空白或「暂时无法预览」，
+   * 像是成果丢了。服务端其实早就把这件事说清楚了（displayable +
+   * displayable_reason），前端没用而已。
+   */
+  displayable?: boolean | null;
+  /** displayable=false 时的人话原因，直接显示给用户。 */
+  displayable_reason?: string | null;
+  /** 成果的来源：发布它的工具、原始路径、备注。 */
+  source?: { tool?: string | null; path?: string | null; notes?: string | null } | null;
 };
 
 /**
@@ -83,6 +96,50 @@ export function compareGroup(artifact: Artifact): string {
 }
 
 export type MediaType = 'image' | 'audio' | 'video' | 'iframe' | 'markdown' | 'model3d' | 'drawing' | 'unsupported';
+
+/**
+ * 这份成果为什么现在看不到内容。
+ *
+ * 两种情况要分清，用户看到的提示也不同：
+ *   - pending —— 还在物化（服务端在生成缩略图/元信息）。等一下就好，
+ *     这不是「没有内容」，所以不能说成缺失。
+ *   - 不可显示 —— 库里根本没有文件内容（0 字节、被清理、空壳记录）。
+ *     这份成果确实看不了，要说清为什么，并给出「下载原文件」的路。
+ *
+ * 以前这两种都落进渲染分支的兜底里，用户看到的是一块白板加一句
+ * 「这个格式暂时无法在页面里预览」—— 听起来像成果台坏了，而不是
+ * 「这份成果没有文件」。
+ */
+export type ArtifactAvailability = {
+  /** 'ok' | 'pending' | 'missing' */
+  state: 'ok' | 'pending' | 'missing';
+  /** 给用户看的一句话（state='ok' 时为空）。 */
+  reason: string;
+};
+
+/**
+ * 这份成果现在能不能显示内容。
+ *
+ * 判断只认服务端已经给出的事实，不自己猜：
+ *   - displayable === false —— 服务端明确说没有文件内容（displayable_reason 里
+ *     是人话原因）。这是终态：等下去也不会有内容。
+ *   - status === 'pending' —— 还在物化队列里，缩略图可能是占位图，
+ *     但正文/原文件通常已经能取到了。给一句「正在准备」比给白板强。
+ *   - 其余 —— 正常。
+ */
+export function artifactAvailability(artifact: Artifact | null): ArtifactAvailability {
+  if (!artifact) return { state: 'ok', reason: '' };
+  if (artifact.displayable === false) {
+    return {
+      state: 'missing',
+      reason: artifact.displayable_reason || '这份成果在库里没有文件内容，显示不出来',
+    };
+  }
+  if (artifact.status === 'pending') {
+    return { state: 'pending', reason: '这份成果还在准备缩略图，稍等一下就好' };
+  }
+  return { state: 'ok', reason: '' };
+}
 
 export function mediaType(artifact: Artifact): MediaType {
   const mime = (artifact.mime || '').split(';', 1)[0].trim().toLowerCase();
