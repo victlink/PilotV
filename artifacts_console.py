@@ -3005,8 +3005,17 @@ async def api_voice_transcribe(request):
     import voice_asr
     try:
         result = await voice_asr.transcribe(audio_path)
-    except voice_asr.AsrError as exc:
-        return _voice_error(exc)
+    except voice_asr.AsrError:
+        # 本地 FunASR 挂了（exit 5 / 模型缺失）且**没**指定引擎时回退远端：
+        # 跟 TTS 的默认回退同一哲学 —— 没指定引擎就要"有字"，有字比
+        # "用哪个引擎转出来的字"重要。指定了 local 就尊重选择，不偷换。
+        if engine:
+            return _voice_error(exc)
+        try:
+            import voice_qwen3_remote
+            result = await voice_qwen3_remote.transcribe_remote(audio_path)
+        except Exception:
+            return _voice_error(exc)  # 两边都不行，报本地那个更有用的错
     except Exception as exc:
         return _err(f"转写失败：{exc}", 502, kind="failed")
     return _json({"ok": True, "source_name": filename, **result})
@@ -3144,6 +3153,54 @@ async def api_health(request):
     store = _store_of(request)
     return _json({"ok": True, "data_dir": DATA_DIR, "stats": store.stats(),
                   "materialize_queue": _mat.queue.qsize() if _mat else 0})
+
+
+@_guard
+async def api_voice_diag(request):
+    """GET /api/artifacts/voice/diag —— 语音子系统诊断。
+
+    把「服务进程眼里的环境」和「powershell 能不能起」一次性摆出来：
+    exit 5 零输出这种坑，光看报错永远猜不到是宿主环境的问题。
+    """
+    import subprocess
+
+    info = {
+        "cwd": os.getcwd(),
+        "env": {k: os.environ.get(k) for k in
+                ("HOME", "USERPROFILE", "SystemRoot", "SYSTEMROOT",
+                 "TEMP", "TMP", "PATH", "PILOTV_TTS_TEXT")},
+        "path_len": len(os.environ.get("PATH", "")),
+    }
+    sysroot = (os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT")
+               or r"C:\Windows")
+    ps = os.path.join(sysroot, "System32", "WindowsPowerShell",
+                      "v1.0", "powershell.exe")
+    info["ps_exists"] = os.path.isfile(ps)
+    # 三种起法各试一次，把真实结果写进诊断
+    trials = {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags = (subprocess.STARTF_USESTDHANDLES |
+                  subprocess.STARTF_USESHOWWINDOW)
+    si.wShowWindow = 0
+    for label, kwargs in [
+        ("bare", {}),
+        ("startupinfo", {"startupinfo": si}),
+        ("startupinfo+env", {"startupinfo": si,
+                             "env": {"SystemRoot": sysroot,
+                                     "PATH": os.environ.get("PATH", "")}}),
+    ]:
+        try:
+            p = subprocess.run(
+                [ps, "-NoProfile", "-Command", "Write-Output diag-ok"],
+                capture_output=True, text=True, timeout=60,
+                encoding="utf-8", errors="replace", **kwargs)
+            trials[label] = {"rc": p.returncode,
+                             "out": (p.stdout or "").strip()[:40],
+                             "err": (p.stderr or "").strip()[:80]}
+        except Exception as exc:
+            trials[label] = {"error": str(exc)[:120]}
+    info["trials"] = trials
+    return _json(info)
 
 
 @_guard
@@ -3554,6 +3611,7 @@ def mount(app, console_root=None):
     r.add_post("/api/artifacts/voice/transcribe", api_voice_transcribe)
     r.add_post("/api/artifacts/voice/synthesize", api_voice_synthesize)
     r.add_get("/api/artifacts/voice/audio/{name}", api_voice_audio)
+    r.add_get("/api/artifacts/voice/diag", api_voice_diag)
     r.add_get("/api/artifacts/{aid}", api_get)
     r.add_get("/api/artifacts/{aid}/feedback", api_feedback)
     r.add_post("/api/artifacts/{aid}/annotations", api_add_annotation)

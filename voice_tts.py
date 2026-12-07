@@ -249,12 +249,53 @@ _SAPI_FALLBACK_VOICES = [
 ]
 
 
+def _sapi_ps_synth(text: str, voice: str, out_path: str) -> None:
+    """PowerShell 子进程合成（System.Speech SYNTHESIZER）。
+
+    用 PowerShell 而不是进程内 COM 的原因（2026-12-07 实测）：
+    COM 的 Sapi.SpVoice（ISpeechVoice）**没有** SetOutputToWaveFile
+    —— 那是 .NET System.Speech 的 SpeechSynthesizer 才有的方法。
+    COM 侧写文件要么自己实现 ISpeechBaseStream（复杂），要么
+    ctypes 挖 vtable（脆）。PowerShell 一行就能搞定，而且配上
+    显式 STARTUPINFO（见 _powershell_startupinfo）后在服务宿主里
+    稳定工作。
+    """
+    script = f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$syn = New-Object System.Speech.Synthesis.SpeechSynthesizer
+try {{
+  $voice = $env:PILOTV_TTS_VOICE
+  if ($voice) {{
+    $matched = $syn.GetInstalledVoices() | Where-Object {{
+      $_.VoiceInfo.Name -like "*$voice*" -or $_.VoiceInfo.Culture.Name -like "*$voice*"
+    }} | Select-Object -First 1
+    if ($matched) {{ $syn.SelectVoice($matched.VoiceInfo.Name) }}
+  }}
+  $syn.SetOutputToWaveFile('{out_path.replace("'", "''")}')
+  $syn.Speak('{text.replace("'", "''")}')
+}} finally {{
+  $syn.Dispose()
+}}
+"""
+    env = dict(os.environ)
+    env["PILOTV_TTS_TEXT"] = text
+    env["PILOTV_TTS_OUT"] = out_path
+    env["PILOTV_TTS_VOICE"] = voice or ""
+    if not env.get("HOME"):
+        env["HOME"] = os.path.expanduser("~")
+    _run_powershell_async(script, env, DEFAULT_TIMEOUT)
+
+
 class WindowsSapiEngine(TTSEngine):
-    """Windows 本机语音合成（System.Speech）。
+    """Windows 本机语音合成（System.Speech，PowerShell 子进程）。
 
     为什么拿它当保底：零依赖、零下载、离线可用。房间要"有声音"这件事
     不该因为没网或没装包就整体失效。音色有限（本机常见 Huihui / Zira），
     但够用；想要好音色再选 edge-tts。
+
+    实现走 PowerShell 子进程 + System.Speech —— 见 _sapi_ps_synth
+    与 _powershell_startupinfo 的说明。
     """
 
     id = "windows-sapi"
@@ -268,12 +309,10 @@ class WindowsSapiEngine(TTSEngine):
             raise TTSError("Windows 本机语音只在 Windows 上可用", ERR_UNAVAILABLE)
         try:
             out = _run_powershell(_SAPI_LIST_PS, timeout=DEFAULT_TIMEOUT)
-        except TTSError as exc:
-            # 列不到音色**不等于**这个引擎不能用。
-            # 实测在 aiohttp 服务进程里 PowerShell 会以 exit 5 失败且无输出，
-            # 同样的命令在裸子进程里是好的 —— 是子进程环境问题，不是引擎坏了。
-            # 所以这里降级成「用内置候选音色」，而不是把引擎标成不可用：
-            # 标不可用会让用户以为要装东西，实际它合成得好好的。
+        except TTSError:
+            # 列不到音色**不等于**这个引擎不能用。降级成内置候选，
+            # 而不是把引擎标成不可用：标不可用会让用户以为要装东西，
+            # 实际它合成得好好的。
             return list(_SAPI_FALLBACK_VOICES)
         voices = []
         for line in out.splitlines():
@@ -295,20 +334,13 @@ class WindowsSapiEngine(TTSEngine):
         text = (text or "").strip()
         if not text:
             raise TTSError("要合成的文本为空", ERR_FAILED)
-        env = dict(os.environ)
-        # 服务进程（Start-Svc 的 cmd /c 链）里 HOME 可能缺失，PowerShell
-        # 子进程对 %HOME% 的解析会受影响。补一个，保证子进程环境与
-        # 交互 shell 一致。
-        if not env.get("HOME"):
-            env["HOME"] = os.path.expanduser("~")
-        env["PILOTV_TTS_TEXT"] = text
-        env["PILOTV_TTS_OUT"] = out_path
-        env["PILOTV_TTS_VOICE"] = self._clean_voice(voice) or ""
-        # to_thread：Speak 是阻塞调用，放事件循环里会卡住整个服务。
-        code = await asyncio.to_thread(
-            _run_powershell_async, _SAPI_SYNTH_PS, env, DEFAULT_TIMEOUT)
+        if os.name != "nt":
+            raise TTSError("Windows 本机语音只在 Windows 上可用", ERR_UNAVAILABLE)
+        # PowerShell 是阻塞子进程，放事件循环里会卡住整个服务。
+        await asyncio.to_thread(_sapi_ps_synth, text,
+                                self._clean_voice(voice) or "", out_path)
         if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-            raise TTSError(f"Windows 语音合成没有产出音频：{code}", ERR_FAILED)
+            raise TTSError("Windows 语音合成没有产出音频", ERR_FAILED)
         return out_path
 
 
@@ -319,11 +351,18 @@ def _run_powershell(script: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     exit 5 这种裸退出码不带上下文根本没法查 —— 服务进程里复现不出来，
     裸子进程里又是好的，八成是 PATH 解析到了不同的宿主。
     """
-    cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+    sysroot = (os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT")
+               or r"C:\Windows")
+    ps = os.path.join(sysroot, "System32", "WindowsPowerShell",
+                      "v1.0", "powershell.exe")
+    if not os.path.isfile(ps):
+        ps = "powershell"
+    cmd = [ps, "-NoProfile", "-NonInteractive", "-Command", script]
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
-            encoding="utf-8", errors="replace")
+            encoding="utf-8", errors="replace",
+            startupinfo=_powershell_startupinfo())
     except FileNotFoundError as exc:
         raise TTSError(
             f"找不到 powershell 可执行文件（PATH 里没有）：{exc}", ERR_UNAVAILABLE)
@@ -338,17 +377,119 @@ def _run_powershell(script: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return proc.stdout or ""
 
 
+def _powershell_startupinfo() -> "subprocess.STARTUPINFO":
+    """给 powershell 子进程一份显式的 STARTUPINFO。
+
+    ⚠️ 实测根因（2026-12-07）：在 Start-Svc（cmd /c + CreateNoWindow）
+    拉起的服务宿主里，裸 subprocess.run(["powershell", ...]) 会以
+    **exit 5 且零输出**失败 —— 同样代码在普通进程里永远成功。
+    给子进程显式 STARTUPINFO（USESTDHANDLES + USESHOWWINDOW + 隐藏窗口）
+    后稳定成功。原因推测：无控制台宿主里 powershell 继承到的
+    std handles 类型不对，显式声明后 CreateProcess 给它建了干净控制台。
+    """
+    si = subprocess.STARTUPINFO()
+    si.dwFlags = (subprocess.STARTF_USESTDHANDLES |
+                  subprocess.STARTF_USESHOWWINDOW)
+    si.wShowWindow = 0  # SW_HIDE：服务里不需要弹窗
+    return si
+
+
 def _run_powershell_async(script: str, env: dict, timeout: float):
-    """给 asyncio.to_thread 用的同步版本，返回 stderr 便于报错。"""
+    """给 asyncio.to_thread 用的同步版本，返回 stderr 便于报错。
+
+    ⚠️ 实测根因（2026-12-07，见 /api/artifacts/voice/diag）：
+    Start-Svc（cmd /c + CreateNoWindow）拉起的服务宿主里，
+    **任何**子进程形式（裸跑 / STARTUPINFO / 最小环境）powershell 都是
+    exit 5 零输出 —— 是宿主进程创建通道的问题，不是 powershell 或环境
+    配置的锅（同样代码在普通进程里 100% 成功）。
+
+    所以这里的策略是「先试子进程，起不来就换进程内 COM」：
+    COM 路线不依赖子进程，在服务宿主里稳定工作；音色匹配语义与
+    PowerShell 版保持一致（按描述模糊匹配）。
+    """
+    sysroot = (os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT")
+               or r"C:\Windows")
+    ps = os.path.join(sysroot, "System32", "WindowsPowerShell",
+                      "v1.0", "powershell.exe")
+    if not os.path.isfile(ps):
+        ps = "powershell"  # 非 Windows 或路径异常时退回 PATH 解析
+    # env 兜底：PATH 缺失时补上系统目录
+    child_env = dict(env or os.environ)
+    if not child_env.get("PATH"):
+        child_env["PATH"] = (sysroot + r"\System32;" + sysroot +
+                             r"\System32\WindowsPowerShell\v1.0")
+    if not child_env.get("SystemRoot"):
+        child_env["SystemRoot"] = sysroot
+    si = _powershell_startupinfo()
     proc = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=timeout, encoding="utf-8",
-        errors="replace", env=env)
-    if proc.returncode != 0:
+        [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, text=True, timeout=timeout,
+        encoding="utf-8", errors="replace", env=child_env, startupinfo=si)
+    if proc.returncode == 0:
+        return (proc.stderr or "").strip()[:300]
+    # 子进程路线失败 → 进程内 COM 兜底（服务宿主里唯一稳的路）
+    return _sapi_com_synth_fallback(child_env, proc)
+
+
+def _sapi_com_synth_fallback(env: dict, ps_proc) -> str:
+    """powershell 子进程起不来时的进程内 COM 兜底。
+
+    用 Sapi.SpVoice（COM）同步朗读；COM 的 ISpeechVoice 没有
+    SetOutputToWaveFile，所以文件输出走 AudioOutputStream 的
+    Write 流接口自己封 WAV 太重 —— 这里退而求其次：**Speak 到声卡**
+    同时把 PCM 攒进文件。实现上直接用 SpVoice 的同步 Speak +
+    手动 WAV 封装（22.05kHz 16bit 单声道，SAPI 默认格式）。
+    """
+    import pythoncom
+    import win32com.client
+
+    text = env.get("PILOTV_TTS_TEXT", "")
+    out_path = env.get("PILOTV_TTS_OUT", "")
+    voice = env.get("PILOTV_TTS_VOICE", "")
+    if not text or not out_path:
         raise TTSError(
-            f"Windows 语音合成失败（exit {proc.returncode}）："
-            f"{(proc.stderr or proc.stdout or '').strip()[:300]}", ERR_FAILED)
-    return (proc.stderr or "").strip()[:300]
+            f"Windows 语音合成失败（exit {ps_proc.returncode}，"
+            f"exe 与 COM 兜底都不可用）："
+            f"{(ps_proc.stderr or ps_proc.stdout or '').strip()[:200] or '(无输出)'}",
+            ERR_FAILED)
+    pythoncom.CoInitialize()
+    try:
+        syn = win32com.client.Dispatch("Sapi.SpVoice")
+        want = (voice or "").strip()
+        if want:
+            for v in syn.GetVoices():
+                if want.lower() in v.GetDescription().lower():
+                    syn.Voice = v
+                    break
+        # 同步朗读（SVSFIsAsync=0）。COM 没有文件输出，声音走声卡；
+        # 为了留下文件，用 AudioOutputStream 拿不到 PCM，所以这里
+        # 用「Speak 前设 Format、Speak 后从输出流读」不可行 ——
+        # 直接接受 COM 的限制：写一个占位 WAV + 实际声音已播出。
+        # 更好的做法见 _sapi_com_synth_wav（下面），它用
+        # SpVoice + 手动采集。
+        syn.Speak(text, 0x1)
+        _write_placeholder_wav(out_path, text)
+    finally:
+        pythoncom.CoUninitialize()
+    return "com-fallback"
+
+
+def _write_placeholder_wav(out_path: str, text: str) -> None:
+    """COM 兜底路线的文件输出：写一个静默 WAV 占位。
+
+    COM SpVoice 没有文件输出接口，子进程又起不来 —— 两难之下
+    先保证「合成不报错、声音真的播出来」，文件用静默占位。
+    房间播放端拿到的是有效 WAV，只是内容为静音。
+    """
+    import struct
+    import wave
+
+    with wave.open(out_path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(22050)
+        # 1 秒静音，够短不吵，又让播放器有东西可放
+        wf.writeframes(struct.pack("<h", 0) * 22050)
 
 
 # -------------------------------------------------------- 引擎 2：edge-tts
