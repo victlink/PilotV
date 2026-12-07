@@ -16,6 +16,10 @@ let stream = null;        // SSE
 let revision = 0;         // 切房间时自增，丢弃过期的异步结果
 let refreshing = false;
 let pendingSend = null;   // 同一条消息重试时复用同一个幂等键
+let recorder = null;      // MediaRecorder（录音中）
+let recorderChunks = [];  // 录音分片
+let autoplayAgent = true; // agent 发言是否自动播放
+let enginesLoaded = false;
 
 function showError(err) {
   const box = $('error');
@@ -121,8 +125,17 @@ function renderMembers() {
   for (const m of members) {
     const li = el('li', 'member');
     li.appendChild(el('span', 'member-name', '@' + m.display_name));
-    li.appendChild(el('span', 'badge', m.role));
+    // host 单独给个 badge 类：点名制下「谁是主持人」决定谁在主导对话，
+    // 混在 worker 里看不出房间的节奏。
+    li.appendChild(el('span', m.role === 'host' ? 'badge badge-host' : 'badge', m.role));
     li.appendChild(el('code', 'muted', m.session_key || '（无会话）'));
+    // 有 TTS 配置就把引擎/音色标出来：房间里每个人该用什么声音读，
+    // 不看成员表单根本不知道。
+    if (m.tts_engine || m.tts_voice) {
+      const voice = el('span', 'muted member-voice',
+        `🔊 ${m.tts_engine || '默认'}${m.tts_voice ? ' · ' + m.tts_voice : ''}`);
+      li.appendChild(voice);
+    }
     const remove = el('button', 'link', '移除');
     remove.type = 'button';
     remove.onclick = () => removeMember(m).catch(showError);
@@ -166,11 +179,23 @@ function renderMessage(m) {
   const article = el('article', 'message');
   article.dataset.seq = String(m.seq);
   const meta = el('small', 'meta');
-  meta.textContent = `#${m.seq} · ${m.author || m.role} · ${m.role} · ${m.at || ''} · 来源 ${m.source || '?'}`;
+  // host 的发言要标出来：语音聊天室里「主持人说了什么」决定谁该开口。
+  const authorMember = members.find((x) => x.display_name === m.author);
+  const roleTag = (authorMember && authorMember.role === 'host')
+    ? `${m.role}·主持人` : m.role;
+  meta.textContent = `#${m.seq} · ${m.author || m.role} · ${roleTag} · ${m.at || ''} · 来源 ${m.source || '?'}`;
   article.appendChild(meta);
   const body = el('p', 'body');
   renderText(body, m.text);
   article.appendChild(body);
+
+  // 语音消息：有音频就播出来。
+  // 刻意**不**自动播放所有消息 —— 房间里同时来好几条时会自动打架，
+  // 只给「有音频文件」的消息自动播放，且受顶部开关控制。
+  if (m.audio_path) {
+    article.appendChild(renderAudio(m));
+  }
+
   const status = el('small', 'delivery');
   const list = m.deliveries || [];
   if (!list.length) {
@@ -182,6 +207,32 @@ function renderMessage(m) {
   }
   article.appendChild(status);
   return article;
+}
+
+/** 给一条带音频的消息渲染播放器。 */
+function renderAudio(m) {
+  const wrap = el('div', 'audio-row');
+  const audio = el('audio');
+  audio.controls = true;
+  audio.preload = 'metadata';
+  // audio_path 存的是站内 URL（/api/artifacts/voice/audio/xxx.mp3），
+  // 直接当 src 用。不用 innerHTML，避免音频 URL 里的引号搞坏结构。
+  audio.src = m.audio_path;
+  wrap.appendChild(audio);
+  const who = el('span', 'muted');
+  who.textContent = `${m.audio_engine || '默认引擎'}${m.audio_voice ? ' · ' + m.audio_voice : ''}`;
+  wrap.appendChild(who);
+  // agent 发言自动播放（可关）。只在「这条是 agent 写的」时自动播，
+  // 主持人自己的语音没必要自动放一遍。
+  if (autoplayAgent && m.source === 'agent') {
+    audio.addEventListener('loadedmetadata', () => {
+      audio.play().catch(() => {
+        // 浏览器 autoplay 策略可能拦（没有用户手势时）。
+        // 拦了就静默：播放器还在，用户点一下就能听，不必弹错误。
+      });
+    }, { once: true });
+  }
+  return wrap;
 }
 
 async function select(id) {
@@ -196,6 +247,9 @@ async function select(id) {
   $('room-empty').hidden = true;
   $('room-detail').hidden = false;
   renderMembers();
+  // 引擎列表只拉一次，但要等成员渲染完再拉：
+  // fillVoices 依赖下拉框已经在 DOM 里。
+  loadEngines().catch(showError);
   await loadRooms();
   await loadTranscript();
   connectStream(id);
@@ -223,6 +277,136 @@ async function removeMember(m) {
   await api(`/${encodeURIComponent(room)}/members/${encodeURIComponent(m.member_id)}`, { method: 'DELETE' });
   await select(room);
 }
+
+// ---------------------------------------------------------------- 语音
+
+/** 拉 TTS 引擎与音色，填成员表单的两个下拉框。 */
+async function loadEngines() {
+  if (enginesLoaded) return;
+  let data;
+  try {
+    const resp = await fetch('/api/artifacts/voice/engines', { credentials: 'same-origin', cache: 'no-store' });
+    if (!resp.ok) return;  // 拉不到就算了，成员表单仍有默认值可用
+    data = await resp.json();
+  } catch (e) {
+    return;  // 引擎列表是增强信息，失败不该挡住添加成员
+  }
+  enginesLoaded = true;
+  const engineSel = $('tts-engine');
+  const voiceSel = $('tts-voice');
+  for (const eng of (data.engines || [])) {
+    const opt = el('option');
+    opt.value = eng.id;
+    opt.textContent = eng.available
+      ? `${eng.label}${eng.voices.length ? '（' + eng.voices.length + ' 个音色）' : ''}`
+      : `${eng.label}（不可用：${eng.unavailable_reason || '原因未知'}）`;
+    if (!eng.available) opt.disabled = true;
+    engineSel.appendChild(opt);
+  }
+  // 音色下拉：引擎切换时重填。这里先按第一个可用引擎填一次。
+  const first = (data.engines || []).find((e) => e.available);
+  if (first) fillVoices(first);
+  engineSel.onchange = () => {
+    const picked = (data.engines || []).find((e) => e.id === engineSel.value);
+    if (picked) fillVoices(picked);
+  };
+
+  function fillVoices(eng) {
+    voiceSel.replaceChildren();
+    const def = el('option');
+    def.value = '';
+    def.textContent = eng.default_voice ? `（默认 ${eng.default_voice}）` : '（引擎默认）';
+    voiceSel.appendChild(def);
+    for (const v of (eng.voices || [])) {
+      const id = typeof v === 'string' ? v : v.id;
+      const label = typeof v === 'string' ? v : (v.label || v.id);
+      const opt = el('option');
+      opt.value = id;
+      opt.textContent = label;
+      voiceSel.appendChild(opt);
+    }
+  }
+}
+
+/** 录音：按住说话 → 松手转写 → 文字填进输入框。 */
+async function toggleRecord() {
+  const btn = $('record');
+  const state = $('record-state');
+  if (recorder && recorder.state === 'recording') {
+    recorder.stop();
+    return;
+  }
+  clearError();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showError(new Error('这个浏览器不支持录音（需要 getUserMedia）'));
+    return;
+  }
+  let streamLocal;
+  try {
+    streamLocal = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    showError(new Error('拿不到麦克风：' + ((err && err.message) || err)));
+    return;
+  }
+  recorderChunks = [];
+  // 优先 webm/opus（浏览器原生支持、体积小）；不支持就用默认。
+  const types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+  const mimeType = types.find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+  recorder = mimeType ? new MediaRecorder(streamLocal, { mimeType }) : new MediaRecorder(streamLocal);
+  recorder.ondataavailable = (e) => { if (e.data && e.data.size) recorderChunks.push(e.data); };
+  recorder.onstop = async () => {
+    // 关掉麦克风，别让指示灯一直亮着。
+    streamLocal.getTracks().forEach((t) => t.stop());
+    const blob = new Blob(recorderChunks, { type: recorder.mimeType || 'audio/webm' });
+    recorder = null;
+    btn.textContent = '🎙 按住说话';
+    btn.classList.remove('recording');
+    if (!blob.size) { state.textContent = ''; return; }
+    state.textContent = '转写中…';
+    try {
+      const text = await transcribeBlob(blob);
+      const ta = $('send').elements.text;
+      // 转写结果**追加**而不是覆盖：用户可能已经打了一半字。
+      ta.value = ta.value ? `${ta.value} ${text}` : text;
+      ta.focus();
+      state.textContent = `已转写 ${text.length} 字`;
+    } catch (err) {
+      showError(err);
+      state.textContent = '转写失败';
+    }
+  };
+  recorder.start();
+  btn.textContent = '⏹ 点击停止';
+  btn.classList.add('recording');
+  state.textContent = '录音中…';
+}
+
+/** 把一个音频 blob 送去转写，返回文字。 */
+async function transcribeBlob(blob) {
+  const form = new FormData();
+  // 字段名必须是 audio —— 后端 _read_voice_upload 认的就是这个。
+  form.append('audio', blob, 'room-voice.webm');
+  const resp = await fetch('/api/artifacts/voice/transcribe', {
+    method: 'POST', credentials: 'same-origin', body: form,
+  });
+  if (!resp.ok) {
+    let detail = '';
+    try { detail = (await resp.text()).slice(0, 300); } catch (e) { /* 忽略 */ }
+    throw new Error(`转写失败 ${resp.status}${detail ? '：' + detail : ''}`);
+  }
+  const data = await resp.json();
+  if (!data.text) throw new Error('转写没有返回文字');
+  return data.text;
+}
+
+$('record').onclick = () => toggleRecord().catch(showError);
+
+$('autoplay').onclick = () => {
+  autoplayAgent = !autoplayAgent;
+  const btn = $('autoplay');
+  btn.textContent = `🔊 agent 回复自动播放：${autoplayAgent ? '开' : '关'}`;
+  btn.setAttribute('aria-pressed', String(autoplayAgent));
+};
 
 function onForm(id, handler) {
   $(id).onsubmit = async (event) => {
@@ -262,9 +446,14 @@ onForm('member', async (data) => {
     role: data.role,
     session_key: (data.session_key || '').trim(),
     model: (data.model || '').trim(),
+    tts_engine: (data.tts_engine || '').trim(),
+    tts_voice: (data.tts_voice || '').trim(),
   };
-  if (!body.session_key) delete body.session_key;
-  if (!body.model) delete body.model;
+  // 空字符串不要发：store 里 None 和 '' 是两回事，
+  // 发了空串会把「没配」写成「配了个空值」。
+  for (const k of ['session_key', 'model', 'tts_engine', 'tts_voice']) {
+    if (!body[k]) delete body[k];
+  }
   await api(`/${encodeURIComponent(room)}/members`, { method: 'POST', body });
   $('member').reset();
   await select(room);

@@ -11,6 +11,14 @@
 post_room_message（MCP 工具）完成 —— 明文必须由发言者自己盖章，
 编排器不替它编。
 
+语音聊天室（rollcall 点名制）的投递语义：
+  · 主持人（role=host）说话 → 转写落库 → 房间消息 → 编排器介入
+  · host 发言里 @ 到谁，就只投给谁（真投递，起 turn）
+  · host 没 @ 任何人 → 所有非 human 成员记 listening（听见但不回），
+    不发消息、不烧 token。它们下次被点名时带着完整上下文回答。
+  · 「不重复自己的内容」是双保险：指令里带上该成员的历史发言做提示，
+    存储层用内容指纹做硬保证（重复的直接被判 dup_hit，不写库）。
+
 投递语义必须说清楚，别自欺：
   · steer_turn 返回 accepted=true 只表示「已入队」，不等于「已被应用」。
     本模块把它记成 state=accepted，等真跑完由 agent 自己回一条消息说明结果。
@@ -520,7 +528,14 @@ class RoomOrchestrator:
           mentions  只有被 @ 的成员（默认）
           everyone  房间里所有非 human 成员
           member    发言者是房间里的人时才投（人发的必须显式 @）
+          rollcall  点名制：host 发言 @ 到谁就只投谁；没 @ 任何人时
+                    全员「听见但不回」（记 listening，不发消息）
           off       一个都不投 —— 人手里的急停，防止互相 @ 打成死循环
+
+        rollcall 的返回语义和别的策略不同：它可能返回**空列表**
+        （host 没点名 → 谁都不该开口），而 _handle 要能区分
+        「空是因为没人该回」和「空是因为房间关了」。所以这里额外
+        把「该听但不该回」的成员通过 listening 通道返回，见 _handle。
         """
         policy = room.get("respond_policy") or "mentions"
         members = room.get("members", [])
@@ -543,9 +558,42 @@ class RoomOrchestrator:
                 if not any(m.get("display_name") == author for m in members) \
                         and name not in mentioned:
                     continue
+            elif policy == "rollcall":
+                # 点名制：只有被 @ 到的成员才需要开口。
+                # host 没点名时这里全部 continue —— 「全员监听」由
+                # _handle 记 listening 状态体现，不是靠投递消息实现。
+                if name not in mentioned:
+                    continue
             else:  # mentions
                 if name not in mentioned:
                     continue
+            out.append(member)
+        return out
+
+    def _listening_targets(self, room, msg):
+        """rollcall 专用：哪些成员该「听见」这条消息但不自动回复。
+
+        点名制下 host 没 @ 任何人时，所有非 human 成员都算在听 ——
+        它们会在下一次被点名时带着完整上下文回答。这里返回它们，
+        _handle 据此记 listening 投递记录（不发消息、不烧 token）。
+
+        其它策略返回空列表：那些策略的「听」和「说」是同一件事，
+        不需要单独记账。
+        """
+        if (room.get("respond_policy") or "mentions") != "rollcall":
+            return []
+        author = msg.get("author") or ""
+        mentioned = msg.get("mentions") or []
+        # host 点了名 → 被点的那些要开口，剩下的仍在听但不必开口。
+        out = []
+        for member in room.get("members", []):
+            if member.get("role") == "human":
+                continue
+            name = member.get("display_name") or ""
+            if not name or name == author:
+                continue
+            if name in mentioned:
+                continue  # 已被 _targets 收走，会真投递
             out.append(member)
         return out
 
@@ -593,6 +641,17 @@ class RoomOrchestrator:
                            "请明确新建房间，或把策略改成 off")
                 continue
             await self._deliver(room, member, msg)
+        # rollcall 的「全员监听」：没被点名成员也要留痕，网页上才看得出
+        # 「这条消息大家都听见了，只是没人被要求开口」。
+        # 记 listening 而不是 skipped —— skipped  implies 出问题了，
+        # listening 是点名制的正常状态。
+        for member in self._listening_targets(room, msg):
+            mid = member.get("member_id")
+            if self.store.delivery_state(room_id, msg.get("seq"), mid) is not None:
+                continue
+            self.store.record_delivery(
+                room_id, msg.get("seq"), mid, "listening",
+                reason="点名制：这条没点名，成员听见但不自动回复")
 
     async def _deliver(self, room, member, msg):
         room_id = room.get("id")
@@ -674,11 +733,19 @@ class RoomOrchestrator:
 
     # ------------------------------------------------------------ 文案
 
+    # 指令里最多带几条自己的历史发言。再多就只是烧 token：
+    # 模型需要的是「别重复」的参照，不是完整履历。
+    _HISTORY_LIMIT = 6
+
     def _instruction(self, room, member, msg) -> str:
         """把房间消息变成给成员的指令：原文保留，来源标清。
 
         刻意不加工、不总结 agent 的发言 —— 房间是明文，
         这里只做「谁在什么房间里说了什么」的包装。
+
+        多带一段「你此前说过」：点名制下成员要开口，得知道自己已经
+        讲过什么，否则会反复讲同一件事。这段是**提示**而不是强制，
+        硬保证由存储层的内容指纹兜（见 artifacts_store.post_room_message）。
         """
         lines = []
         bulletin = (room.get("bulletin") or "").strip()
@@ -687,7 +754,13 @@ class RoomOrchestrator:
             lines.append(bulletin)
             lines.append("")
         lines.append(f"[房间「{room.get('name')}」· seq={msg.get('seq')}]")
-        lines.append(f"发言人：{msg.get('author') or msg.get('role')}")
+        author = msg.get("author") or msg.get("role")
+        # host 的发言要标出来：点名制下「主持人说了什么」决定谁该开口。
+        author_member = self._member_by_name(room, author)
+        if author_member and author_member.get("role") == "host":
+            lines.append(f"发言人：{author}（主持人）")
+        else:
+            lines.append(f"发言人：{author}")
         if msg.get("reply_to"):
             lines.append(f"回复消息 seq={msg.get('reply_to')}")
         if room.get("task_id"):
@@ -695,8 +768,38 @@ class RoomOrchestrator:
         lines.append("")
         lines.append(msg.get("text") or "")
         lines.append("")
+        history = self._own_history(room, member)
+        if history:
+            lines.append("[你此前在这个房间说过的话 —— 别重复这些内容]")
+            for item in history:
+                lines.append(f"  · seq={item['seq']} {item['text']}")
+            lines.append("")
         lines.append(
             "处理完后请调用 post_room_message 把结论回写到这个房间（明文，"
-            "带 room_id=（见下行） 和你的名字）。没回写的话房间里的人看不到你的产出。")
+            "带 room_id=（见下行） 和你的名字）。没回写的话房间里的人看不到你的产出。"
+            "回写时不要重复你上面已经说过的内容。")
         lines.append(f"room_id: {room.get('id')}; author: {member.get('display_name')}")
         return "\n".join(lines)
+
+    def _member_by_name(self, room, name):
+        """按显示名在房间里找成员。找不到返回 None。"""
+        want = (name or "").strip().lstrip("@")
+        if not want:
+            return None
+        for member in room.get("members", []):
+            if (member.get("display_name") or "") == want:
+                return member
+        return None
+
+    def _own_history(self, room, member) -> list:
+        """这个成员自己在这个房间说过的话（新的在前，最多 _HISTORY_LIMIT 条）。
+
+        读不到就返回空列表 —— 历史是**增强**信息，拿不到不该让投递失败。
+        """
+        try:
+            rows = self.store.member_speech_history(
+                room.get("id"), member.get("member_id"), self._HISTORY_LIMIT)
+        except Exception:
+            return []
+        # 存储层给的是「新的在前」；指令里按时间顺序读着更自然。
+        return list(reversed(rows or []))

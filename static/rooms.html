@@ -37,6 +37,7 @@
           <option value="mentions">mentions — 只有被 @ 的成员收到</option>
           <option value="everyone">everyone — 所有成员都收到</option>
           <option value="member">member — 成员发言才触发</option>
+          <option value="rollcall">rollcall — 点名制：主持人 @ 谁谁才开口</option>
           <option value="off">off — 只记录，不自动投递（急停）</option>
         </select>
       </label>
@@ -66,15 +67,26 @@
         <label>显示名（@ 它就能寻址）<input name="display_name" required maxlength="80" autocomplete="off"></label>
         <label>角色
           <select name="role">
+            <option value="host">host — 主持人（说话的人，语音转写落在它名下）</option>
             <option value="worker">worker — 干活的人</option>
             <option value="reviewer">reviewer — 评审的人</option>
             <option value="human">human — 只看不自动收指令</option>
           </select>
         </label>
-        <label>会话 session key（worker/reviewer 必填，且不能和别人共用）
+        <label>会话 session key（host/worker/reviewer 必填，且不能和别人共用）
           <input name="session_key" maxlength="200" autocomplete="off">
         </label>
         <label>模型（可选）<input name="model" maxlength="120" autocomplete="off"></label>
+        <label>TTS 引擎（这个成员发言用什么声音读）
+          <select name="tts_engine" id="tts-engine">
+            <option value="">（默认：第一个可用引擎）</option>
+          </select>
+        </label>
+        <label>音色（可选，留空用引擎默认）
+          <select name="tts_voice" id="tts-voice">
+            <option value="">（引擎默认）</option>
+          </select>
+        </label>
         <button type="submit">添加成员</button>
       </form>
 
@@ -84,11 +96,18 @@
 
       <form id="send">
         <h3>发言</h3>
-        <label>署名<input name="author" value="人类" required maxlength="80" autocomplete="off"></label>
-        <label>消息（用 @显示名 触发投递）
+        <label>署名<input name="author" value="小明" required maxlength="80" autocomplete="off"></label>
+        <label>消息（用 @显示名 触发投递；点名制下主持人 @ 谁谁才开口）
           <textarea name="text" required maxlength="20000" rows="3"></textarea>
         </label>
         <p id="mention-hint" class="muted"></p>
+
+        <div class="voice-bar">
+          <button id="record" type="button" class="record">🎙 按住说话</button>
+          <span id="record-state" class="muted" role="status" aria-live="polite"></span>
+          <button id="autoplay" type="button" class="link" aria-pressed="true">🔊 agent 回复自动播放：开</button>
+        </div>
+
         <button type="submit">发送</button>
       </form>
     </div>

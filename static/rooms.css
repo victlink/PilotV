@@ -137,6 +137,50 @@ button.link { background: none; border: none; color: var(--link); padding: 0 4px
   border: 1px solid var(--line);
   color: var(--muted);
 }
+/* 主持人在点名制里是「主导对话的人」，badge 要给点区分度。 */
+.badge-host {
+  background: #1d3a5f;
+  border-color: #3b6ea5;
+  color: #cfe4ff;
+}
+.member-voice { font-size: 12px; }
+
+/* 语音条：录音按钮 + 状态 + 自动播放开关 */
+.voice-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.record {
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #29374b;
+  color: inherit;
+  cursor: pointer;
+}
+/* 录音中：按钮变色 + 呼吸感，让人一眼知道麦克风开着 */
+.record.recording {
+  background: #7a2b2b;
+  border-color: #c0564f;
+  animation: pulse 1.4s ease-in-out infinite;
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.72; }
+}
+
+/* 音频播放器行 */
+.audio-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.audio-row audio { height: 32px; max-width: 320px; }
 
 #messages {
   max-height: 58vh;

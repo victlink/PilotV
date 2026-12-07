@@ -52,18 +52,71 @@ RING_SIZE = 500
 #   everyone  房间里所有非 human 成员都会收到
 #   member    只有「房间里成员发的消息」才触发（人发的必须显式 @）
 #   off       只记录明文，不做任何自动投递（人手动刹车，防止互相 @ 死循环）
-ROOM_POLICIES = ("everyone", "mentions", "member", "off")
-ROOM_KINDS = ("text", "activity", "status")
-ROOM_ROLES = ("worker", "reviewer", "human")
+ROOM_POLICIES = ("everyone", "mentions", "member", "off", "rollcall")
+ROOM_KINDS = ("text", "activity", "status", "voice")
+ROOM_ROLES = ("worker", "reviewer", "human", "host")
 # 消息来源盖章：agent=agent 自己回写，human=网页上的人，api=脚本/MCP 调用。
 ROOM_SOURCES = ("agent", "human", "api")
 # 需要独立会话的成员角色：worker / reviewer 各自一个 sessionKey，
 # 两个人共用一个会话就分不清是谁说的话了，所以 store 层直接拒。
-ROOM_NEEDS_SESSION = ("worker", "reviewer")
+#
+# host（主持人）也要独立会话：主持人说的话得能回放、能被别的 agent 引到，
+# 而且主持人和 worker 共用会话会让「谁在说话」在转录里彻底糊掉。
+ROOM_NEEDS_SESSION = ("worker", "reviewer", "host")
+
+# rollcall（点名制）的语义，和上面几个并列：
+#   host 发言里 @ 到谁，就只投给谁；没 @ 任何人时，房间里所有非 human 成员
+#   都**收到上下文但不自动回复**（编排器把投递记成 listening，不发消息）。
+#   这样「所有 agent 都监听全部上下文、主持人要求回复时才回复」才成立，
+#   又不会因为每句话都把全员叫醒而烧 token。
+ROOM_LISTENING_STATES = ("listening",)
 
 
 def now_iso() -> str:
     return datetime.now(CST).isoformat(timespec="seconds")
+
+
+def message_fingerprint(text: str) -> str:
+    """发言内容指纹 —— 「不重复自己的内容」在存储层的落点。
+
+    刻意做**宽松**归一化，只挡「几乎一字不差」的重发，不挡措辞改写：
+      · 常见全角标点折成半角（ASR 引擎给的标点全角半角混着来）
+      · 所有标点统一折成一个占位符 —— 句号换成感叹号不该算「说了两句话」，
+        口述转文字时标点类型是最不可信的部分
+      · 去掉所有空白（中英文混排时空格有无不该算差异）
+      · 小写化（英文单词大小写不算差异）
+    刻意**不**做词干化 / 分词：那样会把「方案 A 更省 token」和
+    「方案 B 更省资源」这种真正不同的发言误判成重复。
+
+    返回值 sha1 前 16 位。够用：这里只比同一房间的同一成员，不是全局去重。
+    """
+    import hashlib
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    # 全角 → 半角，逐对写死，不用两串凑长度：
+    # str.maketrans(a, b) 要求 len(a)==len(b)，短一长一就会 ValueError，
+    # 而少写一个字符这种错在字符串字面量里极难看出来。
+    _FP_PUNCT = {
+        "，": ",", "。": ".", "！": "!", "？": "?", "；": ";", "：": ":",
+        "、": ",", "“": '"', "”": '"', "‘": "'", "’": "'",
+        "（": "(", "）": ")", "《": "<", "》": ">",
+        "—": "-", "…": ".", "　": " ",
+    }
+    table = {ord(k): ord(v) for k, v in _FP_PUNCT.items()}
+    normalized = raw.translate(table)
+    # 标点全部折成同一个符号：区分「。」和「!」对口述转写没有意义。
+    # 只折 ASCII 标点 —— 中文标点上面已经映射过了，再折一次没有新增覆盖。
+    _FP_ASCII_PUNCT = set(".,!?;:\"'()<>*#~`|/@\\[]{}^&%$+_=-")
+    normalized = "".join(
+        "." if ch in _FP_ASCII_PUNCT else ch for ch in normalized)
+    # 连续标点折成一个：「方案。！」和「方案。」是同一句话，
+    # 不折叠就会变成两个点，指纹不同，去重失效。
+    # 口述转写里句末标点本来就随意，连打两三个很常见。
+    normalized = re.sub(r"\.{2,}", ".", normalized)
+    normalized = "".join(ch for ch in normalized if not ch.isspace())
+    normalized = normalized.lower()
+    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:16]
 
 
 def _jload(text, default=None):
@@ -271,6 +324,8 @@ class ArtifactStore:
                     role         TEXT NOT NULL DEFAULT 'worker',
                     session_key  TEXT,
                     model        TEXT,
+                    tts_engine   TEXT,
+                    tts_voice    TEXT,
                     created_at   TEXT,
                     UNIQUE(room_id, display_name)
                 );
@@ -289,6 +344,10 @@ class ArtifactStore:
                     mentions_json   TEXT,
                     idempotency_key TEXT,
                     state           TEXT NOT NULL DEFAULT 'visible',
+                    fingerprint     TEXT,
+                    audio_path      TEXT,
+                    audio_engine    TEXT,
+                    audio_voice     TEXT,
                     created_at      TEXT,
                     PRIMARY KEY (room_id, seq)
                 );
@@ -310,7 +369,58 @@ class ArtifactStore:
                 );
                 """
             )
+            self._migrate_room_voice_columns()
             self._db.commit()
+
+    # CREATE TABLE IF NOT EXISTS 对**已存在**的表什么也不做 —— 老库不会自动
+    # 长出新列，一旦代码去读 row["tts_engine"] 就直接 IndexError。
+    # 所以新列必须显式 ALTER，而且要用 PRAGMA table_info 先探再改：
+    # 这个迁移会被每次启动跑到，不能假设它只执行一次。
+    _ROOM_COLUMN_MIGRATIONS = {
+        "room_members": (("tts_engine", "TEXT"), ("tts_voice", "TEXT")),
+        "room_messages": (("fingerprint", "TEXT"), ("audio_path", "TEXT"),
+                          ("audio_engine", "TEXT"), ("audio_voice", "TEXT")),
+    }
+
+    def _migrate_room_voice_columns(self):
+        for table, columns in self._ROOM_COLUMN_MIGRATIONS.items():
+            have = {r["name"] for r in
+                    self._db.execute(f"PRAGMA table_info({table})").fetchall()}
+            if not have:
+                continue  # 表还不存在：交给上面的 CREATE 建
+            for name, decl in columns:
+                if name not in have:
+                    self._db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        # 指纹唯一索引在这里建，不在上面的 executescript 里：
+        # 老库的 room_messages 还没有 fingerprint 列，索引先建会直接报
+        # "no such column"。列补齐之后再建索引，顺序不能反。
+        #
+        # 建之前先清一次重复：老数据里同一个人可能已经说过两次同样的话，
+        # 直接建索引会撞唯一约束、把启动搞崩。
+        #
+        # room_messages 的主键是 (room_id, seq) 复合主键 —— SQLite 会把它建成
+        # WITHOUT ROWID 表，**没有 rowid**，所以去重只能按 seq 比：
+        # 同指纹只留 seq 最小的那条（最早说的），后来的删掉。
+        # 写成 MIN(rowid) 在这张表上会直接 OperationalError: no such column。
+        # NULL 安全比较用 IS 而不是 =：member_id 可为空，= NULL 永远不成立。
+        self._db.execute(
+            """
+            DELETE FROM room_messages
+            WHERE fingerprint IS NOT NULL
+              AND seq > (
+                SELECT MIN(o.seq) FROM room_messages o
+                WHERE o.room_id = room_messages.room_id
+                  AND o.member_id IS room_messages.member_id
+                  AND o.fingerprint = room_messages.fingerprint
+              )
+            """)
+        self._db.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_room_msg_fp
+                ON room_messages(room_id, member_id, fingerprint)
+            WHERE fingerprint IS NOT NULL
+            """)
 
     def close(self):
         with self._lock:
@@ -1060,9 +1170,12 @@ class ArtifactStore:
                         "每个成员要用自己的会话")
             self._db.execute(
                 "INSERT INTO room_members"
-                " (member_id,room_id,display_name,role,session_key,model,created_at)"
-                " VALUES (?,?,?,?,?,?,?)",
-                (mid, room_id, name, role, session_key, p.get("model"), ts))
+                " (member_id,room_id,display_name,role,session_key,model,"
+                " tts_engine,tts_voice,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (mid, room_id, name, role, session_key, p.get("model"),
+                 (p.get("tts_engine") or "").strip() or None,
+                 (p.get("tts_voice") or "").strip() or None, ts))
             self._db.commit()
         self._audit("room.member_added", artifact_id=room_id, actor=name,
                     payload={"member_id": mid, "role": role})
@@ -1106,9 +1219,12 @@ class ArtifactStore:
             if dup:
                 raise ValueError(f"成员已存在: {name}")
             self._db.execute(
-                "UPDATE room_members SET display_name=?, role=?, session_key=?, model=?"
+                "UPDATE room_members SET display_name=?, role=?, session_key=?, model=?,"
+                " tts_engine=?, tts_voice=?"
                 " WHERE room_id=? AND member_id=?",
                 (name, role, session_key, p.get("model", row["model"]),
+                 p.get("tts_engine", row["tts_engine"]),
+                 p.get("tts_voice", row["tts_voice"]),
                  room_id, member_id))
             self._db.commit()
             out = self._db.execute(
@@ -1182,7 +1298,11 @@ class ArtifactStore:
     def post_room_message(self, room_id: str, payload: dict):
         """落一条明文消息，返回 (message, created)。
 
-        created=False 表示命中幂等键：没重复写库，也没重复发事件。
+        created=False 有两种命中，都在返回的 message 里能看出来：
+          · 幂等键命中（idem_hit=True）—— 同一封信重发一次，正常重试语义
+          · 内容指纹命中（dup_hit=True）—— 这个成员已经说过同样的话，
+            原消息原样返回，**不写库、不发事件**。这就是「不重复自己的内容」
+            在存储层的硬保证：不依赖模型自觉。
         """
         room = self.get_room(room_id)
         if not room:
@@ -1207,6 +1327,8 @@ class ArtifactStore:
                     (member_id,)).fetchone()
             if row:
                 author = row["display_name"]
+        elif not author:
+            author = p.get("author")
         mentions = p.get("mentions")
         if mentions is None:
             mentions = self._auto_mentions(room_id, text)
@@ -1220,28 +1342,83 @@ class ArtifactStore:
                     "SELECT * FROM room_messages WHERE room_id=? AND idempotency_key=?",
                     (room_id, idem)).fetchone()
             if row:
-                return self._row_to_message(row), False
+                msg = self._row_to_message(row)
+                msg["idem_hit"] = True
+                return msg, False
+        # 指纹去重只对「有身份」的发言者做：匿名消息（member_id 为空）
+        # 每次都算新发言，否则人工随手打两句同样的话就会被吞掉。
+        # 调用方显式传 dedupe=False 可以关掉（例如要故意发一条重复强调）。
+        fingerprint = None
+        if member_id and p.get("dedupe", True):
+            fingerprint = message_fingerprint(text) or None
+            if fingerprint:
+                with self._lock:
+                    row = self._db.execute(
+                        "SELECT * FROM room_messages"
+                        " WHERE room_id=? AND member_id=? AND fingerprint=?",
+                        (room_id, member_id, fingerprint)).fetchone()
+                if row:
+                    msg = self._row_to_message(row)
+                    msg["dup_hit"] = True
+                    msg["duplicate_of_seq"] = row["seq"]
+                    return msg, False
         ts = now_iso()
         with self._lock:
             seq = int(self._db.execute(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM room_messages WHERE room_id=?",
                 (room_id,)).fetchone()[0] or 1)
-            self._db.execute(
-                "INSERT INTO room_messages (room_id,seq,task_id,role,author,member_id,text,"
-                "kind,source,reply_to,mentions_json,idempotency_key,state,created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (room_id, seq, p.get("task_id") or room.get("task_id"), role, author,
-                 member_id, text, kind, p.get("source") or "agent", p.get("reply_to"),
-                 _jdump(mentions), idem, p.get("state") or "visible", ts))
+            try:
+                self._db.execute(
+                    "INSERT INTO room_messages (room_id,seq,task_id,role,author,member_id,"
+                    "text,kind,source,reply_to,mentions_json,idempotency_key,state,"
+                    "fingerprint,audio_path,audio_engine,audio_voice,created_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (room_id, seq, p.get("task_id") or room.get("task_id"), role, author,
+                     member_id, text, kind, p.get("source") or "agent", p.get("reply_to"),
+                     _jdump(mentions), idem, p.get("state") or "visible", fingerprint,
+                     (p.get("audio_path") or "").strip() or None,
+                     (p.get("audio_engine") or "").strip() or None,
+                     (p.get("audio_voice") or "").strip() or None, ts))
+            except sqlite3.IntegrityError as exc:
+                # 唯一索引撞了：并发下两个请求同时插同一指纹，
+                # 后到的那个退化成「已存在」，而不是把整个请求打成 500。
+                if "idx_room_msg_fp" not in str(exc) and "UNIQUE" not in str(exc).upper():
+                    raise
+                with self._lock:
+                    row = self._db.execute(
+                        "SELECT * FROM room_messages"
+                        " WHERE room_id=? AND member_id=? AND fingerprint=?",
+                        (room_id, member_id, fingerprint)).fetchone()
+                msg = self._row_to_message(row)
+                msg["dup_hit"] = True
+                msg["duplicate_of_seq"] = row["seq"]
+                return msg, False
             self._db.commit()
             row = self._db.execute(
                 "SELECT * FROM room_messages WHERE room_id=? AND seq=?",
                 (room_id, seq)).fetchone()
         msg = self._row_to_message(row)
         self._audit("room.message", artifact_id=room_id, actor=author or role,
-                    payload={"seq": msg["seq"], "kind": kind, "mentions": mentions})
+                    payload={"seq": msg["seq"], "kind": kind, "mentions": mentions,
+                             "fingerprint": fingerprint})
         self.bus.publish("room.message", {"room_id": room_id, "message": msg})
         return msg, True
+
+    def member_speech_history(self, room_id: str, member_id: str,
+                              limit: int = 12) -> list:
+        """某个成员在房间里说过的话（新的在前）。
+
+        给编排器用：投递指令里带上「你此前说过」，模型才有依据避免重复。
+        只取正文，不带 mentions / 投递状态 —— 这段是要塞进 prompt 的，
+        越干净越省 token。
+        """
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT seq, text, created_at FROM room_messages"
+                " WHERE room_id=? AND member_id=? ORDER BY seq DESC LIMIT ?",
+                (room_id, member_id, int(limit or 12))).fetchall()
+        return [{"seq": r["seq"], "text": r["text"], "created_at": r["created_at"]}
+                for r in rows]
 
     def room_messages(self, room_id: str, after_seq: int = 0, limit: int = 30,
                       before_seq: int = 0) -> list:
@@ -1379,20 +1556,29 @@ class ArtifactStore:
                 "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
     def _row_to_member(self, row) -> dict:
-        return {"member_id": row["member_id"], "room_id": row["room_id"],
-                "display_name": row["display_name"], "role": row["role"],
-                "session_key": row["session_key"] or "", "model": row["model"],
-                "created_at": row["created_at"]}
+        keys = row.keys()
+        out = {"member_id": row["member_id"], "room_id": row["room_id"],
+               "display_name": row["display_name"], "role": row["role"],
+               "session_key": row["session_key"] or "", "model": row["model"],
+               "created_at": row["created_at"]}
+        # 迁移前的老行没有这几列：读不到的按 None 给，别让前端炸。
+        out["tts_engine"] = row["tts_engine"] if "tts_engine" in keys else None
+        out["tts_voice"] = row["tts_voice"] if "tts_voice" in keys else None
+        return out
 
     def _row_to_message(self, row) -> dict:
-        return {"seq": row["seq"], "room_id": row["room_id"], "task_id": row["task_id"],
-                "role": row["role"], "author": row["author"] or "",
-                "member_id": row["member_id"] or "", "text": row["text"],
-                "kind": row["kind"], "source": row["source"],
-                "reply_to": row["reply_to"],
-                "mentions": _jload(row["mentions_json"], []) or [],
-                "idempotency_key": row["idempotency_key"],
-                "state": row["state"], "created_at": row["created_at"]}
+        keys = row.keys()
+        out = {"seq": row["seq"], "room_id": row["room_id"], "task_id": row["task_id"],
+               "role": row["role"], "author": row["author"] or "",
+               "member_id": row["member_id"] or "", "text": row["text"],
+               "kind": row["kind"], "source": row["source"],
+               "reply_to": row["reply_to"],
+               "mentions": _jload(row["mentions_json"], []) or [],
+               "idempotency_key": row["idempotency_key"],
+               "state": row["state"], "created_at": row["created_at"]}
+        for col in ("fingerprint", "audio_path", "audio_engine", "audio_voice"):
+            out[col] = row[col] if col in keys else None
+        return out
 
     # -------------------------------------------------------------- 统计
 

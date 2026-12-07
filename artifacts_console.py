@@ -28,6 +28,7 @@ import sys
 import time
 import traceback  # noqa: F401  (物化异常留现场用)
 import urllib.parse
+import uuid
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -2802,6 +2803,202 @@ async def api_room_events(request):
     return resp
 
 
+# ------------------------------------------------------------------ 语音
+#
+# 语音聊天室的三块：转写（ASR）、合成（TTS）、引擎发现。
+# 刻意分成三个端点而不是一个「语音」大端点：
+#   · 转写和合成的失败模式完全不同（一个缺模型、一个缺引擎/网络），
+#     混在一起调用方分不清该装什么；
+#   · 引擎发现是只读的，前端设置页要单独拉它来填下拉框。
+
+
+def voice_asr_status() -> dict:
+    """ASR 运行时状态。单独抽出来是因为它被 engines 端点和诊断共用。"""
+    import voice_asr
+    try:
+        return voice_asr.status()
+    except Exception as exc:  # 诊断接口不该因为 ASR 探测失败而 500
+        return {"ready": False, "problems": [str(exc)]}
+
+
+def _voice_error(exc, fallback_status=502):
+    """把 ASR/TTS 的 kind 翻成 HTTP 状态码。
+
+    unavailable → 503（服务缺东西，重试没用，要先装）
+    timeout     → 504
+    其它        → 502
+    这个映射是对外的：前端按状态码决定是提示用户"去装"还是"再试一次"。
+    """
+    kind = getattr(exc, "kind", "")
+    status = {"unavailable": 503, "timeout": 504}.get(kind, fallback_status)
+    return _err(str(exc), status, kind=kind or "failed")
+
+
+@_guard
+async def api_voice_engines(request):
+    """GET /api/artifacts/voice/engines —— 可用 TTS 引擎与音色。
+
+    给设置页填下拉框。这里**不**抛异常：某个引擎不可用也要能列出来
+    （带 unavailable_reason），前端才能显示"这个引擎在但缺依赖"。
+    """
+    import voice_tts
+    # 用异步版：handler 已经在事件循环里，同步版会新建 loop 并撞车
+    # （edge-tts 的 list_voices 是 async 的，正好踩这个坑）。
+    return _json({"engines": await voice_tts.list_engines_async(),
+                  "asr": voice_asr_status()})
+
+
+@_guard
+async def api_voice_transcribe(request):
+    """POST /api/artifacts/voice/transcribe —— 音频转文字。
+
+    两种收法：
+      · multipart/form-data 带 audio 字段（浏览器录音直接 POST 文件）
+      · JSON 带 audio_path（已经落盘的文件，比如 agent 侧生成的）
+
+    转写结果**不直接落库**：落哪条房间消息、署名谁，是调用方的决定。
+    这里只回文字，前端拿到后填进输入框，用户确认了再发。
+    """
+    data = await _read_voice_upload(request)
+    if data is None:
+        return _err("没收到音频：用 multipart 的 audio 字段，或 JSON 的 audio_path", 400)
+    audio_path, filename = data
+    import voice_asr
+    try:
+        result = await voice_asr.transcribe(audio_path)
+    except voice_asr.AsrError as exc:
+        return _voice_error(exc)
+    except Exception as exc:
+        return _err(f"转写失败：{exc}", 502, kind="failed")
+    return _json({"ok": True, "source_name": filename, **result})
+
+
+async def _read_voice_upload(request):
+    """从请求里取音频，返回 (绝对路径, 原始文件名) 或 None。
+
+    multipart 分支会把文件存到 data_dir/voice/uploads 下再转写 ——
+    SenseVoice 要的是文件路径，不吃流。上传的文件留着便于复现问题，
+    但**不**做自动清理：清理是另一件事，混在这里会让"转写"这个
+    动作有副作用（删掉用户可能还想听的原始录音）。
+    """
+    store = _store_of(request)
+    if request.content_type and "multipart/form-data" in request.content_type:
+        reader = await request.multipart()
+        field = await reader.next()
+        if field is None or (field.name or "") != "audio":
+            return None
+        out_dir = os.path.join(store.data_dir, "voice", "uploads")
+        os.makedirs(out_dir, exist_ok=True)
+        # 文件名不能直接用客户端给的：可能带路径穿越（../../etc/x）。
+        # 只取 basename，再拼一个 uuid 前缀防重名。
+        raw_name = os.path.basename(field.filename or "audio.wav")
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)[:80] or "audio.wav"
+        dest = os.path.join(out_dir, f"{uuid.uuid4().hex[:12]}-{safe}")
+        size = 0
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = await field.read_chunk(64 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                fh.write(chunk)
+        if size == 0:
+            return None
+        return dest, safe
+    # JSON 分支：audio_path 必须是已存在的文件。
+    # 刻意不接受 URL：让服务端去 fetch 任意 URL 是个 SSRF 入口，
+    # 房间里上传的音频应该来自本机录音，不是外部地址。
+    try:
+        payload = await request.json()
+    except Exception:
+        return None
+    audio_path = (payload or {}).get("audio_path")
+    if not audio_path:
+        return None
+    audio_path = os.path.abspath(str(audio_path))
+    if not os.path.isfile(audio_path):
+        return None
+    return audio_path, os.path.basename(audio_path)
+
+
+@_guard
+async def api_voice_synthesize(request):
+    """POST /api/artifacts/voice/synthesize —— 文字转语音。
+
+    body: {text, engine?, voice?, member_id?, room_id?}
+      · engine/voice 不给时，用成员的 tts_engine/tts_voice（给了 room_id+member_id）
+      · 都不给时用第一个可用引擎（保底：房间要的是"有声音"）
+
+    返回音频的**站内 URL**而不是二进制：前端要把它塞进 <audio src>，
+    给个 URL 比回 base64 省一半带宽，也能被浏览器原生流式播放。
+    """
+    import voice_tts
+    store = _store_of(request)
+    try:
+        payload = await request.json()
+    except Exception:
+        return _err("body 必须是 JSON", 400)
+    payload = payload or {}
+    text = (payload.get("text") or "").strip()
+    if not text:
+        return _err("text 不能为空", 400)
+    engine_id = (payload.get("engine") or "").strip()
+    voice = (payload.get("voice") or "").strip()
+    # 成员级配置兜底：房间成员表上的 tts_engine/tts_voice 是默认值，
+    # 请求里显式给的优先（前端"试听这个音色"就是这么用的）。
+    if not engine_id or not voice:
+        rid = (payload.get("room_id") or "").strip()
+        mid = (payload.get("member_id") or "").strip()
+        if rid and mid:
+            room = store.get_room(rid)
+            if not room:
+                return _err("房间不存在", 404)
+            member = next((m for m in room.get("members", [])
+                           if m.get("member_id") == mid), None)
+            if member is None:
+                return _err("成员不存在", 404)
+            engine_id = engine_id or (member.get("tts_engine") or "")
+            voice = voice or (member.get("tts_voice") or "")
+    try:
+        result = await voice_tts.synthesize(text, store.data_dir, engine_id, voice)
+    except voice_tts.TTSError as exc:
+        return _voice_error(exc)
+    except Exception as exc:
+        return _err(f"合成失败：{exc}", 502, kind="failed")
+    # 把绝对路径换成站内 URL，前端直接能用。
+    fname = os.path.basename(result["path"])
+    result["url"] = f"/api/artifacts/voice/audio/{fname}"
+    return _json({"ok": True, **result})
+
+
+@_guard
+async def api_voice_audio(request):
+    """GET /api/artifacts/voice/audio/<name> —— 取合成/上传的音频。
+
+    只认 data_dir/voice 下的文件，且文件名过一遍白名单：
+    这个端点暴露的是文件系统路径，不收紧的话 ../ 就能读到任意文件。
+    """
+    name = request.match_info["name"]
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+    if safe != name or not safe or safe in (".", ".."):
+        return _err("非法文件名", 400)
+    store = _store_of(request)
+    root = os.path.join(store.data_dir, "voice")
+    path = os.path.abspath(os.path.join(root, safe))
+    # 双重保险：解析后的路径必须仍在 voice 目录下。
+    if not path.startswith(os.path.abspath(root) + os.sep):
+        return _err("非法路径", 400)
+    if not os.path.isfile(path):
+        return _err("音频不存在", 404)
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    return web.FileResponse(path, headers={
+        "Content-Type": mime,
+        "Accept-Ranges": "bytes",
+        # 合成文件名带 uuid，内容不变就是同一个文件，可以放心缓存。
+        "Cache-Control": "public, max-age=86400",
+    })
+
+
 @_guard
 async def api_health(request):
     store = _store_of(request)
@@ -3195,6 +3392,12 @@ def mount(app, console_root=None):
     r.add_get("/api/artifacts/rooms/{rid}/messages", api_room_messages)
     r.add_get("/api/artifacts/rooms/{rid}/deliveries", api_room_deliveries)
     r.add_get("/api/artifacts/rooms/{rid}/events", api_room_events)
+    # 语音端点必须排在 /api/artifacts/{aid} 前面 —— aiohttp 按注册顺序匹配，
+    # 否则 "voice" 会被 {aid} 吃掉，请求落到成果详情上去。
+    r.add_get("/api/artifacts/voice/engines", api_voice_engines)
+    r.add_post("/api/artifacts/voice/transcribe", api_voice_transcribe)
+    r.add_post("/api/artifacts/voice/synthesize", api_voice_synthesize)
+    r.add_get("/api/artifacts/voice/audio/{name}", api_voice_audio)
     r.add_get("/api/artifacts/{aid}", api_get)
     r.add_get("/api/artifacts/{aid}/feedback", api_feedback)
     r.add_post("/api/artifacts/{aid}/annotations", api_add_annotation)

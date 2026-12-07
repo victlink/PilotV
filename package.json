@@ -6,7 +6,7 @@
   "scripts": {
     "test": "npm run test:node && npm run test:python",
     "test:node": "node --test --test-timeout 60000 cli/*.test.mjs scripts/ci/*.test.mjs plugins-src/*/*.test.mjs",
-    "test:python": "PYTHONPATH=. python -m unittest scripts.test_artifacts_events scripts.test_artifacts_part_paths scripts.test_artifacts_text scripts.test_gateway_lifecycle scripts.test_workspace_lite",
+    "test:python": "PYTHONPATH=. python -m unittest scripts.test_artifacts_events scripts.test_artifacts_part_paths scripts.test_artifacts_text scripts.test_gateway_lifecycle scripts.test_workspace_lite scripts.test_voice_room",
     "test:gateway": "cd pilotdeck-mobile/upstream-official && npm run test:src",
     "test:ui": "cd pilotdeck-mobile/upstream-official/ui && pnpm run test",
     "test:full": "npm test && npm run test:gateway && npm run test:ui",
