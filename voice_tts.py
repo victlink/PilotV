@@ -480,7 +480,7 @@ async def synthesize(text: str, data_dir: str, engine_id: str = "",
                 continue
         if engine is None:
             raise TTSError("没有任何可用的 TTS 引擎", ERR_UNAVAILABLE)
-    suffix = ".mp3" if engine.id == "edge-tts" else ".wav"
+    suffix = ".mp3" if engine.id in ("edge-tts",) else ".wav"
     out = new_audio_path(data_dir, suffix)
     try:
         await engine.synth(text, voice, out)
@@ -499,7 +499,7 @@ async def synthesize(text: str, data_dir: str, engine_id: str = "",
             break
         if fallback is None:
             raise
-        suffix = ".mp3" if fallback.id == "edge-tts" else ".wav"
+        suffix = ".mp3" if fallback.id in ("edge-tts",) else ".wav"
         out = new_audio_path(data_dir, suffix)
         engine = fallback
         await engine.synth(text, voice, out)

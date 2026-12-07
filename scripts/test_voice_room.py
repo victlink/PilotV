@@ -439,5 +439,105 @@ class AsrTests(unittest.TestCase):
             asyncio.run(asr.transcribe("/nonexistent/nope.wav"))
 
 
+# ---------------------------------------------------------- Qwen3 远端引擎
+
+
+class Qwen3RemoteTests(unittest.TestCase):
+    """远端 Qwen3 引擎的纯逻辑测试。不碰网络——网络失败路径用假响应测。"""
+
+    def setUp(self):
+        import voice_qwen3_remote
+        self.q3 = voice_qwen3_remote
+
+    def test_remote_url_default_and_override(self):
+        """默认指向 leo-mac；环境变量能覆盖（自定义接入的核心）。"""
+        import os
+        saved = os.environ.pop("PILOTV_QWEN3_VOICE_URL", None)
+        try:
+            self.assertIn("100.117.103.34", self.q3.remote_url())
+            os.environ["PILOTV_QWEN3_VOICE_URL"] = "http://other-host:9000/"
+            self.assertEqual(self.q3.remote_url(), "http://other-host:9000")
+        finally:
+            os.environ.pop("PILOTV_QWEN3_VOICE_URL", None)
+            if saved is not None:
+                os.environ["PILOTV_QWEN3_VOICE_URL"] = saved
+
+    def test_engine_registers_into_registry(self):
+        """注册后成员表单的 tts_engine 下拉才能出现它。"""
+        import voice_qwen3_remote
+        voice_qwen3_remote.register_remote_tts(tts)
+        self.assertIn("qwen3-remote", tts._ENGINES)
+        eng = tts.get_engine("qwen3-remote")
+        self.assertEqual(eng.id, "qwen3-remote")
+        self.assertTrue(eng.freeform_voice)  # CustomVoice/VoiceDesign 都吃
+
+    def test_voices_never_touch_network(self):
+        """列音色是只读操作，不该依赖远端在线。"""
+        eng = tts.get_engine("qwen3-remote") if "qwen3-remote" in tts._ENGINES \
+            else self.q3.Qwen3RemoteTtsEngine()
+        voices = eng.voices()
+        self.assertTrue(voices)
+        self.assertTrue(any(v["id"] for v in voices))
+
+    def test_synth_empty_text_rejected(self):
+        import asyncio
+        eng = self.q3.Qwen3RemoteTtsEngine()
+        with self.assertRaises(tts.TTSError):
+            asyncio.run(eng.synth("   ", "Vivian", "/tmp/unused.wav"))
+
+    def test_transcribe_missing_file(self):
+        import asyncio
+        with self.assertRaises(asr.AsrError):
+            asyncio.run(self.q3.transcribe_remote("/nonexistent/nope.wav"))
+
+    def test_transcribe_returns_same_shape_as_local(self):
+        """远端转写结果结构必须和本地 FunASR 一致，前端不用区分来源。"""
+        payload = {
+            "text": "大家好",
+            "segments": [{"text": "大家好", "start": 0.0, "end": 2.5}],
+        }
+        import json
+
+        async def fake_request(url, data=None, headers=None):
+            return 200, json.dumps(payload).encode()
+
+        import asyncio
+        orig = self.q3._async_request
+        self.q3._async_request = fake_request
+        try:
+            import tempfile, os
+            d = tempfile.mkdtemp()
+            p = os.path.join(d, "a.wav")
+            with open(p, "wb") as fh:
+                fh.write(b"RIFF....WAVE")
+            result = asyncio.run(self.q3.transcribe_remote(p))
+        finally:
+            self.q3._async_request = orig
+        self.assertEqual(result["text"], "大家好")
+        self.assertEqual(result["engine"], "qwen3-remote-asr")
+        self.assertEqual(len(result["segments"]), 1)
+        self.assertEqual(result["segments"][0]["end"], 2.5)
+
+    def test_transcribe_http_error_maps_to_failed(self):
+        import asyncio
+        import tempfile, os
+
+        async def fake_request(url, data=None, headers=None):
+            return 500, b"model not loaded"
+
+        orig = self.q3._async_request
+        self.q3._async_request = fake_request
+        try:
+            d = tempfile.mkdtemp()
+            p = os.path.join(d, "a.wav")
+            with open(p, "wb") as fh:
+                fh.write(b"RIFF")
+            with self.assertRaises(asr.AsrError) as ctx:
+                asyncio.run(self.q3.transcribe_remote(p))
+        finally:
+            self.q3._async_request = orig
+        self.assertEqual(ctx.exception.kind, asr.ERR_FAILED)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

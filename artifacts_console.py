@@ -2894,13 +2894,41 @@ async def api_room_events(request):
 #   · 引擎发现是只读的，前端设置页要单独拉它来填下拉框。
 
 
+def _ensure_qwen3_remote_registered() -> bool:
+    """把远端 Qwen3 TTS 引擎注册进 voice_tts（只注册一次）。
+
+    注册是无条件的：引擎本身零依赖（就是几个 HTTP 调用），远端在不在线
+    由 synth() 时如实报错，不需要在注册阶段探测——探测会把「列引擎」
+    这个只读接口拖成网络敏感操作。返回值只用于日志。
+    """
+    import voice_tts
+    if "qwen3-remote" in voice_tts._ENGINES:
+        return False
+    import voice_qwen3_remote
+    voice_qwen3_remote.register_remote_tts(voice_tts)
+    return True
+
+
 def voice_asr_status() -> dict:
-    """ASR 运行时状态。单独抽出来是因为它被 engines 端点和诊断共用。"""
+    """ASR 运行时状态（同步部分）。单独抽出来是因为它被 engines 端点和诊断共用。
+
+    本地 FunASR 之外还带一份远端 Qwen3-ASR 的静态信息：URL/模型名。
+    远端在线探测是异步的，放在 api_voice_engines 里做（见下）。
+    """
     import voice_asr
     try:
-        return voice_asr.status()
+        local = voice_asr.status()
     except Exception as exc:  # 诊断接口不该因为 ASR 探测失败而 500
-        return {"ready": False, "problems": [str(exc)]}
+        local = {"ready": False, "problems": [str(exc)]}
+    remote = None
+    try:
+        import voice_qwen3_remote
+        remote = {"url": voice_qwen3_remote.remote_url(),
+                  "tts_model": voice_qwen3_remote.DEFAULT_TTS_MODEL,
+                  "asr_model": voice_qwen3_remote.DEFAULT_ASR_MODEL}
+    except Exception:
+        pass
+    return {"local": local, "remote": remote}
 
 
 def _voice_error(exc, fallback_status=502):
@@ -2924,10 +2952,19 @@ async def api_voice_engines(request):
     （带 unavailable_reason），前端才能显示"这个引擎在但缺依赖"。
     """
     import voice_tts
+    _ensure_qwen3_remote_registered()
     # 用异步版：handler 已经在事件循环里，同步版会新建 loop 并撞车
     # （edge-tts 的 list_voices 是 async 的，正好踩这个坑）。
+    asr = voice_asr_status()
+    # 远端在线探测：异步 HTTP，直接在当前事件循环里 await。
+    # 探测失败不抛——引擎列表不该因为远端离线就整页失败。
+    try:
+        import voice_qwen3_remote
+        asr["remote_live"] = await voice_qwen3_remote.status_remote()
+    except Exception:
+        asr["remote_live"] = {"ready": False, "problems": ["探测异常"]}
     return _json({"engines": await voice_tts.list_engines_async(),
-                  "asr": voice_asr_status()})
+                  "asr": asr})
 
 
 @_guard
@@ -2938,6 +2975,7 @@ async def api_voice_transcribe(request):
       · multipart/form-data 带 audio 字段（浏览器录音直接 POST 文件）
       · JSON 带 audio_path（已经落盘的文件，比如 agent 侧生成的）
 
+    engine 字段可选："local"（默认，FunASR）或 "qwen3-remote"。
     转写结果**不直接落库**：落哪条房间消息、署名谁，是调用方的决定。
     这里只回文字，前端拿到后填进输入框，用户确认了再发。
     """
@@ -2945,6 +2983,25 @@ async def api_voice_transcribe(request):
     if data is None:
         return _err("没收到音频：用 multipart 的 audio 字段，或 JSON 的 audio_path", 400)
     audio_path, filename = data
+    # engine 选择：multipart 时从字段里读，JSON 时从 body 里读。
+    engine = ""
+    if request.content_type and "multipart/form-data" in request.content_type:
+        # multipart 已经在 _read_voice_upload 里消费掉了，读不到 engine 字段，
+        # 用默认本地引擎。想指定远端就用 JSON audio_path 那条路。
+        engine = ""
+    else:
+        try:
+            payload = await request.json()
+            engine = (payload or {}).get("engine", "")
+        except Exception:
+            engine = ""
+    if engine == "qwen3-remote":
+        import voice_qwen3_remote
+        try:
+            result = await voice_qwen3_remote.transcribe_remote(audio_path)
+        except Exception as exc:
+            return _voice_error(exc, 502)
+        return _json({"ok": True, "source_name": filename, **result})
     import voice_asr
     try:
         result = await voice_asr.transcribe(audio_path)
@@ -3015,6 +3072,7 @@ async def api_voice_synthesize(request):
     给个 URL 比回 base64 省一半带宽，也能被浏览器原生流式播放。
     """
     import voice_tts
+    _ensure_qwen3_remote_registered()
     store = _store_of(request)
     try:
         payload = await request.json()
