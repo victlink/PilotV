@@ -296,6 +296,11 @@ class WindowsSapiEngine(TTSEngine):
         if not text:
             raise TTSError("要合成的文本为空", ERR_FAILED)
         env = dict(os.environ)
+        # 服务进程（Start-Svc 的 cmd /c 链）里 HOME 可能缺失，PowerShell
+        # 子进程对 %HOME% 的解析会受影响。补一个，保证子进程环境与
+        # 交互 shell 一致。
+        if not env.get("HOME"):
+            env["HOME"] = os.path.expanduser("~")
         env["PILOTV_TTS_TEXT"] = text
         env["PILOTV_TTS_OUT"] = out_path
         env["PILOTV_TTS_VOICE"] = self._clean_voice(voice) or ""

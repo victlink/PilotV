@@ -190,6 +190,13 @@ async def transcribe(audio_path: str, root: str = "") -> dict:
     audio_path = os.path.abspath(audio_path or "")
     if not audio_path or not os.path.isfile(audio_path):
         raise AsrError(f"音频文件不存在：{audio_path}", ERR_FAILED)
+    # ⚠️ Windows 服务的子进程可能继承不到 HOME（Start-Svc 的 cmd /c 链上
+    # 环境被清过）。HOME 缺失时 os.path.expanduser 会把 "~" 当相对路径，
+    # 拼出 "C:\...\\~\\.pilotdeck" 这种不存在的目录，FunASR 打不开 GGUF
+    # 就 exit 5。这里先把 HOME 补上，让 find_binary/model_paths 与子进程
+    # 看到同一个家目录。
+    if not os.environ.get("HOME"):
+        os.environ["HOME"] = os.path.expanduser("~")
     binary = find_binary(root)
     model, vad = model_paths(root)
     # 参数顺序跟上游 funasr-local-mcp.mjs 的 runTranscription 一致：
