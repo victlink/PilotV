@@ -1,0 +1,70 @@
+sequenceDiagram
+    autonumber
+    actor H as 主持人(人)
+    participant UI as 静态房间页 rooms.js
+    participant GW as 5186 pilotv_gateway
+    participant API as 8799 artifacts_console
+    participant ST as artifacts_store
+    participant OR as room_orchestrator
+    participant GT as 18789 GatewayClient
+    participant AG as 成员 M 的会话
+    participant MCP as artifacts-mcp
+    participant TT as voice_tts
+
+    Note over UI,GW: 入口加载
+    H->>UI: 点顶层「语音室」页签 (setActiveTab)
+    UI->>GW: iframe GET /rooms
+    GW->>GW: classifyPath('/rooms') = artifacts
+    GW->>API: GET /rooms
+    API-->>UI: rooms.html (= /artifacts/rooms)
+    UI->>API: GET /api/artifacts/rooms/{rid}
+    API-->>UI: room{speak_order,speak_cursor,speak_state}, members[]{last_input_seq}, deliveries
+
+    Note over H,OR: 主持人点名 / 下一位
+    alt @显示名点名
+        H->>UI: 发送 "@B 总结增量"
+        UI->>API: POST messages {text, author:host, source:human, idempotency_key}
+        API->>ST: post_room_message → 新 seq=S
+        ST-->>OR: bus room.message
+    else 手动「下一位」
+        H->>UI: 点击 #speak-next
+        UI->>API: POST /speak/next
+        API->>OR: speak_next(rid, source=manual)
+        OR->>ST: post_room_message(kind=activity, text="推进到下一位 @B", idem=room:rid:speak-next:cursor:mid)
+        ST-->>OR: 新 seq=S (activity，不进增量窗口)
+    end
+    OR->>ST: begin_speak_turn(rid, B, trigger_seq=S, consumed_seq=max_window_seq)
+    ST-->>OR: True (state=awaiting)
+    ST-->>UI: bus room.speak → SSE
+    UI->>UI: 成员状态刷新 (B=speaking，其余=waiting/listening)
+
+    Note over OR,AG: 增量裁窗 + 用成员自己的模型起 turn
+    OR->>ST: incremental_messages(rid, B.last_input_seq, 200)
+    ST-->>OR: rows(kind∈{text,voice}, seq>游标, 升序)
+    OR->>OR: _instruction = 公告 + 署名原文拼接 + "只总结本次增量" + post_room_message 指引
+    OR->>GT: active_turn_snapshot(sessionKey=B)
+    GT-->>OR: idle
+    OR->>GT: submit_turn{message, modelOverride:{mode:'model',provider,model}}
+    OR->>ST: record_delivery(rid,S,B,'submitted',item_id)
+    GT->>AG: 起 turn（用 B 绑定的模型）
+    Note right of OR: 未轮到者：不 submit / 不 steer / 不回写 / 不合成；<br/>记 listening 或 waiting，60s 超时由 _speak_timeout 自动推进
+
+    Note over AG,TT: 成员自己总结并回写
+    AG->>MCP: post_room_message{room_id, text=总结, author=B, member_id=B, source=agent}
+    MCP->>API: POST /api/artifacts/rooms/{rid}/messages
+    API->>ST: post_room_message(created=True, seq=T)
+    API->>TT: synthesize(总结正文, data_dir, B.tts_engine, B.tts_voice)
+    TT-->>API: {path, engine, voice}
+    API->>ST: update_room_message_audio(rid,T,url,engine,voice)
+    API-->>MCP: {message(T,audio_*), created:true, tts:{ok:true,url}}
+    ST-->>OR: bus room.message(seq=T, author=B, member_id=B)
+    OR->>ST: finish_speak_turn(rid,B)
+    ST->>ST: last_input_seq=MAX(旧, consumed_seq)；cursor+1；state=idle|round_done
+    ST-->>UI: bus room.speak + room.message → SSE
+    UI->>UI: 转录新增总结+TTS播放器；B=done；下一位=waiting
+    OR->>ST: record_delivery(rid,S,B,'completed',final)
+
+    Note over OR: 超时分支（60s 未回写）
+    OR->>ST: skip_speak_turn(rid,B,'timeout')
+    ST->>ST: cursor+1，last_input_seq 不动（不丢内容）
+    ST-->>UI: state=skipped → 自动推进下一位

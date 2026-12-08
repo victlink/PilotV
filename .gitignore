@@ -113,6 +113,8 @@ site/.qa/app/
 # 手工改名的旧前端产物，dist.previous-*/ 与 dist.prev-*/ 都没匹配到这两类
 pilotdeck-mobile/upstream-official/**/dist.bak.*/
 pilotdeck-mobile/upstream-official/**/dist.old.*/
+# 构建前改名保留下来的整目录备份（每个 23MB，可随时重建）
+pilotdeck-mobile/upstream-official/**/dist.prebuild-*/
 
 # 每台机器自己的覆盖项（公网入口域名等），不进仓库
 .env.local

@@ -1,0 +1,93 @@
+classDiagram
+    class ArtifactStore {
+        +str data_dir
+        +EventBus bus
+        +create_room(payload) dict
+        +update_room(rid, payload) dict
+        +get_room(rid) dict
+        +add_room_member(rid, payload) dict
+        +update_room_member(rid, mid, payload) dict
+        +find_member(rid, name) dict
+        +post_room_message(rid, payload) tuple
+        +incremental_messages(rid, after_seq, limit) list
+        +room_messages(rid, after_seq, limit, before_seq) list
+        +get_member_input_seq(rid, mid) int
+        +set_member_input_seq(rid, mid, seq) None
+        +begin_speak_turn(rid, mid, trigger_seq, consumed_seq) bool
+        +finish_speak_turn(rid, mid) bool
+        +skip_speak_turn(rid, mid, reason) bool
+        +reset_speak_round(rid) dict
+        +update_room_message_audio(rid, seq, path, engine, voice) None
+        +record_delivery(rid, seq, mid, state, item_id, reason) None
+        +delivery_state(rid, seq, mid) dict
+    }
+    class RoomOrchestrator {
+        +ArtifactStore store
+        +GatewayClient gateway
+        +ROOM_DELIVERY_BUDGET int
+        +ROOM_SPEAK_TIMEOUT_SEC int
+        +start() None
+        +stop() None
+        +speak_next(room_id, source) dict
+        +speak_skip(room_id, reason) dict
+        +_handle(data) None
+        +_targets(room, msg) list
+        +_listening_targets(room, msg) list
+        +_incremental_window(room, member) tuple
+        +_instruction(room, member, msg, window) str
+        +_model_override(member) dict
+        +_deliver(room, member, msg, trigger_seq) None
+        +_run_turn(params, room_id, seq, mid, item_id) None
+        +_speak_timeout(room_id, mid) None
+    }
+    class GatewayClient {
+        +str url
+        +bool connected
+        +connect() None
+        +request(method, params, timeout) dict
+        +submit_turn(params) dict
+    }
+    class ArtifactsConsole {
+        +api_room_get(req) Response
+        +api_room_update(req) Response
+        +api_room_post_message(req) Response
+        +api_room_speak_next(req) Response
+        +api_room_speak_skip(req) Response
+        +api_room_speak_restart(req) Response
+        +api_room_events(req) StreamResponse
+        +api_voice_synthesize(req) Response
+        +serve_rooms_page(req) Response
+    }
+    class VoiceTTS {
+        +synthesize(text, data_dir, engine_id, voice) dict
+        +list_engines_async() list
+    }
+    class RoomsStaticUI {
+        +renderMembers() None
+        +renderMessage(msg) Node
+        +renderSpeakOrder() None
+        +loadEngines() None
+        +loadModels() None
+        +connectStream(id) None
+        +postSpeak(action) None
+    }
+    class PilotVGateway {
+        +classifyPath(pathname) str
+        +forward(req, res, origin, path, token, stripAuth) None
+        +loadConfigFromEnv(env) dict
+    }
+    class ArtifactsMcp {
+        +post_room_message(args) Result
+        +read_room_messages(args) Result
+    }
+
+    ArtifactsConsole --> ArtifactStore : CRUD / 事件
+    ArtifactsConsole --> VoiceTTS : 总结回写合成
+    ArtifactsConsole --> RoomOrchestrator : speak_next / speak_skip
+    RoomOrchestrator --> ArtifactStore : 裁窗 / 游标 / 投递记账
+    RoomOrchestrator --> GatewayClient : steer_turn / submit_turn
+    GatewayClient --> ArtifactStore : (间接) agent 调 MCP 回写
+    ArtifactsMcp --> ArtifactsConsole : POST messages
+    RoomsStaticUI --> ArtifactsConsole : REST + SSE
+    PilotVGateway --> ArtifactsConsole : /rooms, /artifacts/*, /api/artifacts/*
+    PilotVGateway --> RoomsStaticUI : 静态 dist

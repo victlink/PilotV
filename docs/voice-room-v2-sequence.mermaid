@@ -1,0 +1,90 @@
+%% PilotV voice room v2 — key sequences
+%% Standalone file: avoids CJK-in-GFM parser issues in docs/*.md.
+%% ASCII-only participant/message text; Chinese kept in comments where safe.
+
+sequenceDiagram
+    autonumber
+    participant H as Host (human, mic)
+    participant API as ConsoleAPI (8799)
+    participant ST as ArtifactsStore
+    participant OR as RoomOrchestrator
+    participant GW as GatewayClient (18789)
+    participant SSE as EventBus/SSE
+    participant UI as rooms.js (iframe)
+
+    Note over H,UI: A. INTERRUPT — host says "stop" while member is speaking
+
+    H->>API: POST /rooms/{rid}/messages {author:host, text:"stop"}
+    API->>ST: post_room_message() -> seq=S
+    ST->>SSE: publish room.message
+    SSE-->>OR: _handle(data)
+    OR->>OR: _handle_rollcall: is_host = member.is_host
+    OR->>OR: regex match interrupt words
+    OR->>ST: get_room(rid) -> speak_state=="awaiting", mid, trigger_seq
+    OR->>OR: _cancel_timeout(rid, mid)
+    OR->>GW: request("active_turn_snapshot", {sessionKey, includeEvents:false})
+    GW-->>OR: {active:true, sessionKey, runId:"run_x"}
+    OR->>OR: classify_active_snapshot -> (true, "run_x")
+    OR->>GW: request("abort_turn", {sessionKey, runId:"run_x", reason:"host_interrupt"})
+    GW-->>OR: ok
+    OR->>ST: interrupt_speak_turn(rid, mid, reason)
+    ST->>ST: guard state==awaiting && awaiting_mid==mid
+    ST->>ST: UPDATE rooms SET speak_state='idle', awaiting_*=NULL (cursor unchanged)
+    ST->>SSE: publish room.speak {state:'interrupted', member_id, cursor, reason}
+    OR->>ST: record_delivery(rid, trigger_seq, mid, "interrupted", reason)
+    OR-->>API: {ok:true, delivered:{state:"interrupted"}}
+    API-->>H: 200 {room, delivered}
+    SSE-->>UI: room.speak state=interrupted
+    UI->>UI: suppressedAutoplay.add(mid)
+    UI->>UI: pause every audio under article[data-member-id=mid]
+    UI->>UI: refreshRoom -> badge "interrupted", cursor still on mid
+
+    Note over OR,ST: Race: if finish_speak_turn already won, interrupt_speak_turn returns false
+    Note over OR: -> respond {ok:true, already_finished:true}; no interrupted delivery, no SSE
+
+    Note over H,UI: B. ROLLCALL — host mentions one agent (only model members can be woken)
+
+    H->>UI: hold-to-talk -> MediaRecorder blob
+    UI->>API: POST /voice/transcribe (audio)
+    API-->>UI: {text:"@A please comment"}
+    H->>API: POST /rooms/{rid}/messages {author:host, text, mentions:["A"]}
+    API->>ST: post_room_message -> seq=S
+    ST->>SSE: publish room.message
+    SSE-->>OR: _handle -> _handle_rollcall
+    OR->>OR: is_host true, not interrupt, not next
+    OR->>OR: target = member_by_name("A")
+    OR->>OR: guard target.input_mode == "model"
+    OR->>ST: append_speak_member / set_speak_cursor
+    OR->>ST: begin_speak_turn(rid, mid, S, consumed) -> true
+    OR->>ST: incremental_messages(rid, last_input_seq)
+    OR->>OR: _instruction(announcement + character + background + window)
+    OR->>GW: request("active_turn_snapshot")
+    GW-->>OR: {active:false}
+    OR->>ST: record_delivery(..., "submitted")
+    OR->>GW: submit_turn({sessionKey, message, modelOverride})
+    OR->>OR: _arm_timeout(rid, mid, 60s)
+    OR->>ST: record_delivery(others, "listening")
+    GW-->>ST: agent calls post_room_message (member_id, source=agent)
+    ST->>OR: _handle -> writer_mid == speak_awaiting_member_id
+    OR->>ST: finish_speak_turn -> last_input_seq=MAX(consumed), cursor+1
+    ST->>SSE: publish room.speak {state:'idle'|'round_done', cursor}
+
+    Note over H,UI: C. THEME BRIDGE — parent switches dark, iframe follows without reload
+
+    H->>UI: click theme toggle in main UI
+    UI->>UI: ThemeContext: isDarkMode=true, documentElement.classList.add('dark')
+    UI->>UI: VoiceRoomFrame useEffect([theme])
+    UI->>UI: iframe.contentWindow.postMessage({type:'pilotv-room-theme', value:'dark'}, origin)
+    UI->>UI: rooms.js message listener: check event.origin === location.origin
+    UI->>UI: check data.type === 'pilotv-room-theme'
+    UI->>UI: applyTheme('dark') -> html.classList.add('dark')
+    UI->>UI: localStorage['pilotv-room-theme']='dark'
+    Note over UI: First load path: src="/rooms?theme=dark" is read by initTheme() before first paint
+
+    Note over H,UI: D. FAB — leaving the voice room (voice-room branch renders no side rail)
+
+    H->>UI: click FAB (bottom-right, outside iframe)
+    UI->>UI: menu: chat / files / artifacts / windows
+    H->>UI: pick "artifacts"
+    UI->>UI: MainArea setPaneRequest({view:'artifacts'}) + setActiveTab('chat')
+    UI->>UI: MainAreaContent mounts with showArtifacts=true

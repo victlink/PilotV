@@ -1,0 +1,148 @@
+classDiagram
+    %% PilotV voice room v2 — data models + services
+    %% Standalone file: keeps CJK labels out of Markdown/GFM parsers.
+
+    class rooms {
+        +TEXT id PK
+        +TEXT name
+        +TEXT respond_policy
+        +TEXT speak_order_json
+        +INTEGER speak_cursor
+        +TEXT speak_state
+        +TEXT speak_awaiting_member_id
+        +INTEGER speak_awaiting_seq
+        +INTEGER speak_awaiting_consumed_seq
+        +TEXT speak_awaiting_since
+    }
+
+    class room_members {
+        +TEXT member_id PK
+        +TEXT room_id
+        +TEXT display_name
+        +TEXT role
+        +TEXT session_key
+        +TEXT model
+        +TEXT tts_engine
+        +TEXT tts_voice
+        +TEXT input_mode
+        +INTEGER is_host
+        +TEXT character
+        +TEXT background
+        +TEXT profile_json
+        +INTEGER last_input_seq
+    }
+
+    class room_messages {
+        +TEXT room_id PK
+        +INTEGER seq PK
+        +TEXT author
+        +TEXT member_id
+        +TEXT text
+        +TEXT kind
+        +TEXT source
+        +TEXT state
+        +TEXT audio_path
+        +TEXT fingerprint
+        +TEXT idempotency_key
+    }
+
+    class room_deliveries {
+        +TEXT room_id PK
+        +INTEGER msg_seq PK
+        +TEXT member_id PK
+        +TEXT state
+        +TEXT item_id
+        +TEXT reason
+    }
+
+    class ArtifactsStore {
+        +ROOM_ROLES tuple
+        +ROOM_INPUT_MODES tuple
+        +add_room_member(room_id, payload) dict
+        +update_room_member(room_id, member_id, payload) dict
+        +remove_room_member(room_id, member_id) bool
+        +set_speak_order(room_id, member_ids) dict
+        +append_speak_member(room_id, member_id) list
+        +set_speak_cursor(room_id, cursor) int
+        +begin_speak_turn(room_id, member_id, trigger_seq, consumed_seq) bool
+        +finish_speak_turn(room_id, member_id) bool
+        +skip_speak_turn(room_id, member_id, reason) bool
+        +interrupt_speak_turn(room_id, member_id, reason) bool
+        +reset_speak_round(room_id) dict
+        +get_member_input_seq(room_id, member_id) int
+        +incremental_messages(room_id, after_seq, limit) list
+        +record_delivery(room_id, seq, member_id, state, item_id, reason) void
+        -_backfill_room_member_identity() void
+        -_migrate_room_voice_columns() void
+        -_row_to_member(row) dict
+    }
+
+    class RoomOrchestrator {
+        +gateway GatewayClient
+        +channel_key str
+        +_speak_timeout_tasks dict
+        +_handle(data) void
+        -_handle_rollcall(room, msg) void
+        +speak_next(room_id, source, trigger_msg) dict
+        +speak_skip(room_id, reason) dict
+        +speak_interrupt(room_id, reason) dict
+        +speak_restart(room_id) dict
+        -_deliver(room, member, msg, trigger_seq) void
+        -_abort_member_turn(member, reason) dict
+        -_instruction(room, member, msg, window) str
+        -_incremental_window(room, member) tuple
+        -_model_override(member) dict
+        -_arm_timeout(room_id, mid) void
+        -_cancel_timeout(room_id, mid) void
+        -_speak_timeout(room_id, mid) void
+        -_targets(room, msg) list
+        -_listening_targets(room, msg) list
+    }
+
+    class GatewayClient {
+        +request(method, params, timeout) dict
+        +submit_turn(params) dict
+        +connected bool
+    }
+
+    class ConsoleAPI {
+        +api_room_add_member(request)
+        +api_room_update_member(request)
+        +api_room_speak_next(request)
+        +api_room_speak_skip(request)
+        +api_room_speak_interrupt(request)
+        +api_room_speak_restart(request)
+        +api_room_post_message(request)
+        +_is_rollcall_summary(room, msg, payload) bool
+    }
+
+    class VoiceRoomFrame {
+        +isDarkMode bool
+        +theme str
+        +menuOpen bool
+        +pushTheme() void
+        +onNavigate(view) void
+    }
+
+    class RoomsPage {
+        +applyTheme(value) void
+        +initTheme() void
+        +memberStatus(member) dict
+        +renderMembers() void
+        +renderAudio(msg) void
+        +postSpeak(action) void
+        +connectStream(room_id) void
+    }
+
+    ArtifactsStore "1" --> "*" rooms : owns
+    ArtifactsStore "1" --> "*" room_members : owns
+    ArtifactsStore "1" --> "*" room_messages : owns
+    ArtifactsStore "1" --> "*" room_deliveries : owns
+    rooms "1" --> "*" room_members : contains
+    rooms "1" --> "*" room_messages : transcript
+    rooms "1" --> "*" room_deliveries : per_message_per_member
+    RoomOrchestrator --> ArtifactsStore : reads_and_writes
+    RoomOrchestrator --> GatewayClient : submit_steer_abort
+    ConsoleAPI --> ArtifactsStore : rest_layer
+    ConsoleAPI --> RoomOrchestrator : speak_endpoints
+    VoiceRoomFrame --> RoomsPage : iframe_plus_theme_bridge
