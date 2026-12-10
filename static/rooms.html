@@ -125,6 +125,8 @@
             <p class="live-main-status" id="live-main-status"></p>
             <span class="live-main-tag">主视频</span>
           </div>
+          <!-- 直播字幕：对话文字直接叠在画面上，输出窗口（OBS 采集）里也可见 -->
+          <div id="stage-caption" class="stage-caption" hidden></div>
           <div class="live-main-bar">
             <span class="live-main-badges" id="live-main-badges"></span>
             <button id="live-main-pin" type="button" class="switch" hidden
@@ -141,25 +143,20 @@
         </div>
       </div>
 
-      <div id="messages-wrap">
+      <!-- 转录区不再单独显示：对话文字直接叠在上方直播舞台上（#stage-caption），
+           这里保留 DOM（隐藏）只为承载 TTS 音频播放器与打断定位，不能删。 -->
+      <div id="messages-wrap" hidden>
         <p id="messages-empty" class="empty" hidden>还没有消息。发一条 @某成员 的消息试试。</p>
         <div id="messages" aria-label="有序房间转录" role="log"></div>
       </div>
 
       <p id="mic-hint" class="muted mic-hint" hidden>话筒已静音：开启话筒后才能发言</p>
 
-      <!-- 对话框：对齐主项目 Composer 的形态——一个圆角输入框，底部一条工具行，
-           右下角是话筒开关 + 语音输入 + 发送。默认只服务主持人（房间主入口）；
-           发言身份切到 external_audio 成员时，录音走该成员绑定的音源设备。 -->
+      <!-- 对话框：就是主持人的发言入口。署名取「设置 → 成员」里配的主持人显示名，
+           不在对话框里选；右侧只留一个话筒（点一下语音输入）+ 发送。 -->
       <form id="send" class="composer">
         <div class="composer-box">
-          <div class="composer-row">
-            <label class="composer-author">署名<input name="author" value="小明" required maxlength="80" autocomplete="off"></label>
-            <label class="composer-source">发言身份
-              <select id="voice-source" aria-label="发言身份（默认主持人）"></select>
-            </label>
-          </div>
-          <label class="composer-text">消息（用 @显示名 点名；主持人 @ 谁谁才开口）
+          <label class="composer-text">主持人发言（@显示名 可点名下一位发言）
             <textarea name="text" required maxlength="20000" rows="2"></textarea>
           </label>
           <p id="mention-hint" class="muted"></p>
@@ -168,9 +165,7 @@
             <label class="audio-device-pick" hidden>
               <select id="audio-input-device" aria-label="音频输入设备（线路输入/虚拟声卡）"></select>
             </label>
-            <button id="mic-toggle" type="button" class="composer-icon" aria-pressed="true"
-                    title="话筒：静音后主持人不发送任何内容，开启即发言">🎙</button>
-            <button id="record" type="button" class="composer-icon record" title="语音输入：点一下开始录音，再点结束并转写">🎤</button>
+            <button id="record" type="button" class="composer-icon record" title="语音输入：点一下开始录音，再点结束并转写">🎙</button>
             <button type="submit" class="composer-send" title="发送">➤</button>
           </div>
         </div>
@@ -210,6 +205,13 @@
             </label>
             <button type="submit">保存房间信息</button>
           </form>
+          <!-- 话筒静音开关：不是发言控件，是房间状态，收在设置里。
+               对话框就是主持发言，常开；要临时静音到这里关。 -->
+          <div class="mic-setting-row">
+            <button id="mic-toggle" type="button" class="switch" aria-pressed="true"
+                    title="话筒静音：关闭后主持人发不出任何内容">🎙 话筒开</button>
+            <span class="muted">主持人话筒，默认开启；静音后对话框发言会被拦住。</span>
+          </div>
         </section>
 
         <section class="drawer-section">

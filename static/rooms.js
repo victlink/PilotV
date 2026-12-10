@@ -140,22 +140,18 @@ function setSelectOptions(select, items, placeholder) {
   }
 }
 
-/** 渲染「发言身份」下拉：主持人 + 所有 external_audio 成员。
- *  话筒（microphone）只给主持人；其它 agent 走外部音源，不占用话筒。 */
+/** 对话框固定是主持人发言（voiceSourceMode 恒为 'host'）。
+ *  外部音源成员只在「添加角色」里配置，不从对话框切换身份 —— 话筒只给主持。 */
 function renderVoiceSources() {
-  const sel = $('voice-source');
-  if (!sel) return;
-  const items = [{ value: 'host', label: '主持人（话筒）' }];
-  for (const m of members) {
-    if (inputModeOf(m) === 'external_audio') {
-      items.push({ value: m.member_id || m.id, label: `${m.display_name}（外部音源）` });
-    }
-  }
-  const current = items.some((i) => i.value === voiceSourceMode) ? voiceSourceMode : 'host';
-  voiceSourceMode = current;
-  setSelectOptions(sel, items, '');
-  sel.value = current;
+  voiceSourceMode = 'host';
   applyVoiceSourceDevice();
+}
+
+/** 主持人的显示名：对话框发言就用它署名，取自「设置 → 成员」里配的主持。
+ *  没有主持人时退回空串，让后端按默认逻辑记名，而不是在对话框里让用户手填。 */
+function hostAuthorName() {
+  const host = hostMember();
+  return host ? (host.display_name || '') : '';
 }
 
 /** 根据发言身份切换设备选择器的显隐与当前设备。 */
@@ -412,7 +408,7 @@ function renderLiveControls() {
   const host = hostMember();
   const on = hostMicOn();
   if (btn) {
-    btn.textContent = on ? '🎙' : '🔇';
+    btn.textContent = on ? '🎙 话筒开' : '🔇 话筒已静音';
     btn.setAttribute('aria-pressed', String(on));
     if (host && inputModeOf(host) === 'model') {
       // 模型控制的主持人是 agent 自己在说，话筒开关对人无效 ——
@@ -452,29 +448,23 @@ function hostMicOn() {
   return !roomData || Number(roomData.host_mic_on) !== 0;
 }
 
-/** 话筒静音时锁住主持人的录音与输入；外部音源（线路/虚拟声卡）发言不受主持话筒影响。
+/** 对话框就是主持发言：话筒静音时锁住录音与输入。
  *  不能只靠后端 409，那样用户会以为页面坏了。 */
 function applyComposerLocks() {
-  const isHost = voiceSourceMode === 'host';
-  const on = isHost ? hostMicOn() : true;
+  const on = hostMicOn();
   const record = $('record');
   if (record) {
     record.disabled = !on;
-    record.title = !isHost
-      ? '外部音源录音：用该成员绑定的线路输入/虚拟声卡说话'
-      : (on ? '语音输入：点一下开始录音，再点结束并转写'
-            : '话筒已静音：开启话筒后才能录音');
+    record.title = on ? '语音输入：点一下开始录音，再点结束并转写'
+                      : '话筒已静音：在设置里开启话筒后才能录音';
   }
-  // 话筒开关始终可见；是否禁用由 renderLiveControls 按"主持是不是模型"决定。
   const form = $('send');
   if (!form) return;
   const text = form.elements.text;
   const submit = form.querySelector('button[type="submit"]');
   if (text) {
     text.disabled = !on;
-    text.placeholder = !isHost
-      ? '外部音源成员发言（线路输入/虚拟声卡）'
-      : (on ? '' : '话筒已静音：开启话筒后才能发言');
+    text.placeholder = on ? '' : '话筒已静音：在设置里开启话筒后才能发言';
   }
   if (submit) submit.disabled = !on;
 }
@@ -1291,7 +1281,7 @@ async function postSpeak(action) {
   if (btn) btn.disabled = true;
   try {
     const out = await api(`/${encodeURIComponent(room)}/speak/${action}`, {
-      method: 'POST', body: { actor: ($('send').elements.author || {}).value || '' },
+      method: 'POST', body: { actor: hostAuthorName() },
     });
     if (out.delivered && out.delivered.state === 'skipped') {
       showError(new Error(out.delivered.reason || '发言未投递'));
@@ -1376,9 +1366,27 @@ async function loadTranscript() {
     $('messages-empty').hidden = all.length > 0;
     for (const m of all) box.appendChild(renderMessage(m));
     if (nearBottom) box.scrollTop = box.scrollHeight;
+    renderCaption(all);
   } finally {
     refreshing = false;
   }
+}
+
+/** 直播字幕：把最新一条发言叠到直播舞台上。转录区已隐藏，这是观众（含 OBS
+ *  输出窗口）唯一看文字的地方。文字一律 textContent，不碰 innerHTML。 */
+function renderCaption(all) {
+  const cap = $('stage-caption');
+  if (!cap) return;
+  const last = all && all.length ? all[all.length - 1] : null;
+  if (!last || !(last.text || '').trim()) {
+    cap.hidden = true;
+    cap.replaceChildren();
+    return;
+  }
+  const author = el('span', 'caption-author', (last.author || last.role || '发言') + '：');
+  const text = el('span', 'caption-text', last.text);
+  cap.replaceChildren(author, text);
+  cap.hidden = false;
 }
 
 function renderMessage(m) {
@@ -1923,35 +1931,28 @@ $('speak-interrupt').onclick = () => postSpeak('interrupt').catch(showError);
 
 onForm('send', async (data) => {
   if (!room) throw new Error('请先选一个房间');
-  // 外部音源成员用线路/虚拟声卡发言，不受主持人话筒静音影响；
-  // 主持人自己发言仍要守住静音（回车提交/脚本触发会绕过 disabled，后端还有 409 兜底）。
-  const isHost = voiceSourceMode === 'host';
-  if (isHost && !hostMicOn()) throw new Error('话筒已静音：开启话筒后才能发言');
+  // 对话框就是主持发言：静音守卫不能只靠 disabled
+  //（回车提交/脚本触发会绕过它，后端还有 409 兜底）。
+  if (!hostMicOn()) throw new Error('话筒已静音：在设置里开启话筒后才能发言');
   if (!(data.text || '').trim()) throw new Error('消息正文不能为空');
 
-  let author = data.author;
-  let memberId = null;
-  if (!isHost) {
-    const m = members.find((x) => (x.member_id || x.id) === voiceSourceMode);
-    if (!m) throw new Error('发言身份对应的成员已不存在，请重新选择');
-    author = m.display_name; // 后端静音闸门按 display_name 判断，外部音源用成员自己的名字
-    memberId = m.member_id || m.id;
-  }
-
-  const signature = JSON.stringify([room, voiceSourceMode, author, data.text]);
+  // 署名取设置里配的主持人显示名，不在对话框里手填。
+  const author = hostAuthorName();
+  const signature = JSON.stringify([room, author, data.text]);
   // 幂等键：同一条消息重试（网络抖动、按钮连点）只落一条。
   if (!pendingSend || pendingSend.signature !== signature) {
     pendingSend = { signature, key: crypto.randomUUID() };
   }
-  const body = {
-    text: data.text,
-    author,
-    role: 'user',
-    source: isHost ? 'human' : 'external_audio',
-    idempotency_key: pendingSend.key,
-  };
-  if (memberId) body.member_id = memberId;
-  await api(`/${encodeURIComponent(room)}/messages`, { method: 'POST', body });
+  await api(`/${encodeURIComponent(room)}/messages`, {
+    method: 'POST',
+    body: {
+      text: data.text,
+      author,
+      role: 'user',
+      source: 'human',
+      idempotency_key: pendingSend.key,
+    },
+  });
   pendingSend = null;
   $('send').elements.text.value = '';
   await loadTranscript();
@@ -1986,7 +1987,7 @@ $('mic-toggle').onclick = () => {
   const btn = $('mic-toggle');
   if (btn) {
     btn.disabled = true;
-    btn.textContent = next ? '🎙' : '🔇';
+    btn.textContent = next ? '🎙 话筒开' : '🔇 话筒已静音';
     btn.setAttribute('aria-pressed', String(next));
   }
   (async () => {
@@ -2018,16 +2019,9 @@ $('open-output').onclick = openOutputWindow;
 $('output-fullscreen').onclick = toggleOutputFullscreen;
 $('output-close').onclick = () => window.close();
 
-/** 右上角下拉 + 跟随背景 + 发言身份/音源设备选择。 */
+/** 右上角下拉 + 跟随背景（对话框固定主持发言，不再有发言身份下拉）。 */
 initStageMenus();
 $('toggle-follow-bg').onclick = () => applyFollowBg(!followBgMode);
-if ($('voice-source')) {
-  $('voice-source').onchange = () => {
-    voiceSourceMode = $('voice-source').value || 'host';
-    applyVoiceSourceDevice();
-    applyComposerLocks();
-  };
-}
 if ($('audio-input-device')) {
   $('audio-input-device').onchange = () => {
     audioInputDeviceId = $('audio-input-device').value || '';
