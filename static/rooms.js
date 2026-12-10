@@ -1118,7 +1118,8 @@ function applyStageFree(on, options) {
   }
   applyStageLayout();
   const bar = $('stage-layerbar');
-  if (bar) bar.hidden = !stageFree;
+  // 输出窗口是给 OBS 采的干净画面：图层条只在控制页出现。
+  if (bar) bar.hidden = !stageFree || outputMode;
   // 字幕框的空态显示规则跟着布局走（自由布局下空框也要看得见、能拖）。
   const box = captionBox();
   setCaptionVisible(box ? box.children.length > 0 : false);
@@ -3545,13 +3546,6 @@ applyVideoPos();
 initVideoDrag();
 syncVideoWrap();
 
-// 自由布局：先按上次的选择恢复（输出窗口也走这一条，所以两边看到的完全一致），
-// 再挂图层拖动/缩放手柄。房间还没选时 stageLayout 用默认值，选完房间再按房间读。
-stageFree = readStageFree();
-stageLayout = readStageLayout(room);
-applyStageFree(stageFree, { silent: true });
-initLayerEditing();
-
 /** 启动：URL 指定的房间 > 上次打开的房间 > 列表第一个。
  *  嵌入模式下 URL 一定有 room（左侧栏点哪间就是哪间）；没有就停在空态，
  *  不去替用户猜他想进哪一间。
@@ -3560,6 +3554,12 @@ initLayerEditing();
   const initial = initStageMode();
   // 横竖屏要在第一帧就定好：晚了会先按竖屏画一遍再跳成横屏（页面抖一下）。
   initOrientation();
+  // 自由布局必须在 initStageMode 之后：outputMode（?output=1）决定图层条是否
+  // 出现 —— 输出窗口是给 OBS 采的干净画面，不能带编辑控件。
+  stageFree = readStageFree();
+  stageLayout = readStageLayout(room);
+  applyStageFree(stageFree, { silent: true });
+  initLayerEditing();
   try {
     if (initial) {
       await select(initial);
