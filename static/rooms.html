@@ -11,9 +11,15 @@
 <body>
 <header>
   <a href="/" class="brand">PilotV</a>
+  <!-- 手机/窄屏：房间列表是抽屉，靠这个按钮拉出来（宽屏下 .mobile-only 不显示）。 -->
+  <button id="toggle-rooms" type="button" class="mobile-only"
+          aria-controls="rooms-panel" aria-expanded="false" title="房间列表">☰ 房间</button>
   <h1>群聊</h1>
   <span id="connection" role="status" aria-live="polite">连接中</span>
 </header>
+
+<!-- 抽屉遮罩：点一下关掉房间列表（只在窄屏、抽屉打开时显示）。 -->
+<div id="rooms-scrim" aria-hidden="true"></div>
 
 <p id="error" role="alert" hidden></p>
 <p id="notice" role="status" aria-live="polite" hidden></p>
@@ -25,6 +31,8 @@
     <div class="panel-head">
       <h2>房间</h2>
       <button id="refresh" type="button">刷新</button>
+      <!-- 抽屉形态下的关闭键（宽屏常驻列表时不需要）。 -->
+      <button id="close-rooms" type="button" class="mobile-only" title="收起房间列表">✕</button>
     </div>
     <div id="rooms" role="list"></div>
     <p class="muted rooms-hint">右键房间可删除</p>

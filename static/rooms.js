@@ -1125,6 +1125,16 @@ function syncOrientationPreset() {
 
 /** 画布尺寸：按可用空间和播出比例（竖屏 9:16 / 横屏 16:9）算，宁可有留白，
  *  也不把画布拉变形 —— 输出窗口里的画面必须和控制页看到的比例一致。 */
+/* 画布尺寸 = 宿主宽度 × 真实剩余高度。
+ *
+ * 原来高度写死 `innerHeight - 320`：那是给 PC 右栏量出来的经验值。
+ * 手机上页头+输入框只有 200 出头 → 画布被白扣 100 多像素；平板横屏
+ * 反而会超出视口。所以改成**实测**画布下面那几个块的高度。
+ *
+ * 三档策略（与 rooms.css 的断点一致）：
+ *   PC/平板横屏：整块画布必须落在视口内（一眼看全）。
+ *   平板竖屏：允许比视口高一点点（最多 1.15 倍），把宽度用起来。
+ *   手机：铺满宽优先，最多 1.15 屏高（页面滚动）；横屏矮视口按 1 屏算。 */
 function fitStage() {
   const stage = $('stage');
   if (!stage || outputMode) return;
@@ -1133,16 +1143,127 @@ function fitStage() {
   // 退回 window.innerWidth —— 那会把画布算得比右栏宽，直接盖到输入框上。
   const availW = (host && host.clientWidth) || 0;
   if (!availW) return;
-  // 页头 + 控制条 + 图层条 + 输入框 + 上下留白，先扣掉再看还剩多少高度。
-  const availH = Math.max(240, window.innerHeight - 320);
+
+  const compact = window.matchMedia('(max-width: 899px)').matches;
+  const phone = window.matchMedia('(max-width: 600px)').matches;
+  const shortViewport = window.innerHeight <= 500;
   const ratio = orientationMode === 'landscape' ? 16 / 9 : 9 / 16;
-  let w = availW;
+  const sr = stage.getBoundingClientRect();
+
+  // 横屏矮视口是左右分栏（画布在左、输入框在右）：可用宽度要扣掉输入框那一列。
+  // 这里用断点判断而不是量位置 —— 量位置会跟"画布多宽"互相影响，容易来回震荡。
+  const landscapeShort = window.matchMedia('(max-height: 500px) and (max-width: 899px)').matches;
+  let availWEff = availW;
+  const composer = $('send');
+  if (landscapeShort && composer) {
+    const cw = composer.getBoundingClientRect().width || 0;
+    if (cw > 0) availWEff = Math.max(160, availW - cw - 8);
+  }
+
+  // 画布下方还有：图层条 / 话筒提示 / 输入框。按 display 过滤，量真实高度；
+  // 落在画布右侧的（左右分栏时）不算"下方"，只算和画布同列的。
+  let below = 0;
+  for (const el of [document.querySelector('.live-controls'),
+                    $('stage-layerbar'), $('mic-hint'), $('send')]) {
+    if (!el || getComputedStyle(el).display === 'none') continue;
+    if (landscapeShort && el === composer) continue;  // 分栏：输入框在画布右边
+    const r = el.getBoundingClientRect();
+    if (r.left >= sr.right - 8) continue;        // 在画布右边
+    if (r.top <= sr.top + 4) continue;           // 在画布上边
+    below += r.height || 0;
+  }
+  below += 24;                                   // 画布上下留白
+  const above = Math.max(0, sr.top);
+  const availH = Math.max(180, window.innerHeight - above - below);
+
+  let w = availWEff;
   let h = w / ratio;
-  if (h > availH) { h = availH; w = h * ratio; }
-  stage.style.width = Math.round(w) + 'px';
-  stage.style.height = Math.round(h) + 'px';
+  if (phone && !shortViewport) {
+    h = Math.min(h, window.innerHeight * 1.15);
+  } else if (compact) {
+    // 平板竖屏：宁可小一点也不要被吸底输入框压住（横屏矮视口才允许一屏高）。
+    h = Math.min(h, shortViewport ? Math.max(availH, window.innerHeight) : availH);
+  } else if (h > availH) {
+    h = availH;
+  }
+  w = h * ratio;
+  const wpx = Math.round(w) + 'px';
+  const hpx = Math.round(h) + 'px';
+  // 幂等：尺寸没变就别写内联样式，否则 ResizeObserver 会自己触发自己。
+  if (stage.style.width === wpx && stage.style.height === hpx) return;
+  stage.style.width = wpx;
+  stage.style.height = hpx;
 }
-window.addEventListener('resize', fitStage);
+
+/** 合并到下一帧再算（一帧内多次布局变化只排一次）。 */
+let fitPending = false;
+function scheduleFit() {
+  if (fitPending) return;
+  fitPending = true;
+  requestAnimationFrame(() => { fitPending = false; fitStage(); });
+}
+
+/** 视口变化（旋转、改窗口大小、手机地址栏收放）。 */
+function onViewportChange() {
+  // 手机弹软键盘会让 innerHeight 骤减：正在输入时别重排舞台（画面会跳）。
+  const ae = document.activeElement;
+  if (ae && ae.closest && ae.closest('.composer')) return;
+  fitStage();
+}
+
+/* ---- 窄屏：房间列表抽屉（≤899px 才有意义，宽屏下按钮本身不显示）---- */
+function setRoomsOpen(open) {
+  const on = !!open;
+  document.documentElement.classList.toggle('rooms-open', on);
+  const btn = $('toggle-rooms');
+  if (btn) btn.setAttribute('aria-expanded', String(on));
+}
+
+function initResponsive() {
+  const btn = $('toggle-rooms');
+  if (btn) {
+    btn.addEventListener('click', () => {
+      setRoomsOpen(!document.documentElement.classList.contains('rooms-open'));
+    });
+  }
+  const scrim = $('rooms-scrim');
+  if (scrim) scrim.addEventListener('click', () => setRoomsOpen(false));
+  const closeBtn = $('close-rooms');
+  if (closeBtn) closeBtn.addEventListener('click', () => setRoomsOpen(false));
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape'
+        && document.documentElement.classList.contains('rooms-open')) {
+      setRoomsOpen(false);
+    }
+  });
+  window.addEventListener('resize', onViewportChange);
+  window.addEventListener('orientationchange', onViewportChange);
+  // 画布下面那几个块的高度是会变的：成员条的下拉框要等 /models 回来才填满、
+  // 图层条随编辑开关出现/收起、输入框随行数变高。用 ResizeObserver 盯住它们，
+  // 高度一确定就把画布重算一遍 —— 否则"刷新前后画布尺寸不一样"（几何记不住）。
+  if (typeof ResizeObserver !== 'undefined') {
+    try {
+      const ro = new ResizeObserver(scheduleFit);
+      for (const sel of ['#room-detail', '.live-controls', '#stage-layerbar', '#send']) {
+        const el = document.querySelector(sel);
+        if (el) ro.observe(el);
+      }
+    } catch (e) { /* 老浏览器：只靠 resize 事件 */ }
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', onViewportChange);
+  }
+  // 变宽到桌面档就把抽屉状态摘掉，否则再缩回来会"自己开着"。
+  try {
+    const mq = window.matchMedia('(min-width: 900px)');
+    const onChange = () => {
+      if (mq.matches) setRoomsOpen(false);
+      fitStage();
+    };
+    if (mq.addEventListener) mq.addEventListener('change', onChange);
+    else if (mq.addListener) mq.addListener(onChange);
+  } catch (e) { /* 老浏览器：最多少这一层自动收抽屉 */ }
+}
 
 /** 复位成当前方向的常用构图（连同脱出图标栏的图标一起归位）。 */
 function resetStageLayout() {
@@ -2714,6 +2835,8 @@ async function select(id) {
   pumpSpeechQueue();
   if (settingsOpen) fillRoomSettingsForm();
   try { localStorage.setItem('pilotv-room-last', id); } catch (e) { /* 忽略 */ }
+  // 窄屏：选了房间就把房间抽屉收起来（否则它一直盖着刚打开的舞台）。
+  if (document.documentElement.classList.contains('rooms-open')) setRoomsOpen(false);
   // 控制页切房间：输出窗口跟着切（它自己也会重接视频流）。
   notifyOutput({ room: id });
   // 引擎/模型列表只拉一次，但要等成员渲染完再拉：
@@ -2723,6 +2846,8 @@ async function select(id) {
   if (!embedMode) await loadRooms();
   await loadTranscript();
   connectStream(id);
+  // 所有块都渲染完再排一次：这一遍才是"最终尺寸"（刷新前后必须一致）。
+  scheduleFit();
 }
 
 /** 停掉某个成员正在播的语音（打断时用）。
@@ -3881,6 +4006,8 @@ syncVideoWrap();
   const initial = initStageMode();
   // 横竖屏要在第一帧就定好：晚了会先按竖屏画一遍再跳成横屏（页面抖一下）。
   initOrientation();
+  // 窄屏抽屉 + 视口变化重排（含手机软键盘的抖动保护）。
+  initResponsive();
   // 舞台布局必须在 initStageMode 之后：outputMode（?output=1）决定图层条是否
   // 出现 —— 输出窗口是给 OBS 采的干净画面，不能带编辑控件。
   stageFree = readStageFree();

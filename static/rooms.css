@@ -1697,3 +1697,261 @@ body.output .stage-caption.is-empty { display: none !important; }
 }
 .layerbar-row button:hover { border-color: var(--brand); color: var(--brand); }
 #layer-reset { font-size: 12px; }
+
+/* ==========================================================================
+   屏幕自适应：PC / 平板 / 手机 × 横竖屏
+   --------------------------------------------------------------------------
+   三档（按视口宽度，不看 UA）：
+     ≥1181px  PC      —— 左侧房间列表 320px + 右栏舞台，整页限宽 1240 居中
+     900–1180 平板横屏/小笔记本 —— 列表收窄到 260px
+     ≤899    平板竖屏/手机 —— 列表变左侧抽屉（☰ 房间），主区单列，
+                            输入框吸底，画布尺寸由 fitStage() 按真实占位重算
+   ≤600 再叠一层"手机"规则：画布允许略高于一屏（页面滚动），保证铺满宽度；
+   横屏矮视口（≤500px 高）压缩页头/工具栏，把高度让给舞台。
+   触摸设备另外把按钮撑到 40px 命中区、给刘海留 safe-area。
+   ========================================================================== */
+
+/* 只在窄屏出现的控件（房间抽屉按钮）。 */
+.mobile-only { display: none; }
+/* 嵌入模式（主界面 iframe）没有房间列表，抽屉按钮必须一起藏掉。 */
+body.embed #toggle-rooms,
+body.embed #close-rooms { display: none !important; }
+#rooms-scrim { display: none; }
+
+/* 默认允许纵向 swipe 滚页面：原来 #stage 写死 touch-action: none，手机上
+   手指按在舞台上就再也滚不动页面（舞台几乎占满一屏）。
+   拖动只从几个小抓手开始，所以把 none 收到抓手自己身上就够了。 */
+#stage { touch-action: pan-y; }
+.layer-grip,
+.layer-pan,
+.layer-resize { touch-action: none; }
+
+/* 触摸设备：按钮给够手指头的命中区（桌面鼠标不受影响）。 */
+@media (pointer: coarse) {
+  button, .switch, .composer-icon, .composer-send { min-height: 40px; }
+  .layerbar-row button { min-width: 30px; min-height: 30px; }
+  .room-button { min-height: 44px; }
+}
+
+/* ---- 平板横屏 / 小笔记本（列表收窄，别把舞台挤成一条） ---- */
+@media (min-width: 900px) and (max-width: 1180px) {
+  main {
+    grid-template-columns: 260px minmax(0, 1fr);
+    gap: 16px;
+    padding: 16px 12px;
+    max-width: 1100px;
+  }
+  #rooms-panel { padding-right: 14px; }
+}
+
+/* ---- 平板竖屏 / 手机：房间列表变抽屉，主区单列 ---- */
+@media (max-width: 899px) {
+  .mobile-only { display: inline-flex; align-items: center; gap: 4px; }
+  #toggle-rooms { padding: 5px 10px; font-size: 12px; }
+
+  main {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    max-width: none;
+    padding: 10px 10px 0;
+  }
+
+  /* 房间列表 = 左侧抽屉：不占主区宽度，点房间后自动收起（见 rooms.js）。 */
+  #rooms-panel {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 70;
+    width: min(320px, 86vw);
+    margin: 0;
+    padding: 12px 14px calc(24px + env(safe-area-inset-bottom));
+    overflow-y: auto;
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    border-bottom: 0;
+    box-shadow: 18px 0 44px rgb(0 0 0 / 22%);
+    transform: translateX(-102%);
+    visibility: hidden;
+    transition: transform .22s ease, visibility .22s;
+  }
+  html.rooms-open #rooms-panel { transform: none; visibility: visible; }
+  html.rooms-open #rooms-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 69;
+    background: rgb(0 0 0 / 45%);
+  }
+
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 66;
+    gap: 10px;
+    padding: calc(6px + env(safe-area-inset-top)) 12px 6px;
+  }
+  header h1 { font-size: 14px; }
+  #connection { font-size: 11px; padding: 2px 8px; }
+
+  /* 工具条：标题 + 三个开关在手机上会换行，压紧一点少占高度。 */
+  #room-pane .room-head { gap: 6px; padding-bottom: 4px; }
+  .room-head h2 { font-size: 15px; }
+  .room-head #room-id { display: none; }
+  .stage-switches { gap: 4px; }
+  .stage-switches .switch { padding: 4px 8px; font-size: 11px; }
+
+  /* 画布：尺寸由 fitStage() 写内联，这里只收紧留白/圆角。 */
+  #stage { margin: 6px auto 8px; border-radius: 10px; }
+
+  /* 图层条：窄屏改成横向滚动一行，别折成三行吃掉画布高度。
+     标题那行字（"图层（层号越大越靠前）"）在手机上纯属占地方，藏掉。 */
+  .stage-layerbar { gap: 6px; margin-bottom: 8px; padding: 6px 8px; font-size: 11px; }
+  .stage-layerbar > .muted { display: none; }
+  .layerbar-rows {
+    flex-wrap: nowrap;
+    align-items: center;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+  .layerbar-row, #layer-reset { flex: 0 0 auto; }
+  #layer-reset { white-space: nowrap; }
+
+  /* 输入框**不吸底**：手机上画布是满宽的 9:16，吸底会把画面（尤其是
+     压在底部的字幕层）永久盖掉，滚动也救不回来。留在文档流里，滑到底
+     什么都在、什么都不挡。底部留 safe-area 给 Home 条。 */
+  .composer {
+    margin: 8px 0 calc(8px + env(safe-area-inset-bottom));
+  }
+  .composer-box { padding: 8px 10px; border-radius: 12px; }
+  .composer-text { font-size: 12px; line-height: 1.35; }
+  .composer-text textarea { min-height: 44px; height: 46px; }
+
+  #messages { max-height: 46vh; }
+
+  /* 设置抽屉占满整屏（手机上右滑 440px 的抽屉用不了）。 */
+  #settings-drawer {
+    top: 0;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    border-left: 0;
+    padding: 0 14px calc(28px + env(safe-area-inset-bottom));
+  }
+  .drawer-head { margin: 0 -14px 10px; padding: calc(10px + env(safe-area-inset-top)) 14px 10px; }
+  .audio-device-pick select { max-width: 100%; }
+
+  /* 右键菜单在触摸屏上没入口，但保留（长按后仍可能触发）。 */
+  .rooms-hint { display: none; }
+}
+
+/* ---- 手机（竖屏）：画布优先铺满宽度，允许比一屏略高（页面滚动） ---- */
+@media (max-width: 600px) {
+  /* 公告是静态说明（设置里也有），手机上它白占 40px 高度，藏掉换给画布。 */
+  #bulletin { display: none; }
+  .composer-text textarea { min-height: 40px; }
+  .panel-head h2 { font-size: 15px; }
+  #create { margin: 10px 0; padding: 10px 12px; }
+  label { font-size: 12px; }
+  .speak-order-item { padding: 6px 8px; }
+}
+
+/* ---- 手机横屏 / 矮视口：高度比宽度稀缺，压缩一切非舞台的东西 ---- */
+@media (max-height: 500px) and (max-width: 899px) {
+  header { padding: 2px 10px; gap: 8px; }
+  header h1 { display: none; }
+  #room-pane .room-head { padding-bottom: 2px; }
+  .room-head h2 { font-size: 13px; }
+  .stage-switches .switch { padding: 2px 6px; font-size: 10px; }
+  .stage-layerbar { display: none; }
+  /* 横屏矮视口：竖向空间几乎不够放一块 9:16 画布，改成**左右分栏** ——
+     画布在左、输入框在右（844×390 这种尺寸下这是唯一能同时看全两者的排法）。 */
+  /* 舞台和输入框都在 #room-detail 里（房间头/公告在外面）。 */
+  #room-detail {
+    display: flex;
+    /* 基样式是 column（舞台在上、输入框在下）：这里必须显式改回 row，
+       否则 flex-wrap 会把输入框排到下一行，看起来像"根本没生效"。 */
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 8px;
+  }
+  #bulletin { display: none; }          /* 公告在这种高度下只会把画布挤没 */
+  .live-controls { display: none; }     /* 视频设备/成员数：横屏手机上不常用 */
+  /* 水平 margin 必须写 0：基样式的 `margin: ... auto ...` 在 flex 里会吃掉
+     全部剩余空间，把舞台和输入框推到屏幕两头（中间空一大片）。 */
+  #stage { flex: 0 0 auto; margin: 4px 0 6px; }
+  #send {
+    /* 宽度写死 300px 并且 min-width: 0：flex 的自动最小尺寸会用输入框的
+       max-content（约 414px），一撑就把整列挤到第二行去了。 */
+    flex: 0 0 300px;
+    width: 300px;
+    min-width: 0;
+    max-width: 46%;
+    position: static;
+    margin: 0;
+    padding: 0;
+    border-top: 0;
+    background: none;
+  }
+  #send .composer-text,
+  #send .composer-box { min-width: 0; }
+  #mic-hint { flex: 1 1 100%; margin: 0; }
+
+  /* 输入框从"上下两行"压成"左右一行"，否则它会吃掉 150px
+     高度 —— 390 高的屏幕里那几乎是全部可用空间。 */
+  .composer { margin-top: 0; padding-top: 0; }
+  .composer-box {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    gap: 6px;
+    padding: 6px 8px;
+  }
+  .composer-text textarea { min-height: 30px; height: 30px; max-height: 22vh; }
+  .composer-actions { flex-wrap: nowrap; gap: 6px; }
+  .composer-icon, .composer-send { width: 32px; height: 32px; min-height: 32px; }
+}
+
+
+/* ---- 提示条不参与布局 ----
+ * #notice / #error 原来是文档流里的块：一出现就把下面的舞台往下推，
+ * 画布被迫重算变矮（"复位布局"之后画面会缩一下），提示自动消失后也不回收。
+ * 改成右上角的浮层：出现/消失都不动布局，几何尺寸也就稳定了。 */
+#notice,
+#error {
+  position: fixed;
+  top: calc(56px + env(safe-area-inset-top));
+  right: 16px;
+  left: auto;
+  z-index: 90;
+  max-width: min(440px, calc(100vw - 32px));
+  margin: 0;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 18%);
+}
+@media (max-width: 899px) {
+  #notice,
+  #error {
+    top: calc(50px + env(safe-area-inset-top));
+    right: 10px;
+    left: 10px;
+    max-width: none;
+  }
+}
+
+/* ---- 画布很窄时（手机满宽 / 缩小的画面层）----
+ * 画面层的两个抓手原来并排放在顶部正中（✥ 在 50%，✂ 在 50%+64px）。
+ * 画布只有 250-370px 宽、画面层又被拖窄时，右边的「✂ 取景」会被挤出画布、
+ * 被 #stage 的 overflow:hidden 裁掉 —— 取景就点不到了。窄画布改成上下两行。 */
+@container (max-width: 520px) {
+  html.stage-free #stage .live-main .layer-grip {
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 10px;
+    padding: 0 6px;
+  }
+  html.stage-free #stage .live-main .layer-grip.layer-pan {
+    top: 24px;
+    left: 50%;
+  }
+}

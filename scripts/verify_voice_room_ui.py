@@ -294,6 +294,22 @@ def main():
     check("orchestrator", orch_text, [
         "def _is_casual_ack", "_ACK_WORDS",
     ])
+    # 屏幕自适应：窄屏房间列表是抽屉、画布尺寸按真实占位算、视口变化要重排。
+    check("rooms.html", text["html"], [
+        'id="toggle-rooms"', 'id="close-rooms"', 'id="rooms-scrim"',
+        'class="mobile-only"',
+    ])
+    check("rooms.js", text["js"], [
+        "function initResponsive", "function setRoomsOpen",
+        "function onViewportChange", "matchMedia('(max-width: 899px)')",
+        "matchMedia('(max-height: 500px) and (max-width: 899px)')",
+    ])
+    check("rooms.css", text["css"], [
+        "@media (max-width: 899px)", "@media (max-width: 600px)",
+        "@media (min-width: 900px) and (max-width: 1180px)",
+        "@media (max-height: 500px) and (max-width: 899px)",
+        "env(safe-area-inset-bottom)", "touch-action: pan-y",
+    ])
     # 回归闸门：语音只在输出窗口放 —— 控制页一旦也播，两边就是双份声音。
     if "voiceEnabled && autoplayAgent && !outputMode" in text["js"]:
         failures.append(
