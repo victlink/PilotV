@@ -69,15 +69,35 @@
     <div class="panel-head room-head">
       <h2 id="title">选择或创建房间</h2>
       <span id="room-id" class="muted"></span>
-      <!-- 语音/视频/透明三个开关：语音是本页的主开关（关掉即纯文字房间），
-           视频把摄像头/采集卡铺在对话区，透明把文字层底色去掉（给 OBS 叠加）。 -->
+      <!-- 右上角功能键：同类整合为两个下拉（显示 / 布局）+ 设置。
+           语音/视频/透明/跟随背景都是"画面显示"类，收进「显示」；
+           横竖屏/独立窗口都是"画面布局"类，收进「布局」（选横竖屏默认开独立窗口）。
+           所有原 id 都保留在下拉项里，旧逻辑与静态契约仍按 id 取控件。 -->
       <div id="stage-switches" class="stage-switches" hidden>
-        <button id="toggle-voice" type="button" class="switch" aria-pressed="true"
-                title="语音：agent 发言用 TTS 发声（关掉 = 纯文字聊天室）">🔊 语音</button>
-        <button id="toggle-video" type="button" class="switch" aria-pressed="false"
-                title="视频：把摄像头 / 采集卡画面铺在对话区">🎥 视频</button>
-        <button id="toggle-transparent" type="button" class="switch" aria-pressed="false"
-                title="透明：文字背后不铺底色，便于叠加到其他画面（OBS 浏览器源）">◻ 透明</button>
+        <div class="stage-menu">
+          <button id="display-menu-btn" type="button" class="switch" aria-haspopup="true" aria-expanded="false"
+                  title="显示：语音、视频、透明叠加、跟随背景">🖥 显示</button>
+          <div id="display-menu" class="stage-menu-panel" role="menu" hidden>
+            <button id="toggle-voice" type="button" class="switch" aria-pressed="true"
+                    title="语音：agent 发言用 TTS 发声（关掉 = 纯文字聊天室）">🔊 语音</button>
+            <button id="toggle-video" type="button" class="switch" aria-pressed="false"
+                    title="视频：把摄像头 / 采集卡画面铺在对话区">🎥 视频</button>
+            <button id="toggle-transparent" type="button" class="switch" aria-pressed="false"
+                    title="透明：文字背后不铺底色，便于叠加到其他画面（OBS 浏览器源）">◻ 透明</button>
+            <button id="toggle-follow-bg" type="button" class="switch" aria-pressed="false"
+                    title="跟随背景：视频画面铺满舞台作底图，文字浮在画面上（配合透明更好）">🖼 跟随背景</button>
+          </div>
+        </div>
+        <div class="stage-menu">
+          <button id="layout-menu-btn" type="button" class="switch" aria-haspopup="true" aria-expanded="false"
+                  title="布局：竖屏/横屏默认打开独立输出窗口，全屏在窗口里操作">🪟 布局</button>
+          <div id="layout-menu" class="stage-menu-panel" role="menu" hidden>
+            <button id="toggle-orientation" type="button" class="switch" aria-pressed="false"
+                    title="横屏 / 竖屏：切换会默认打开独立输出窗口，方便拖进 OBS">⇋ 横屏</button>
+            <button id="open-output" type="button" class="switch"
+                    title="弹出独立的直播画面窗口（无聊天与控制条），拖进 OBS 当窗口源">📺 独立窗口</button>
+          </div>
+        </div>
         <button id="open-settings" type="button" class="switch"
                 title="房间设置：房间信息、成员、发言顺序">⚙ 设置</button>
       </div>
@@ -115,12 +135,6 @@
         <div id="stage-roster" class="live-rail" aria-label="参与角色"></div>
 
         <div class="live-controls">
-          <button id="mic-toggle" type="button" class="switch" aria-pressed="true"
-                  title="话筒：静音后主持人不发送任何内容，开启即发言">🎙 话筒开</button>
-          <button id="toggle-orientation" type="button" class="switch" aria-pressed="false"
-                  title="横屏 / 竖屏：只影响这个页面的直播舞台布局">⇋ 横屏</button>
-          <button id="open-output" type="button" class="switch"
-                  title="弹出独立的直播画面窗口（无聊天与控制条），拖进 OBS 当窗口源；窗口里可一键全屏">📺 输出窗口</button>
           <span id="capacity-badge" class="capacity-badge">成员 0/6</span>
           <select id="video-device" aria-label="视频设备"></select>
           <span id="stage-media-state" class="muted" role="status" aria-live="polite"></span>
@@ -134,20 +148,31 @@
 
       <p id="mic-hint" class="muted mic-hint" hidden>话筒已静音：开启话筒后才能发言</p>
 
+      <!-- 对话框：对齐主项目 Composer 的形态——一个圆角输入框，底部一条工具行，
+           右下角是话筒开关 + 语音输入 + 发送。默认只服务主持人（房间主入口）；
+           发言身份切到 external_audio 成员时，录音走该成员绑定的音源设备。 -->
       <form id="send" class="composer">
-        <div class="composer-row">
-          <label class="composer-author">署名<input name="author" value="小明" required maxlength="80" autocomplete="off"></label>
-          <div class="voice-bar">
-            <button id="record" type="button" class="record">🎙 按住说话</button>
-            <span id="record-state" class="muted" role="status" aria-live="polite"></span>
+        <div class="composer-box">
+          <div class="composer-row">
+            <label class="composer-author">署名<input name="author" value="小明" required maxlength="80" autocomplete="off"></label>
+            <label class="composer-source">发言身份
+              <select id="voice-source" aria-label="发言身份（默认主持人）"></select>
+            </label>
           </div>
-        </div>
-        <label class="composer-text">消息（用 @显示名 点名；主持人 @ 谁谁才开口）
-          <textarea name="text" required maxlength="20000" rows="2"></textarea>
-        </label>
-        <p id="mention-hint" class="muted"></p>
-        <div class="composer-actions">
-          <button type="submit">发送</button>
+          <label class="composer-text">消息（用 @显示名 点名；主持人 @ 谁谁才开口）
+            <textarea name="text" required maxlength="20000" rows="2"></textarea>
+          </label>
+          <p id="mention-hint" class="muted"></p>
+          <div class="composer-actions">
+            <span id="record-state" class="muted" role="status" aria-live="polite"></span>
+            <label class="audio-device-pick" hidden>
+              <select id="audio-input-device" aria-label="音频输入设备（线路输入/虚拟声卡）"></select>
+            </label>
+            <button id="mic-toggle" type="button" class="composer-icon" aria-pressed="true"
+                    title="话筒：静音后主持人不发送任何内容，开启即发言">🎙</button>
+            <button id="record" type="button" class="composer-icon record" title="语音输入：点一下开始录音，再点结束并转写">🎤</button>
+            <button type="submit" class="composer-send" title="发送">➤</button>
+          </div>
         </div>
       </form>
 
@@ -201,8 +226,13 @@
               <select name="input_mode" id="member-input-mode">
                 <option value="model">model — 模型生成，由主持人点名后发言</option>
                 <option value="microphone">microphone — 话筒输入（人说话，经 ASR 转写）</option>
-                <option value="external_audio" disabled>external_audio — 外部音源（P1 支持）</option>
+                <option value="external_audio">external_audio — 外部音源（线路输入/虚拟声卡/其他 app 语音输出，经 ASR 转写）</option>
               </select>
+            </label>
+
+            <label id="audio-device-field" hidden>音源设备（外部音源专用）
+              <select name="audio_device" id="audio-device-select"></select>
+              <span class="muted">枚举本机所有音频输入：线路输入、虚拟声卡（如 VB-Cable）、其它 app 的语音输出（把它路由到虚拟声卡）。</span>
             </label>
 
             <label class="inline">

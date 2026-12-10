@@ -75,6 +75,117 @@ function applyTransparent(on) {
   }
 }
 
+/** 跟随背景：视频画面铺满舞台作底图，文字浮在画面上（配合透明模式更适合 OBS 叠加）。 */
+function applyFollowBg(on) {
+  followBgMode = !!on;
+  document.documentElement.classList.toggle('room-follow-bg', followBgMode);
+  const btn = $('toggle-follow-bg');
+  if (btn) btn.setAttribute('aria-pressed', String(followBgMode));
+}
+
+/** 右上角下拉开合：显示 / 布局互斥，点面板内部之外自动收起。 */
+function closeStageMenus(except) {
+  for (const [trigger, panel] of [['display-menu-btn', 'display-menu'],
+                                  ['layout-menu-btn', 'layout-menu']]) {
+    if (except === panel) continue;
+    const p = $(panel);
+    const b = $(trigger);
+    if (p) p.hidden = true;
+    if (b) b.setAttribute('aria-expanded', 'false');
+  }
+}
+function toggleStageMenu(panelId, triggerId) {
+  const panel = $(panelId);
+  if (!panel) return;
+  const willOpen = panel.hidden;
+  closeStageMenus(willOpen ? panelId : null);
+  panel.hidden = !willOpen;
+  const b = $(triggerId);
+  if (b) b.setAttribute('aria-expanded', String(willOpen));
+}
+function initStageMenus() {
+  const dBtn = $('display-menu-btn');
+  const lBtn = $('layout-menu-btn');
+  if (dBtn) dBtn.onclick = () => toggleStageMenu('display-menu', 'display-menu-btn');
+  if (lBtn) lBtn.onclick = () => toggleStageMenu('layout-menu', 'layout-menu-btn');
+  document.addEventListener('click', (event) => {
+    const sw = $('stage-switches');
+    if (sw && !sw.contains(event.target)) closeStageMenus(null);
+  });
+}
+
+/** 枚举本机音频输入设备：麦克风、线路输入、虚拟声卡（VB-Cable 等）、
+ *  被系统当作输入设备的「其它 app 语音输出」（把 app 输出路由到虚拟声卡即可）。
+ *  enumerateDevices 在拿到麦克风授权前 label 可能为空，这里用通用名兜底。 */
+async function listAudioInputDevices() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.filter((d) => d.kind === 'audioinput' && d.deviceId);
+  } catch (e) {
+    return [];
+  }
+}
+
+function setSelectOptions(select, items, placeholder) {
+  if (!select) return;
+  select.replaceChildren();
+  const ph = el('option', '', placeholder);
+  ph.value = '';
+  select.appendChild(ph);
+  for (const item of items) {
+    const opt = el('option', '', item.label);
+    opt.value = item.value;
+    select.appendChild(opt);
+  }
+}
+
+/** 渲染「发言身份」下拉：主持人 + 所有 external_audio 成员。
+ *  话筒（microphone）只给主持人；其它 agent 走外部音源，不占用话筒。 */
+function renderVoiceSources() {
+  const sel = $('voice-source');
+  if (!sel) return;
+  const items = [{ value: 'host', label: '主持人（话筒）' }];
+  for (const m of members) {
+    if (inputModeOf(m) === 'external_audio') {
+      items.push({ value: m.member_id || m.id, label: `${m.display_name}（外部音源）` });
+    }
+  }
+  const current = items.some((i) => i.value === voiceSourceMode) ? voiceSourceMode : 'host';
+  voiceSourceMode = current;
+  setSelectOptions(sel, items, '');
+  sel.value = current;
+  applyVoiceSourceDevice();
+}
+
+/** 根据发言身份切换设备选择器的显隐与当前设备。 */
+/** 从成员的 profile_json 里解析绑定的音源设备（外部音源专用）。 */
+function audioDeviceOf(member) {
+  if (!member) return '';
+  if (member.audio_device || member.audio_device_id) {
+    return member.audio_device || member.audio_device_id;
+  }
+  try {
+    const p = JSON.parse(member.profile_json || '{}');
+    return p.audio_device || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function applyVoiceSourceDevice() {
+  const pick = document.querySelector('.audio-device-pick');
+  const isExternal = voiceSourceMode !== 'host';
+  if (pick) pick.hidden = !isExternal;
+  const sel = $('audio-input-device');
+  if (sel && isExternal) {
+    const m = members.find((x) => (x.member_id || x.id) === voiceSourceMode);
+    const bound = audioDeviceOf(m);
+    if (bound) audioInputDeviceId = bound;
+    if (audioInputDeviceId) sel.value = audioInputDeviceId;
+  }
+}
+
 function setSettingsOpen(on) {
   settingsOpen = !!on;
   const drawer = $('settings-drawer');
@@ -301,7 +412,7 @@ function renderLiveControls() {
   const host = hostMember();
   const on = hostMicOn();
   if (btn) {
-    btn.textContent = on ? '🎙 话筒开' : '🔇 话筒已静音';
+    btn.textContent = on ? '🎙' : '🔇';
     btn.setAttribute('aria-pressed', String(on));
     if (host && inputModeOf(host) === 'model') {
       // 模型控制的主持人是 agent 自己在说，话筒开关对人无效 ——
@@ -328,6 +439,7 @@ function renderLiveControls() {
   if (hint) hint.hidden = on;
   applyComposerLocks();
   applyMemberFormLocks();
+  renderVoiceSources();
 }
 
 /** 人数上限（后端已归一成 1..9，这里再兜一次底）。 */
@@ -340,21 +452,29 @@ function hostMicOn() {
   return !roomData || Number(roomData.host_mic_on) !== 0;
 }
 
-/** 话筒静音时锁住录音与输入：不能只靠后端 409，那样用户会以为页面坏了。 */
+/** 话筒静音时锁住主持人的录音与输入；外部音源（线路/虚拟声卡）发言不受主持话筒影响。
+ *  不能只靠后端 409，那样用户会以为页面坏了。 */
 function applyComposerLocks() {
-  const on = hostMicOn();
+  const isHost = voiceSourceMode === 'host';
+  const on = isHost ? hostMicOn() : true;
   const record = $('record');
   if (record) {
     record.disabled = !on;
-    record.title = on ? '按住说话' : '话筒已静音：开启话筒后才能录音';
+    record.title = !isHost
+      ? '外部音源录音：用该成员绑定的线路输入/虚拟声卡说话'
+      : (on ? '语音输入：点一下开始录音，再点结束并转写'
+            : '话筒已静音：开启话筒后才能录音');
   }
+  // 话筒开关始终可见；是否禁用由 renderLiveControls 按"主持是不是模型"决定。
   const form = $('send');
   if (!form) return;
   const text = form.elements.text;
   const submit = form.querySelector('button[type="submit"]');
   if (text) {
     text.disabled = !on;
-    text.placeholder = on ? '' : '话筒已静音：开启话筒后才能发言';
+    text.placeholder = !isHost
+      ? '外部音源成员发言（线路输入/虚拟声卡）'
+      : (on ? '' : '话筒已静音：开启话筒后才能发言');
   }
   if (submit) submit.disabled = !on;
 }
@@ -416,6 +536,12 @@ function applyOrientation(value, options) {
   renderLiveMain();
   // 布局变了，转录区高度跟着变：切完把人送到最新消息，别停在半空。
   if (!opt.silent) scrollMessages();
+  // 选横屏/竖屏（用户主动切）默认打开独立输出窗口，方便直接拖进 OBS；
+  // 首次载入/静默初始化不弹窗，避免一进房间就冒出一个窗口。
+  if (opt.openOutput && typeof openOutputWindow === 'function') {
+    openOutputWindow();
+    closeStageMenus(null);
+  }
 }
 
 function scrollMessages() {
@@ -643,6 +769,7 @@ function initStageMode() {
   outputMode = q.get('output') === '1';
   if (outputMode) document.body.classList.add('output');
   if (q.get('transparent') === '1') applyTransparent(true);
+  if (q.get('followbg') === '1') applyFollowBg(true);
   return (q.get('room') || '').trim() || null;
 }
 
@@ -699,6 +826,10 @@ let pinnedMemberId = null;
 let orientationMode = 'portrait';
 // 输出窗口全屏态：只影响输出窗口按钮文案。
 let outputFullscreen = false;
+// ---- 界面调整（下拉整合 + 外部音源）----
+let followBgMode = false;      // 跟随背景：视频铺满舞台作底图，文字浮其上
+let voiceSourceMode = 'host';  // 发言身份：'host' 或外部音源成员的 member_id
+let audioInputDeviceId = '';   // 当前发言身份绑定的音频输入设备（线路/虚拟声卡）
 // 被主持人打断的成员：本轮不再自动播它的音频（"本轮"边界 = 换人发言）。
 // 服务端已合成的音频文件保留，只是不自动播 —— 用户还能手动点播放器。
 const suppressedAutoplay = new Set();
@@ -1497,10 +1628,16 @@ async function toggleRecord() {
     return;
   }
   let streamLocal;
+  // 外部音源身份用绑定的设备（线路输入/虚拟声卡）；主持人用系统默认话筒。
+  const isExternal = voiceSourceMode !== 'host';
+  const audioConstraints = (isExternal && audioInputDeviceId)
+    ? { audio: { deviceId: { exact: audioInputDeviceId } } }
+    : { audio: true };
   try {
-    streamLocal = await navigator.mediaDevices.getUserMedia({ audio: true });
+    streamLocal = await navigator.mediaDevices.getUserMedia(audioConstraints);
   } catch (err) {
-    showError(new Error('拿不到麦克风：' + ((err && err.message) || err)));
+    showError(new Error((isExternal ? '拿不到所选音源设备' : '拿不到麦克风')
+      + '：' + ((err && err.message) || err)));
     return;
   }
   recorderChunks = [];
@@ -1695,6 +1832,11 @@ function syncSessionField() {
   if (hint) {
     hint.textContent = needSession ? 'model 必填' : '话筒/外部音源不需要会话';
   }
+  // 外部音源才显示设备选择：线路输入/虚拟声卡/其它 app 路由进来的音源。
+  const audioField = $('audio-device-field');
+  if (audioField) audioField.hidden = mode !== 'external_audio';
+  const audioSel = $('audio-device-select');
+  if (audioSel) audioSel.required = mode === 'external_audio';
 }
 
 if ($('member-input-mode')) {
@@ -1717,6 +1859,11 @@ onForm('member', async (data) => {
     tts_engine: (data.tts_engine || '').trim(),
     tts_voice: (data.tts_voice || '').trim(),
   };
+  // 外部音源成员把绑定的设备塞进 profile_json（后端把它当自由 JSON 字符串存取），
+  // 这样不必为音源设备单开一列；主持人/模型成员不带这个字段。
+  if (data.input_mode === 'external_audio' && data.audio_device) {
+    body.profile_json = JSON.stringify({ audio_device: data.audio_device });
+  }
   // 其余字符串字段"空串即不传"：store 里 None 和 '' 是两回事，
   // 发了空串会把「没配」写成「配了个空值」。
   for (const k of ['character', 'background', 'session_key', 'model',
@@ -1776,26 +1923,35 @@ $('speak-interrupt').onclick = () => postSpeak('interrupt').catch(showError);
 
 onForm('send', async (data) => {
   if (!room) throw new Error('请先选一个房间');
-  // 话筒静音守卫：不能只靠按钮 disabled —— 回车提交、脚本触发、
-  // 或者静音瞬间正按着发送，都会绕过 disabled。后端还有一道 409 兜底。
-  if (!hostMicOn()) throw new Error('话筒已静音：开启话筒后才能发言');
-  // 人数与署名无关，但空正文也不要白跑一趟。
+  // 外部音源成员用线路/虚拟声卡发言，不受主持人话筒静音影响；
+  // 主持人自己发言仍要守住静音（回车提交/脚本触发会绕过 disabled，后端还有 409 兜底）。
+  const isHost = voiceSourceMode === 'host';
+  if (isHost && !hostMicOn()) throw new Error('话筒已静音：开启话筒后才能发言');
   if (!(data.text || '').trim()) throw new Error('消息正文不能为空');
-  const signature = JSON.stringify([room, data.author, data.text]);
+
+  let author = data.author;
+  let memberId = null;
+  if (!isHost) {
+    const m = members.find((x) => (x.member_id || x.id) === voiceSourceMode);
+    if (!m) throw new Error('发言身份对应的成员已不存在，请重新选择');
+    author = m.display_name; // 后端静音闸门按 display_name 判断，外部音源用成员自己的名字
+    memberId = m.member_id || m.id;
+  }
+
+  const signature = JSON.stringify([room, voiceSourceMode, author, data.text]);
   // 幂等键：同一条消息重试（网络抖动、按钮连点）只落一条。
   if (!pendingSend || pendingSend.signature !== signature) {
     pendingSend = { signature, key: crypto.randomUUID() };
   }
-  await api(`/${encodeURIComponent(room)}/messages`, {
-    method: 'POST',
-    body: {
-      text: data.text,
-      author: data.author,
-      role: 'user',
-      source: 'human',
-      idempotency_key: pendingSend.key,
-    },
-  });
+  const body = {
+    text: data.text,
+    author,
+    role: 'user',
+    source: isHost ? 'human' : 'external_audio',
+    idempotency_key: pendingSend.key,
+  };
+  if (memberId) body.member_id = memberId;
+  await api(`/${encodeURIComponent(room)}/messages`, { method: 'POST', body });
   pendingSend = null;
   $('send').elements.text.value = '';
   await loadTranscript();
@@ -1830,7 +1986,7 @@ $('mic-toggle').onclick = () => {
   const btn = $('mic-toggle');
   if (btn) {
     btn.disabled = true;
-    btn.textContent = next ? '🎙 话筒开' : '🔇 话筒已静音';
+    btn.textContent = next ? '🎙' : '🔇';
     btn.setAttribute('aria-pressed', String(next));
   }
   (async () => {
@@ -1851,15 +2007,46 @@ $('mic-toggle').onclick = () => {
   })();
 };
 
-/** 横屏 / 竖屏：纯布局切换，状态记在 localStorage。 */
+/** 横屏 / 竖屏：切布局并默认打开独立输出窗口，状态记在 localStorage。 */
 $('toggle-orientation').onclick = () => {
-  applyOrientation(orientationMode === 'landscape' ? 'portrait' : 'landscape');
+  applyOrientation(orientationMode === 'landscape' ? 'portrait' : 'landscape',
+    { openOutput: true });
 };
 
 /** 输出窗口：控制页弹出它；窗口内按钮是全屏和关闭。 */
 $('open-output').onclick = openOutputWindow;
 $('output-fullscreen').onclick = toggleOutputFullscreen;
 $('output-close').onclick = () => window.close();
+
+/** 右上角下拉 + 跟随背景 + 发言身份/音源设备选择。 */
+initStageMenus();
+$('toggle-follow-bg').onclick = () => applyFollowBg(!followBgMode);
+if ($('voice-source')) {
+  $('voice-source').onchange = () => {
+    voiceSourceMode = $('voice-source').value || 'host';
+    applyVoiceSourceDevice();
+    applyComposerLocks();
+  };
+}
+if ($('audio-input-device')) {
+  $('audio-input-device').onchange = () => {
+    audioInputDeviceId = $('audio-input-device').value || '';
+  };
+}
+// 外部音源设备的枚举结果同时供"发言身份设备选择"和"添加角色表单"使用。
+async function refreshAudioDevices() {
+  const devices = await listAudioInputDevices();
+  const items = devices.map((d, i) => ({
+    value: d.deviceId,
+    label: d.label || `音频输入 ${i + 1}`,
+  }));
+  setSelectOptions($('audio-input-device'), items, '（默认设备）');
+  setSelectOptions($('audio-device-select'), items, '（默认设备）');
+  if (audioInputDeviceId) {
+    const sel = $('audio-input-device');
+    if (sel && items.some((x) => x.value === audioInputDeviceId)) sel.value = audioInputDeviceId;
+  }
+}
 
 // 点主位本身 = 复位成主持人（和「回主持」同一个语义，两个入口都留着：
 // 按钮显式，点主位顺手）。
@@ -1877,12 +2064,15 @@ $('video-device').onchange = () => {
   if (videoStream) startVideo().catch(showError);
 };
 
-// 插拔采集卡/摄像头后设备名会变，列表跟着刷新。
+// 插拔采集卡/摄像头/虚拟声卡后设备名会变，列表跟着刷新。
 if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
   navigator.mediaDevices.addEventListener('devicechange', () => {
     if (videoStream) loadVideoDevices().catch(() => {});
+    refreshAudioDevices().catch(() => {});
   });
 }
+// 首次枚举：此时麦克风可能未授权、label 为空；用户点录音授权后会再触发 devicechange。
+refreshAudioDevices().catch(() => {});
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && settingsOpen) setSettingsOpen(false);

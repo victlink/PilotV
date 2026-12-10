@@ -442,6 +442,36 @@ a { color: var(--link); }
   color: var(--text);
 }
 
+/* ---- 右上角功能下拉（显示 / 布局）----
+ * 同类功能收进一个下拉，避免一整排按钮挤在标题栏。
+ * 面板绝对定位到触发按钮下方，点外部/切换其它菜单时由 JS 关闭。 */
+.stage-menu { position: relative; }
+.stage-menu-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 172px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 18%);
+}
+.stage-menu-panel[hidden] { display: none; }
+.stage-menu-panel .switch {
+  width: 100%;
+  text-align: left;
+  border-radius: 8px;
+  border-color: transparent;
+  background: transparent;
+}
+.stage-menu-panel .switch:hover { background: var(--panel-2); }
+
 /* ---- 直播舞台（v4） ----
  * 形态是"直播"不是"对话"：一个主视频位 + 一条成员图标栏 + 一条主持控制条。
  * 竖屏（默认）：主视频 9:16 居中，图标栏在下方横向滚动。
@@ -760,13 +790,83 @@ html.orient-portrait .live-main { margin: 0 auto; }
 #room-detail { display: flex; flex-direction: column; min-height: calc(100vh - 210px); }
 #messages-wrap { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 120px; gap: 6px; }
 #messages { flex: 1 1 auto; max-height: none; min-height: 120px; }
-.composer { display: grid; gap: 8px; margin: 12px 0 0; flex: 0 0 auto; }
+/* ---- 对话框：对齐主项目 Composer 的形态 ----
+ * 一个圆角输入框承载正文，底部一条工具行放话筒/语音/发送。
+ * 默认只服务主持人；发言身份切到外部音源成员时才显示设备选择。 */
+.composer { margin: 12px 0 0; flex: 0 0 auto; }
+.composer-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+}
+.composer-box:focus-within {
+  border-color: color-mix(in srgb, var(--brand) 55%, var(--line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 12%, transparent);
+}
 .composer-row { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
-.composer-author { max-width: 140px; }
-.voice-bar { margin: 0; }
-.composer-text textarea { min-height: 52px; }
-.composer-actions { display: flex; justify-content: flex-end; }
-.composer-actions button { min-width: 96px; }
+.composer-author { max-width: 160px; }
+.composer-source { max-width: 220px; }
+.composer-source select { max-width: 100%; font-size: 12px; }
+.composer-text textarea {
+  min-height: 52px;
+  max-height: 40vh;
+  resize: vertical;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  line-height: 1.6;
+  outline: none;
+}
+.composer-text textarea::placeholder { color: var(--muted); }
+.composer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.composer-actions #record-state { margin-right: auto; }
+.composer-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+.composer-icon:hover:not(:disabled) { border-color: var(--brand); }
+.composer-icon.recording {
+  background: color-mix(in srgb, var(--danger) 16%, var(--panel));
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.composer-icon[aria-pressed="false"] { opacity: 0.55; }
+.composer-send {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: var(--brand);
+  color: #fff;
+  font-size: 18px;
+  cursor: pointer;
+}
+.composer-send:disabled { opacity: 0.4; cursor: not-allowed; }
+.audio-device-pick select { max-width: 240px; font-size: 12px; }
 
 /* ---- 房间设置抽屉 ---- */
 #settings-drawer {
@@ -821,6 +921,28 @@ body.embed #stage { --live-main-h: min(46vh, 420px); }
 body.embed .live-rail { min-height: 96px; }
 body.embed .live-main-avatar { width: 64px; height: 64px; font-size: 26px; }
 body.embed #room-empty { margin-top: 12px; }
+
+/* ---- 跟随背景 ----
+ * 让视频画面铺满整个舞台当底图，文字浮在画面上。配合透明模式效果最好。
+ * 只在视频流存在时可见；没开视频时这组样式是空操作。 */
+html.room-follow-bg #room-pane { background: transparent; }
+html.room-follow-bg .live-main { overflow: hidden; }
+html.room-follow-bg .live-main:has(video:not([hidden])) #stage-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 1;
+}
+html.room-follow-bg .live-main:has(video:not([hidden])) .live-main-ph {
+  background: transparent;
+  border-color: transparent;
+}
+html.room-follow-bg .live-main:has(video:not([hidden])) .live-main-name,
+html.room-follow-bg .live-main:has(video:not([hidden])) .live-main-status {
+  text-shadow: 0 1px 4px rgba(0, 0, 0, .85);
+}
 
 /* ---- 透明模式（叠到其他画面上，通常配 OBS 浏览器源） ---- */
 html.room-transparent,
