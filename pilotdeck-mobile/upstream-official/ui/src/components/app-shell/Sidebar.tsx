@@ -42,6 +42,8 @@ import {
   Settings2,
   MessageSquarePlus,
   History,
+  Mic,
+  RefreshCw,
 } from 'lucide-react';
 import type { AppTab, Project, ProjectSession } from '../../types/app';
 import { cn } from '../../lib/utils.js';
@@ -199,6 +201,18 @@ export type SidebarProps = {
   onCollapse?: () => void;
   onLoadMoreSessions?: (projectName: string) => void;
   loadingMoreProjectIds?: Set<string>;
+  /** 当前选中的语音室房间（与「项目」同级的那个分区里高亮）。 */
+  voiceRoomId?: string | null;
+  /** 点房间 / 右键「房间设置」：由上层切到语音室页并把房间传下去。 */
+  onSelectVoiceRoom?: (roomId: string, options?: { openSettings?: boolean }) => void;
+};
+
+/** 侧栏房间列表用的最小房间模型（只取展示需要的字段）。 */
+type VoiceRoomEntry = {
+  id: string;
+  name: string;
+  respond_policy?: string;
+  voice_enabled?: number;
 };
 
 type SidebarContextMenu =
@@ -246,7 +260,8 @@ const CONTEXT_MENU_WIDTH = 176;
 const CONTEXT_MENU_HEIGHT = 132;
 const CONTEXT_MENU_MARGIN = 8;
 
-const contextMenuPosition = (event: MouseEvent, nativeFolders: boolean) => {
+// 只用到坐标：写成结构类型，React 的合成事件与原生 MouseEvent 都能直接传。
+const contextMenuPosition = (event: { clientX: number; clientY: number }, nativeFolders: boolean) => {
   const maxX = window.innerWidth - (nativeFolders ? 256 : CONTEXT_MENU_WIDTH) - CONTEXT_MENU_MARGIN;
   const maxY = window.innerHeight - (nativeFolders ? 200 : 168) - CONTEXT_MENU_MARGIN;
   return {
@@ -353,6 +368,8 @@ export default function Sidebar({
   onOpenProjectSettings,
   onLoadMoreSessions,
   loadingMoreProjectIds,
+  voiceRoomId = null,
+  onSelectVoiceRoom,
 }: SidebarProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -366,6 +383,19 @@ export default function Sidebar({
   const [renameDraft, setRenameDraft] = useState<string>('');
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [contextMenu, setContextMenu] = useState<SidebarContextMenu | null>(null);
+  // 语音室房间：和「项目」并列的第二个分区。房间是后端的实体（rooms 表），
+  // 侧栏只做展示与入口，不复用项目树的数据结构。
+  const [voiceRooms, setVoiceRooms] = useState<VoiceRoomEntry[]>([]);
+  const [voiceRoomsExpanded, setVoiceRoomsExpanded] = useState(true);
+  const [voiceRoomsLoading, setVoiceRoomsLoading] = useState(false);
+  const [voiceRoomMenu, setVoiceRoomMenu] = useState<
+    { id: string; name: string; x: number; y: number } | null
+  >(null);
+  // 新建房间：侧栏里一个极简弹窗（名称 → POST → 选中），不跳页打断当前工作。
+  const [createRoomOpen, setCreateRoomOpen] = useState(false);
+  const [createRoomName, setCreateRoomName] = useState('');
+  const [createRoomBusy, setCreateRoomBusy] = useState(false);
+  const [createRoomError, setCreateRoomError] = useState('');
   // 探索是侧栏底部的一个分区（原先是设置按钮位置上的弹出菜单）：
   // 顶栏只留对话／文件／成果，它和「项目」一样用同一个折叠标题展开收起。
   const [exploreExpanded, setExploreExpanded] = useState(false);
@@ -392,6 +422,90 @@ export default function Sidebar({
   // 只有一棵项目树，对话主目录和两块面板之间的分隔条一起没了，
   // 所以没有可拖的分割比例需要记了。
   const [projectsExpanded, setProjectsExpanded] = useState(true);
+
+  // ---------- 语音室房间（与「项目」同级的分区） ----------
+  const loadVoiceRooms = useCallback(async () => {
+    setVoiceRoomsLoading(true);
+    try {
+      const resp = await fetch('/api/artifacts/rooms', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      const list = Array.isArray(data?.rooms) ? data.rooms : [];
+      setVoiceRooms(
+        list
+          .map((room: Record<string, unknown>) => ({
+            id: String(room.id || ''),
+            name: String(room.name || room.id || '未命名房间'),
+            respond_policy: typeof room.respond_policy === 'string' ? room.respond_policy : undefined,
+            voice_enabled: typeof room.voice_enabled === 'number' ? room.voice_enabled : undefined,
+          }))
+          .filter((room: VoiceRoomEntry) => room.id),
+      );
+    } catch {
+      // 房间列表拉不到不该拖垮项目树：保留上一次的列表，静默失败。
+    } finally {
+      setVoiceRoomsLoading(false);
+    }
+  }, []);
+
+  // 展开时拉一次；切到语音室页/从别处回来时再拉一次（可能刚建了新房间）。
+  useEffect(() => {
+    if (!voiceRoomsExpanded) return;
+    void loadVoiceRooms();
+  }, [voiceRoomsExpanded, loadVoiceRooms, activeTab]);
+
+  // 房间右键菜单：点空白 / Esc 关闭（和项目菜单同一套交互习惯）。
+  useEffect(() => {
+    if (!voiceRoomMenu) return undefined;
+    const onPointerDown = (event: globalThis.MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest('[data-voice-room-menu]')) return;
+      setVoiceRoomMenu(null);
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setVoiceRoomMenu(null);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [voiceRoomMenu]);
+
+  const submitCreateVoiceRoom = useCallback(async () => {
+    const name = createRoomName.trim();
+    if (!name || createRoomBusy) return;
+    setCreateRoomBusy(true);
+    setCreateRoomError('');
+    try {
+      const resp = await fetch('/api/artifacts/rooms', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        // 语音室只有点名制有意义（别的策略会让角色自转），创建时就定死。
+        body: JSON.stringify({ name, respond_policy: 'rollcall' }),
+      });
+      if (!resp.ok) {
+        let detail = '';
+        try { detail = (await resp.text()).slice(0, 200); } catch { /* 忽略 */ }
+        throw new Error(`HTTP ${resp.status}${detail ? '：' + detail : ''}`);
+      }
+      const data = await resp.json();
+      const id = data?.room?.id ? String(data.room.id) : '';
+      setCreateRoomOpen(false);
+      setCreateRoomName('');
+      await loadVoiceRooms();
+      if (id) onSelectVoiceRoom?.(id);
+    } catch (err) {
+      setCreateRoomError((err as Error).message || '创建失败');
+    } finally {
+      setCreateRoomBusy(false);
+    }
+  }, [createRoomBusy, createRoomName, loadVoiceRooms, onSelectVoiceRoom]);
 
   // Resizable sidebar width — clamped to a sensible range and persisted across
   // reloads. Drag-handle on the right edge mutates this on the fly.
@@ -1247,6 +1361,67 @@ export default function Sidebar({
     );
   };
 
+  // 语音室：与「项目」同级的第二棵小树。展开后直接列房间名，
+  // 点击进房间、右键打开房间设置。房间是后端实体（rooms 表），侧栏不做本地副本。
+  const renderVoiceRoomsSection = () => (
+    <section className="tree-section voice-rooms-section">
+      <SectionHeading
+        title={t('sidebar:voiceRooms.title', { defaultValue: '语音聊天室' })}
+        expanded={voiceRoomsExpanded}
+        expandLabel={t('sidebar:voiceRooms.expand', { defaultValue: '展开语音聊天室' }) as string}
+        collapseLabel={t('sidebar:voiceRooms.collapse', { defaultValue: '收起语音聊天室' }) as string}
+        actionLabel={t('sidebar:voiceRooms.create', { defaultValue: '新建房间' }) as string}
+        actionIcon={<Plus aria-hidden="true" className="icon" size={16} strokeWidth={1.8} />}
+        onAction={() => {
+          setCreateRoomError('');
+          setCreateRoomName('');
+          setCreateRoomOpen(true);
+        }}
+        onToggle={() => setVoiceRoomsExpanded((previous) => !previous)}
+      />
+      {voiceRoomsExpanded ? (
+        <div className="tree-list voice-room-list">
+          {voiceRooms.map((room) => (
+            <button
+              key={room.id}
+              type="button"
+              data-testid={`voice-room-row-${room.id}`}
+              title={`${room.name} · 右键打开房间设置`}
+              aria-current={activeTab === 'voice-room' && voiceRoomId === room.id ? 'page' : undefined}
+              className={cn(
+                'explore-row voice-room-row',
+                activeTab === 'voice-room' && voiceRoomId === room.id && 'active',
+              )}
+              onClick={() => onSelectVoiceRoom?.(room.id)}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const point = contextMenuPosition(event.nativeEvent, false);
+                setVoiceRoomMenu({ id: room.id, name: room.name, ...point });
+              }}
+            >
+              <span className="explore-row-icon">
+                <Mic aria-hidden="true" className="h-3 w-3" strokeWidth={1.8} />
+              </span>
+              <span className="truncate">{room.name}</span>
+              {room.voice_enabled === 0 ? <span className="voice-room-mode">文字</span> : null}
+            </button>
+          ))}
+          {voiceRoomsLoading && voiceRooms.length === 0 ? (
+            <div className="px-3 py-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+              {t('sidebar:sessions.loading', { defaultValue: 'Loading...' })}
+            </div>
+          ) : null}
+          {!voiceRoomsLoading && voiceRooms.length === 0 ? (
+            <div className="px-3 py-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+              {t('sidebar:voiceRooms.empty', { defaultValue: '还没有房间，点标题右侧 + 新建' })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  );
+
   // 「探索」现在就是侧栏底部的一个分区：标题行和「项目」共用 SectionHeading，
   // 点箭头展开收起。展开后条目一次全列出来，不在里面再套一层滚动条，
   // 侧栏不够高的话让「项目」那份列表先让位。
@@ -1328,6 +1503,9 @@ export default function Sidebar({
             项目行右侧的「＋」也还在，这里再摆一个只是重复入口。
             定时任务也撤掉了：它并进了底部的「探索」菜单。 */}
         {/* 项目室撤掉了：每个对话自己就是一个项目室，不再单开一页。 */}
+        {/* 语音室不再单独占一行：它已经是和「项目」同级的独立分区
+            （见 renderVoiceRoomsSection），房名直接列在下面，
+            顶栏再放一个「语音室」只是同一件事的第二个入口。 */}
       </nav>
       {isCompact ? <span className="compact-divider" /> : null}
 
@@ -1420,6 +1598,7 @@ export default function Sidebar({
           </div>
           ) : null}
         </section>
+        {renderVoiceRoomsSection()}
         {renderExploreSection()}
       </div>
       )}
@@ -1537,6 +1716,111 @@ export default function Sidebar({
               <span>{t('sidebar:actions.delete', { defaultValue: 'Delete' })}</span>
             </button>
           </> : null}
+        </div>
+      ) : null}
+
+      {/* 房间右键菜单：独立于项目/会话菜单 —— 房间没有 pin/删除语义，
+          只提供「打开房间设置」和「刷新列表」。 */}
+      {voiceRoomMenu ? (
+        <div
+          role="menu"
+          data-voice-room-menu
+          aria-label={t('sidebar:voiceRooms.menuLabel', { defaultValue: '房间菜单' }) as string}
+          onClick={(event) => event.stopPropagation()}
+          onContextMenu={(event) => event.preventDefault()}
+          className={cn(
+            'fixed z-50 overflow-hidden rounded-lg border border-neutral-200 bg-white p-1 shadow-lg',
+            'dark:border-neutral-700 dark:bg-neutral-900',
+          )}
+          style={{ left: voiceRoomMenu.x, top: voiceRoomMenu.y, width: CONTEXT_MENU_WIDTH }}
+        >
+          <div className="truncate px-2 pb-1 pt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+            {voiceRoomMenu.name}
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="voice-room-menu-settings"
+            onClick={() => {
+              const id = voiceRoomMenu.id;
+              setVoiceRoomMenu(null);
+              onSelectVoiceRoom?.(id, { openSettings: true });
+            }}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px]',
+              'text-neutral-800 hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-neutral-800',
+            )}
+          >
+            <Settings2 className="h-3.5 w-3.5 shrink-0 text-neutral-500 dark:text-neutral-400" strokeWidth={1.75} />
+            <span>{t('sidebar:voiceRooms.settings', { defaultValue: '房间设置' })}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setVoiceRoomMenu(null);
+              void loadVoiceRooms();
+            }}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px]',
+              'text-neutral-800 hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-neutral-800',
+            )}
+          >
+            <RefreshCw className="h-3.5 w-3.5 shrink-0 text-neutral-500 dark:text-neutral-400" strokeWidth={1.75} />
+            <span>{t('sidebar:voiceRooms.refresh', { defaultValue: '刷新房间列表' })}</span>
+          </button>
+        </div>
+      ) : null}
+
+      {/* 新建房间：侧栏内的小弹窗，建完直接进房间，不打断当前工作。 */}
+      {createRoomOpen ? (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4"
+          onClick={() => { if (!createRoomBusy) setCreateRoomOpen(false); }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('sidebar:voiceRooms.create', { defaultValue: '新建房间' }) as string}
+            onClick={(event) => event.stopPropagation()}
+            className="w-full max-w-sm rounded-xl border border-neutral-200 bg-white p-4 shadow-xl dark:border-neutral-800 dark:bg-neutral-900"
+          >
+            <h3 className="m-0 text-[14px] font-semibold text-neutral-900 dark:text-neutral-100">
+              {t('sidebar:voiceRooms.create', { defaultValue: '新建房间' })}
+            </h3>
+            <form
+              className="mt-3 flex flex-col gap-2"
+              onSubmit={(event) => { event.preventDefault(); void submitCreateVoiceRoom(); }}
+            >
+              <input
+                autoFocus
+                value={createRoomName}
+                maxLength={160}
+                placeholder={t('sidebar:voiceRooms.namePlaceholder', { defaultValue: '房间名称' }) as string}
+                onChange={(event) => setCreateRoomName(event.target.value)}
+                className="w-full rounded-md border border-neutral-300 bg-white px-2 py-1.5 text-[13px] text-neutral-900 outline-none focus:border-blue-500 dark:border-neutral-700 dark:bg-neutral-950 dark:text-neutral-100"
+              />
+              {createRoomError ? (
+                <p className="m-0 text-[12px] text-red-600 dark:text-red-400">{createRoomError}</p>
+              ) : null}
+              <div className="mt-1 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCreateRoomOpen(false)}
+                  className="rounded-md px-3 py-1.5 text-[13px] text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800"
+                >
+                  {t('common:actions.cancel', { defaultValue: '取消' })}
+                </button>
+                <button
+                  type="submit"
+                  disabled={createRoomBusy || !createRoomName.trim()}
+                  className="rounded-md bg-blue-600 px-3 py-1.5 text-[13px] font-medium text-white disabled:opacity-50"
+                >
+                  {createRoomBusy ? '创建中…' : t('sidebar:voiceRooms.create', { defaultValue: '新建房间' })}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       ) : null}
       </aside>

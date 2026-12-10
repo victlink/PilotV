@@ -1,0 +1,248 @@
+"""语音聊天室 UI 静态契约校验：hook、状态控件、REST 字段、安全约定。
+
+不依赖运行中的服务，只读源码文本；可在部署前快速跑。
+跑法：python scripts/verify_voice_room_ui.py
+"""
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+
+FILES = {
+    "html": ROOT / "static" / "rooms.html",
+    "js": ROOT / "static" / "rooms.js",
+    "css": ROOT / "static" / "rooms.css",
+    "store": ROOT / "artifacts_store.py",
+    "console": ROOT / "artifacts_console.py",
+    "mcp": ROOT / "artifacts-mcp.mjs",
+    "gateway": ROOT / "service" / "pilotv_gateway.mjs",
+    "proxy": ROOT / "pilotdeck-mobile" / "upstream-official" / "ui" / "server"
+             / "services" / "pilotvArtifactsProxy.js",
+}
+
+failures = []
+
+
+def check(label, text, needles):
+    for needle in needles:
+        if needle not in text:
+            failures.append(f"{label}: 缺少 {needle!r}")
+
+
+def main():
+    text = {}
+    for key, path in FILES.items():
+        if not path.is_file():
+            failures.append(f"文件不存在: {path}")
+            text[key] = ""
+        else:
+            text[key] = path.read_text(encoding="utf-8")
+
+    # 入口与路由链
+    check("gateway", text["gateway"], ["pathname === '/rooms'", "return 'artifacts'"])
+    check("proxy", text["proxy"], ["pathname === '/rooms'"])
+    check("console", text["console"], [
+        'r.add_get("/rooms"',
+        'r.add_post("/api/artifacts/rooms/{rid}/speak/next"',
+        'r.add_post("/api/artifacts/rooms/{rid}/speak/skip"',
+        'r.add_post("/api/artifacts/rooms/{rid}/speak/interrupt"',
+        'r.add_post("/api/artifacts/rooms/{rid}/speak/restart"',
+        "_is_rollcall_summary",
+        "update_room_message_audio",
+        "async def api_room_speak_interrupt",
+        # 第三轮（直播形态）：话筒静音 409 + 禁言立刻掐发言
+        "host-mic-muted", "await orch.speak_mute(",
+    ])
+
+    # 数据层契约
+    check("store", text["store"], [
+        "speak_order_json", "speak_cursor", "speak_state",
+        "speak_awaiting_consumed_seq", "last_input_seq",
+        "def set_speak_order", "def begin_speak_turn", "def finish_speak_turn",
+        "def skip_speak_turn", "def reset_speak_round",
+        "def get_member_input_seq", "def set_member_input_seq",
+        "def incremental_messages", "def update_room_message_audio",
+        "kind IN ('text','voice')", "MAX(last_input_seq,?)",
+        # 第二轮：身份/输入方式/人格 + 打断原子方法
+        "ROOM_INPUT_MODES", "def _backfill_room_member_identity",
+        "def interrupt_speak_turn",
+        '("input_mode", "TEXT")', '("is_host", "INTEGER")',
+        '("character", "TEXT")', '("background", "TEXT")',
+        # 第三轮（直播形态）：人数上限 / 主持话筒 / 禁言
+        '("capacity", "INTEGER")', '("host_mic_on", "INTEGER")',
+        '("muted", "INTEGER")', "def skip_muted_member",
+        # v4 修复：skip_muted_member 只认"他正是被等的发言者"，排队者由
+        # speak_next 懒跳过；全员禁言时用 end_speak_round 收尾本轮。
+        "def end_speak_round",
+        "state NOT IN ('skipped','listening')",
+        "ROOM_MAX_CAPACITY",
+    ])
+    # 高危点：ALTER 必须可空，绝不能出现带 DEFAULT 的 input_mode/is_host
+    for bad in ('("input_mode", "TEXT NOT NULL', '("is_host", "INTEGER NOT NULL',
+                '("capacity", "INTEGER NOT NULL', '("host_mic_on", "INTEGER NOT NULL',
+                '("muted", "INTEGER NOT NULL'):
+        if bad in text["store"]:
+            failures.append(
+                f"store: ALTER 声明 {bad!r} 会让回填守卫失效（必须可空）")
+
+    # 编排器：打断链路 + 闸门 + 人格注入
+    orchestrator = ROOT / "room_orchestrator.py"
+    if not orchestrator.is_file():
+        failures.append(f"文件不存在: {orchestrator}")
+    else:
+        orch_text = orchestrator.read_text(encoding="utf-8")
+        check("orchestrator", orch_text, [
+            "def _abort_member_turn", "async def speak_interrupt",
+            'abort_turn', "_INTERRUPT_RE",
+            'record_delivery(room_id, trigger_seq, mid, "interrupted"',
+            "[你的人格设定 · 性格]", "[你的人格设定 · 知识背景]",
+            "不能由模型发言",
+            # 第三轮：禁言闸门 + 话筒静音后立刻停发言
+            "def _is_muted", "async def speak_mute", "skip_muted_member",
+            "该成员已被禁言",
+            # v4 修复：speak_next 的懒跳过 + 全员跳过时的分类错误码
+            "speak-all-muted", "end_speak_round", "skipped_names",
+            "speak-order-not-model", "skipped_not_model",
+        ])
+        # 打断三步顺序：先摘超时、再 abort、最后原子清 awaiting
+        order_idx = [orch_text.find("self._cancel_timeout(room_id, mid)"),
+                     orch_text.find("await self._abort_member_turn(member, reason)"),
+                     orch_text.find("store.interrupt_speak_turn(")]
+        if -1 in order_idx or order_idx != sorted(order_idx):
+            failures.append(
+                "orchestrator: 打断三步顺序错乱（必须 摘超时 → abort → 清 awaiting）")
+        # 判点必须走身份/输入方式
+        for bad in ("role\") == \"host\"", "role\") == \"human\""):
+            if bad in orch_text:
+                failures.append(f"orchestrator: 仍按 role 判断 {bad!r}")
+
+    # MCP 身份兜底
+    check("mcp", text["mcp"], ["member_id", "post_room_message"])
+
+    # 静态页 UI hook
+    check("rooms.html", text["html"], [
+        'id="speak-controls"', 'id="speak-order"', 'id="speak-next"',
+        'id="speak-skip"', 'id="speak-interrupt"', 'id="model-options"',
+        'list="model-options"', 'id="speak-order-add"', 'id="speak-state"',
+        # 第二轮表单：输入方式 + 主持勾选 + 人格两栏 + 会话联动
+        'name="input_mode"', 'name="is_host"', 'name="character"',
+        'name="background"', 'id="member-input-mode"', 'id="session-field"',
+        # 第三轮（直播形态）：主视频位 + 图标栏 + 主持控制条
+        'id="live-main"', 'id="live-main-ph"', 'id="live-main-pin"',
+        'class="live-rail"', 'id="mic-toggle"', 'id="toggle-orientation"',
+        'id="open-output"', 'id="output-bar"',  # 独立直播输出窗口（给 OBS 采集）
+        'id="output-fullscreen"', 'id="output-close"',
+        'id="capacity-badge"', 'id="mic-hint"', 'id="members-full"',
+        'name="capacity"',
+    ])
+    if 'name="role"' in text["html"]:
+        failures.append("rooms.html: 成员表单仍有 role 下拉（应改为输入方式 + 主持勾选）")
+    check("rooms.js", text["js"], [
+        "function memberStatus", "function renderSpeakOrder",
+        "function loadModels", "function postSpeak", "function refreshRoom",
+        "function applyTheme", "function onSpeakEvent", "function syncSessionField",
+        "'room.speak'", "pilotv-room-theme", "pilotv-room-ready",
+        "dataset.status", "dataset.memberId", "已消费至",
+        "postSpeak('restart')", "postSpeak('skip')", "postSpeak('interrupt')",
+        "suppressedAutoplay", "stopMemberAudio",
+        "input_mode", "is_host", "interrupted",
+        "/api/models?includeAuto=true",
+        "textContent",  # 安全约定：外部文本仍走 textContent
+        # 第三轮（直播形态）：主视频位 / 图标栏 / 横竖屏 / 话筒 / 禁言 / 人数
+        "function renderLiveMain", "function renderLiveRail",
+        "function renderLiveControls", "function setMemberMuted",
+        "function applyOrientation", "function hostMicOn",
+        "function roomCapacity", "function setMainPin",
+        # 独立输出窗口：控制页弹窗 + 视频流同源共享 + 状态跨窗同步
+        "function openOutputWindow", "function syncOutputVideo",
+        "function notifyOutput", "__pilotvGetVideo",
+        "pilotv-output-sync", "window.open", "addEventListener('storage'",
+        "requestFullscreen", "fullscreenchange", "outputMode",
+        "pilotv-room-orientation", "pilotv-room-pin",
+        "orient-landscape", "orient-portrait",
+        "host_mic_on", "muted",
+        # 「下一位」懒跳过之后要如实提示跳过了谁
+        "out.skipped",
+        # 房间 API 的 409 只显示中文：错误码映射表 + 排查用的 console.warn
+        "function roomErrorText", "ROOM_ERROR_TEXT",
+        "host-mic-muted", "speak-all-muted", "speak-budget-exhausted",
+        "console.warn",
+    ])
+    # is_host 必须恒发 0/1：不能进"空值删除"循环
+    js_text = text["js"]
+    if "is_host: data.is_host ? 1 : 0" not in js_text:
+        failures.append("rooms.js: 成员表单必须恒发 is_host 0/1")
+    emptiness_loop = "for (const k of ['character', 'background', 'session_key'"
+    if emptiness_loop in js_text:
+        loop_segment = js_text[js_text.find(emptiness_loop):]
+        loop_segment = loop_segment[:loop_segment.find("}")]
+        if "is_host" in loop_segment:
+            failures.append("rooms.js: is_host 不能进空值删除循环（否则取消不了主持）")
+    check("rooms.css", text["css"], [
+        ".member-status[data-status=", ".speak-order-item.current",
+        "#speak-controls", 'data-status="interrupted"',
+        # 主题令牌：浅色默认 + html.dark
+        ":root {", "html.dark {", "--panel-2", "#speak-interrupt",
+        # 第三轮（直播形态）：舞台解剖 + 横竖屏 + 禁言态
+        ".live-main", ".live-tile", ".live-controls", ".live-rail",
+        "html.orient-landscape", "html.orient-portrait",
+        'data-status="muted"',
+        # 独立输出窗口：只留画面，隐藏聊天/控制条，工具条 hover 才显现
+        "html.room-output", "body.output #messages-wrap",
+        "body.output .live-controls", "#output-bar",
+    ])
+    # 主题桥：子侧必须校验同源
+    if "event.origin !== location.origin" not in js_text:
+        failures.append("rooms.js: postMessage 必须校验 event.origin === location.origin")
+
+    # BUG-3 守卫：speak/next 的成功返回必须把 skipped* 三个字段透传给前端。
+    # 少透一个，rooms.js 里"「下一位」跳过了谁"的提示就永远不出现（前端代码成了
+    # 不可达分支），用户只会看到"怎么换了个人"。
+    console_text = text["console"]
+    start = console_text.find("async def api_room_speak_next")
+    seg = console_text[start:] if start >= 0 else ""
+    next_def = seg.find("\nasync def ", 1)
+    if next_def > 0:
+        seg = seg[:next_def]
+    if start < 0:
+        failures.append("console: 找不到 api_room_speak_next")
+    else:
+        for key in ("skipped", "skipped_muted", "skipped_not_model"):
+            if f'"{key}"' not in seg:
+                failures.append(
+                    f"console: api_room_speak_next 成功返回丢了 {key}"
+                    "（前端「跳过了谁」的提示会成为死代码）")
+
+    # 只写 aspect-ratio + max-height 时，左列比 --live-main-h*16/9 更宽就会被压成
+    # 3.4:1 的长条（1600×1000 实测）。竖屏那条的 max-width 是 *9/16，两者对称。
+    for css_needle in ("calc(var(--live-main-h) * 16 / 9)",
+                       "calc(var(--live-main-h) * 9 / 16)"):
+        if css_needle not in text["css"]:
+            failures.append(
+                f"rooms.css: 主视频缺 max-width: {css_needle}（比例会塌成长条）")
+
+    # 错误文案守卫：房间页不许把后端 JSON 原文拼进用户可见文案
+    if 'msg += `：${detail}`' in js_text:
+        failures.append("rooms.js: 仍在把响应原文拼进错误横幅（会显示 JSON）")
+
+    # 安全约定：不得引入 innerHTML / javascript: 链接。
+    # 只查真正的代码行 —— 文件头注释里本来就会写「绝不 innerHTML」「javascript: 一律拒绝」。
+    code_lines = [line for line in text["js"].splitlines()
+                  if not line.lstrip().startswith(("*", "//"))]
+    code = "\n".join(code_lines)
+    for bad in ("innerHTML", "javascript:"):
+        if bad in code:
+            failures.append(f"rooms.js: 违反安全约定，出现 {bad!r}")
+
+    if failures:
+        print("IS_PASS: NO")
+        for item in failures:
+            print(" -", item)
+        return 1
+    print("IS_PASS: YES")
+    print(f"校验通过：{len(FILES)} 个文件的静态契约全部满足。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

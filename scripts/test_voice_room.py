@@ -32,14 +32,30 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("voice", store_mod.ROOM_KINDS)
 
     def test_host_member_requires_session_key(self):
-        """host 也要独占会话：共用会话就分不清谁在说话。"""
+        """模型控制的主持人必须独占会话；话筒主持人没有会话是合法形态。
+
+        v2 起「主持人」是身份、不是职能：同为主持人，可以是模型自动执行
+        （input_mode=model，必须有会话），也可以是人在话筒后面说
+        （input_mode=microphone，不该有会话）。旧断言默认 host 一定吃会话，
+        在 v2 下已不成立，这里按新语义重写。
+        """
         s = make_store()
         rid = s.create_room({"name": "r"})["id"]
+        # 模型控制但没会话 → 仍然是错的
         with self.assertRaises(ValueError):
-            s.add_room_member(rid, {"display_name": "h", "role": "host"})
+            s.add_room_member(rid, {"display_name": "h",
+                                    "input_mode": "model", "is_host": 1})
         m = s.add_room_member(rid, {"display_name": "h", "role": "host",
                                     "session_key": "sk-h"})
         self.assertEqual(m["role"], "host")
+        self.assertEqual(m["is_host"], 1)
+        self.assertEqual(m["input_mode"], "model")
+        # 另一个房间里的话筒主持人：合法，且不会留下无用的会话键
+        rid2 = s.create_room({"name": "r2"})["id"]
+        h2 = s.add_room_member(rid2, {"display_name": "话筒主持", "role": "host"})
+        self.assertEqual(h2["is_host"], 1)
+        self.assertEqual(h2["input_mode"], "microphone")
+        self.assertEqual(h2["session_key"], "")
         s.close()
 
     def test_member_tts_fields_roundtrip(self):
@@ -70,6 +86,51 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(msg["audio_engine"], "edge-tts")
         self.assertEqual(msg["audio_voice"], "zh-CN-XiaoxiaoNeural")
         s.close()
+
+
+class DeleteRoomTests(unittest.TestCase):
+    """删除整间房：四张表级联清空，且不误伤其它房间。"""
+
+    def _conn(self, s):
+        return s._db
+
+    def test_delete_room_cascades_all_tables(self):
+        s = make_store()
+        try:
+            rid = s.create_room({"name": "待删房"})["id"]
+            other = s.create_room({"name": "保留房"})["id"]
+            s.add_room_member(rid, {"display_name": "主持人", "role": "host",
+                                    "session_key": "sk-h"})
+            msg, _ = s.post_room_message(rid, {"text": "你好", "role": "user"})
+            s.record_delivery(rid, msg["seq"], "member-x", "delivered")
+            # 另一间房也放一条，验证删除是精确按 room_id 的。
+            s.post_room_message(other, {"text": "保留的消息", "role": "user"})
+
+            def counts(target):
+                c = self._conn(s)
+                return {
+                    "rooms": c.execute("SELECT COUNT(*) FROM rooms WHERE id=?", (target,)).fetchone()[0],
+                    "members": c.execute("SELECT COUNT(*) FROM room_members WHERE room_id=?", (target,)).fetchone()[0],
+                    "messages": c.execute("SELECT COUNT(*) FROM room_messages WHERE room_id=?", (target,)).fetchone()[0],
+                    "deliveries": c.execute("SELECT COUNT(*) FROM room_deliveries WHERE room_id=?", (target,)).fetchone()[0],
+                }
+
+            self.assertTrue(all(v > 0 for v in counts(rid).values()), counts(rid))
+            self.assertTrue(s.delete_room(rid))
+            self.assertEqual(counts(rid), {"rooms": 0, "members": 0,
+                                           "messages": 0, "deliveries": 0})
+            self.assertIsNone(s.get_room(rid))
+            # 保留房的消息仍在。
+            self.assertEqual(counts(other)["messages"], 1)
+        finally:
+            s.close()
+
+    def test_delete_missing_room_returns_false(self):
+        s = make_store()
+        try:
+            self.assertFalse(s.delete_room("room_does_not_exist"))
+        finally:
+            s.close()
 
 
 class MigrationTests(unittest.TestCase):
@@ -164,6 +225,288 @@ class MigrationTests(unittest.TestCase):
 
 
 # ----------------------------------------------------------------- 去重
+
+
+# ---------------------------------------- 第二轮：身份 / 输入方式 / 人格迁移
+
+
+class IdentityMigrationTests(unittest.TestCase):
+    """老库只有 role 一列 → 一次性搬到 (is_host, input_mode)。
+
+    五条回填 SQL 的守卫都是 `input_mode IS NULL`，所以「启动两次」是这套迁移
+    最重要的性质：第二次不许覆盖用户后来的编辑。
+    """
+
+    OLD_SCHEMA = MigrationTests.OLD_SCHEMA
+    _old_db = MigrationTests._old_db
+
+    def _member(self, s, mid):
+        with s._lock:
+            row = s._db.execute(
+                "SELECT * FROM room_members WHERE member_id=?", (mid,)).fetchone()
+        return s._row_to_member(row)
+
+    def test_migrate_adds_identity_columns_idempotent(self):
+        d = self._old_db(
+            "INSERT INTO rooms VALUES ('r1','老房间','mentions',NULL,NULL,"
+            "'2026-01-01','2026-01-01');"
+            "INSERT INTO room_members VALUES ('m1','r1','老成员','worker',"
+            "'sk1','model-x','2026-01-01');")
+        s = store_mod.ArtifactStore(d)
+        m = self._member(s, "m1")
+        # 老行迁移后：字段齐全、input_mode 不为 NULL
+        self.assertEqual(m["input_mode"], "model")
+        self.assertEqual(m["is_host"], 0)
+        self.assertEqual(m["character"], "")
+        self.assertEqual(m["background"], "")
+        # 用户改成话筒输入（这一行从此不再满足 input_mode IS NULL）
+        s.update_room_member("r1", "m1", {"input_mode": "microphone"})
+        s.close()
+        # 第二次启动：不抛异常，且绝不覆盖用户编辑
+        s2 = store_mod.ArtifactStore(d)
+        m2 = self._member(s2, "m1")
+        self.assertEqual(m2["input_mode"], "microphone",
+                         "第二次启动把用户的编辑覆盖回 model 了")
+        s2.close()
+
+    def test_backfill_host_human_worker_reviewer(self):
+        d = self._old_db(
+            "INSERT INTO rooms VALUES ('r1','a','mentions',NULL,NULL,'2026-01-01','2026-01-01');"
+            "INSERT INTO rooms VALUES ('r2','b','mentions',NULL,NULL,'2026-01-01','2026-01-01');"
+            "INSERT INTO rooms VALUES ('r3','c','mentions',NULL,NULL,'2026-01-01','2026-01-01');"
+            "INSERT INTO rooms VALUES ('r4','d','mentions',NULL,NULL,'2026-01-01','2026-01-01');"
+            "INSERT INTO rooms VALUES ('r5','e','mentions',NULL,NULL,'2026-01-01','2026-01-01');"
+            "INSERT INTO room_members VALUES "
+            "('m-h1','r1','模型主持','host','sk-h','x','2026-01-01');"
+            "INSERT INTO room_members VALUES "
+            "('m-h2','r2','话筒主持','host',NULL,'x','2026-01-01');"
+            "INSERT INTO room_members VALUES "
+            "('m-hu','r3','观众','human',NULL,'x','2026-01-01');"
+            "INSERT INTO room_members VALUES "
+            "('m-w','r4','工程师','worker','sk-w','x','2026-01-01');"
+            "INSERT INTO room_members VALUES "
+            "('m-r','r5','评审','reviewer','sk-r','x','2026-01-01');")
+        s = store_mod.ArtifactStore(d)
+        got = {mid: (self._member(s, mid)["is_host"],
+                     self._member(s, mid)["input_mode"])
+               for mid in ("m-h1", "m-h2", "m-hu", "m-w", "m-r")}
+        self.assertEqual(got["m-h1"], (1, "model"))
+        self.assertEqual(got["m-h2"], (1, "microphone"))
+        self.assertEqual(got["m-hu"], (0, "microphone"))
+        self.assertEqual(got["m-w"], (0, "model"))
+        self.assertEqual(got["m-r"], (0, "model"))
+        s.close()
+
+    def test_backfill_host_singleton_converges(self):
+        """同房两个 role='host' → 只留最早那个（created_at, member_id）。"""
+        d = self._old_db(
+            "INSERT INTO rooms VALUES ('r1','x','mentions',NULL,NULL,'2026-01-01','2026-01-01');"
+            "INSERT INTO room_members VALUES "
+            "('m-late','r1','后来的','host','sk-2','x','2026-03-01');"
+            "INSERT INTO room_members VALUES "
+            "('m-early','r1','最早的','host','sk-1','x','2026-01-01');")
+        s = store_mod.ArtifactStore(d)
+        self.assertEqual(self._member(s, "m-early")["is_host"], 1)
+        self.assertEqual(self._member(s, "m-late")["is_host"], 0)
+        s.close()
+
+    def test_backfill_unknown_role_falls_back_to_model(self):
+        """role 为空/未知/纯空白 → 模型控制、非主持（绝不悄悄变成主持人）。
+
+        老库的 role 是 NOT NULL，所以「NULL」这一档在旧库里等价于空串，
+        这里用空串与纯空白各覆盖一次。
+        """
+        d = self._old_db(
+            "INSERT INTO rooms VALUES ('r1','x','mentions',NULL,NULL,'2026-01-01','2026-01-01');"
+            "INSERT INTO room_members VALUES ('m-1','r1','空角色','',NULL,'x','2026-01-01');"
+            "INSERT INTO room_members VALUES ('m-2','r1','怪角色','reviewer2',NULL,'x','2026-01-01');"
+            "INSERT INTO room_members VALUES ('m-3','r1','空白角色','   ',NULL,'x','2026-01-01');")
+        s = store_mod.ArtifactStore(d)
+        for mid in ("m-1", "m-2", "m-3"):
+            m = self._member(s, mid)
+            self.assertEqual((m["is_host"], m["input_mode"]), (0, "model"))
+        s.close()
+
+
+class IdentityValidationTests(unittest.TestCase):
+    """建/改成员时对 input_mode / is_host 的校验。"""
+
+    def test_add_member_input_mode_enum(self):
+        s = make_store()
+        rid = s.create_room({"name": "r"})["id"]
+        with self.assertRaises(ValueError):
+            s.add_room_member(rid, {"display_name": "x", "input_mode": "screen"})
+        # external_audio 是枚举里合法的（本轮只做枚举，不采集）
+        m = s.add_room_member(rid, {"display_name": "外音", "input_mode": "external_audio"})
+        self.assertEqual(m["input_mode"], "external_audio")
+        self.assertEqual(m["session_key"], "")
+        s.close()
+
+    def test_add_member_model_requires_session(self):
+        s = make_store()
+        rid = s.create_room({"name": "r"})["id"]
+        with self.assertRaises(ValueError):
+            s.add_room_member(rid, {"display_name": "m", "input_mode": "model"})
+        # 话筒成员就算误传了会话也要落成 NULL：人的嘴没有 sessionKey
+        m = s.add_room_member(rid, {"display_name": "人", "input_mode": "microphone",
+                                    "session_key": "sk-ignore"})
+        self.assertEqual(m["session_key"], "")
+        s.close()
+
+    def test_second_host_rejected(self):
+        s = make_store()
+        rid = s.create_room({"name": "r"})["id"]
+        s.add_room_member(rid, {"display_name": "主持", "is_host": 1,
+                                "session_key": "sk-a"})
+        with self.assertRaises(ValueError):
+            s.add_room_member(rid, {"display_name": "第二个主持", "is_host": 1,
+                                    "session_key": "sk-b"})
+        # 非主持随意加
+        m = s.add_room_member(rid, {"display_name": "普通", "session_key": "sk-c"})
+        self.assertEqual(m["is_host"], 0)
+        s.close()
+
+    def test_zero_host_allowed(self):
+        """裁决 2：不强制恰好 1 个主持人，0 个也能建。"""
+        s = make_store()
+        rid = s.create_room({"name": "r"})["id"]
+        s.add_room_member(rid, {"display_name": "a", "session_key": "sk-a"})
+        self.assertEqual(len(s.list_room_members(rid)), 1)
+        s.close()
+
+    def test_update_member_to_second_host_rejected(self):
+        s = make_store()
+        rid = s.create_room({"name": "r"})["id"]
+        s.add_room_member(rid, {"display_name": "主持", "is_host": 1,
+                                "session_key": "sk-a"})
+        b = s.add_room_member(rid, {"display_name": "b", "session_key": "sk-b"})
+        with self.assertRaises(ValueError):
+            s.update_room_member(rid, b["member_id"], {"is_host": 1})
+        # 把主持人自己再改一次不该撞自己
+        host = next(m for m in s.list_room_members(rid) if m["is_host"])
+        again = s.update_room_member(rid, host["member_id"], {"is_host": 1})
+        self.assertEqual(again["is_host"], 1)
+        s.close()
+
+    def test_character_background_roundtrip(self):
+        """人格是自由文本，原样存取；空 = 未设定（不编造默认人设）。"""
+        s = make_store()
+        rid = s.create_room({"name": "r"})["id"]
+        m = s.add_room_member(rid, {
+            "display_name": "老王", "session_key": "sk-w",
+            "character": "说话慢、爱打比方，遇到分歧先复述对方观点",
+            "background": "做过十年分布式存储，熟悉 Raft 与一致性哈希"})
+        self.assertEqual(m["character"], "说话慢、爱打比方，遇到分歧先复述对方观点")
+        self.assertEqual(m["background"], "做过十年分布式存储，熟悉 Raft 与一致性哈希")
+        m2 = s.add_room_member(rid, {"display_name": "小李", "session_key": "sk-l"})
+        self.assertEqual(m2["character"], "")
+        self.assertEqual(m2["background"], "")
+        # 只改性格，背景要保留
+        m3 = s.update_room_member(rid, m["member_id"], {"character": "改成话多"})
+        self.assertEqual(m3["character"], "改成话多")
+        self.assertEqual(m3["background"], "做过十年分布式存储，熟悉 Raft 与一致性哈希")
+        s.close()
+
+    def test_legacy_role_payload_keeps_working(self):
+        """老调用方只给 role 时不能被降级成 worker（与回填映射一致）。"""
+        s = make_store()
+        rid = s.create_room({"name": "r"})["id"]
+        h = s.add_room_member(rid, {"display_name": "主持", "role": "host",
+                                    "session_key": "sk-h"})
+        self.assertEqual((h["is_host"], h["input_mode"], h["role"]), (1, "model", "host"))
+        rid2 = s.create_room({"name": "r2"})["id"]
+        hu = s.add_room_member(rid2, {"display_name": "观众", "role": "human"})
+        self.assertEqual((hu["is_host"], hu["input_mode"], hu["role"]),
+                         (0, "microphone", "human"))
+        # role 只是镜像：改 input_mode 之后镜像跟着变（改成模型必须补会话）
+        up = s.update_room_member(rid2, hu["member_id"],
+                                 {"input_mode": "model", "session_key": "sk-hu"})
+        self.assertEqual(up["role"], "worker")
+        s.close()
+
+
+class SpeakOrderFilterTests(unittest.TestCase):
+    """发言顺序表只收模型成员：话筒/外部音源不参与轮次。"""
+
+    def setUp(self):
+        self.s = make_store()
+        self.rid = self.s.create_room({"name": "r"})["id"]
+        self.model = self.s.add_room_member(
+            self.rid, {"display_name": "agent", "session_key": "sk-a"})
+        self.mic = self.s.add_room_member(
+            self.rid, {"display_name": "话筒人", "input_mode": "microphone"})
+
+    def tearDown(self):
+        self.s.close()
+
+    def test_speak_order_rejects_non_model(self):
+        with self.assertRaises(ValueError):
+            self.s.set_speak_order(self.rid, [self.model["member_id"],
+                                              self.mic["member_id"]])
+        # 只放模型成员可以
+        self.s.set_speak_order(self.rid, [self.model["member_id"]])
+        self.assertEqual(self.s.get_room(self.rid)["speak_cursor"], 0)
+
+    def test_append_speak_member_rejects_non_model(self):
+        with self.assertRaises(ValueError):
+            self.s.append_speak_member(self.rid, self.mic["member_id"])
+        order = self.s.append_speak_member(self.rid, self.model["member_id"])
+        self.assertEqual(order, [self.model["member_id"]])
+
+
+class InterruptStoreTests(unittest.TestCase):
+    """打断的存储层语义：清 awaiting、回 idle、游标与增量游标都不动。"""
+
+    def setUp(self):
+        self.s = make_store()
+        self.rid = self.s.create_room({"name": "r", "respond_policy": "rollcall"})["id"]
+        self.a = self.s.add_room_member(self.rid, {"display_name": "A",
+                                                   "session_key": "sk-a"})
+        self.b = self.s.add_room_member(self.rid, {"display_name": "B",
+                                                   "session_key": "sk-b"})
+        self.s.set_speak_order(self.rid, [self.a["member_id"], self.b["member_id"]])
+        self.s.set_member_input_seq(self.rid, self.a["member_id"], 3)
+        # A 正在发言：state=awaiting, cursor=0, consumed_seq=5
+        self.assertTrue(self.s.begin_speak_turn(
+            self.rid, self.a["member_id"], trigger_seq=6, consumed_seq=5))
+        self.events = []
+        self.s.bus.add_listener(lambda e, p: self.events.append((e, p)))
+
+    def tearDown(self):
+        self.s.close()
+
+    def test_interrupt_keeps_cursor_and_input_seq(self):
+        self.assertTrue(self.s.interrupt_speak_turn(
+            self.rid, self.a["member_id"], "主持人打断"))
+        room = self.s.get_room(self.rid)
+        # 游标不前移：被中断者仍是「下一个该发言的人」
+        self.assertEqual(room["speak_cursor"], 0)
+        # last_input_seq 不动（内容没被消费，下一轮还能被重读）
+        self.assertEqual(
+            self.s.get_member_input_seq(self.rid, self.a["member_id"]), 3)
+        # 持久态只回 idle，不写 interrupted
+        self.assertEqual(room["speak_state"], "idle")
+        self.assertEqual(room["speak_awaiting_member_id"], "")
+        self.assertFalse(room["speak_awaiting_seq"])
+
+    def test_interrupt_publishes_event_not_state(self):
+        self.s.interrupt_speak_turn(self.rid, self.a["member_id"], "主持人打断")
+        speaks = [p for e, p in self.events if e == "room.speak"]
+        interrupted = [p for p in speaks if p.get("state") == "interrupted"]
+        self.assertEqual(len(interrupted), 1)
+        self.assertEqual(interrupted[0]["member_id"], self.a["member_id"])
+        self.assertEqual(interrupted[0]["cursor"], 0)
+        self.assertEqual(interrupted[0]["reason"], "主持人打断")
+
+    def test_interrupt_not_awaiting_returns_false(self):
+        """没人被等着（或等的是别人）→ 不动，交给调用方按已结束处理。"""
+        self.assertFalse(self.s.interrupt_speak_turn(
+            self.rid, self.b["member_id"], "打错人"))
+        self.assertTrue(self.s.interrupt_speak_turn(
+            self.rid, self.a["member_id"], "正常"))
+        # 已经 idle 了，再打断一次不再生效
+        self.assertFalse(self.s.interrupt_speak_turn(
+            self.rid, self.a["member_id"], "重复"))
 
 
 class FingerprintTests(unittest.TestCase):
@@ -288,13 +631,15 @@ class RollcallTests(unittest.TestCase):
     def setUp(self):
         self.o = orch.RoomOrchestrator.__new__(orch.RoomOrchestrator)
         self.members = [
+            # 第二轮起：身份看 is_host、发言来源看 input_mode，role 只是派生镜像。
             {"member_id": "m-host", "display_name": "小明", "role": "host",
-             "session_key": "sk-h"},
+             "is_host": 1, "input_mode": "model", "session_key": "sk-h"},
             {"member_id": "m-w", "display_name": "阿工程", "role": "worker",
-             "session_key": "sk-w"},
+             "is_host": 0, "input_mode": "model", "session_key": "sk-w"},
             {"member_id": "m-r", "display_name": "阿评审", "role": "reviewer",
-             "session_key": "sk-r"},
-            {"member_id": "m-hu", "display_name": "观众", "role": "human"},
+             "is_host": 0, "input_mode": "model", "session_key": "sk-r"},
+            {"member_id": "m-hu", "display_name": "观众", "role": "human",
+             "is_host": 0, "input_mode": "microphone", "session_key": ""},
         ]
         self.room = {"id": "r1", "name": "语音室",
                      "respond_policy": "rollcall", "members": self.members}

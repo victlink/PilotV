@@ -1726,6 +1726,32 @@
     color: var(--pd-accent-strong, #3f3a91);
   }
 
+  /* 语音室分区：和「项目」同级，但高度按内容算，不参与项目树那份 flex 分配。 */
+  .voice-rooms-section {
+    flex: 0 0 auto;
+  }
+
+  /* 房间行比普通 explore-row 多一列：关掉语音的房间右边挂一个「文字」标记。
+     只有两列时第三个子元素会被挤到第二行，行高突然翻倍。 */
+  .voice-room-row {
+    grid-template-columns: 12px minmax(0, 1fr) auto;
+  }
+
+  .voice-room-mode {
+    padding: 0 6px;
+    border: 1px solid #e4e5ee;
+    border-radius: 999px;
+    color: #737373;
+    font-size: 10px;
+    line-height: 16px;
+  }
+
+  /* 房间多了不能把项目树挤没：这一块自己滚。 */
+  .voice-room-list {
+    max-height: 168px;
+    overflow-y: auto;
+  }
+
   .session-indicator {
     display: inline-flex;
     align-items: center;

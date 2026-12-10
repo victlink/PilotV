@@ -1,23 +1,51 @@
-/* PilotV 项目室 —— 独立静态页样式。
- * 深色为主：房间页面常常和终端/IDE 并排看，亮色会刺眼。
- * 颜色语义固定：蓝=链接，灰=次要信息，红=错误，橙=待处理。
+/* PilotV 语音聊天室 —— 独立静态页样式。
+ *
+ * 配色与主 UI（pilotdeck-mobile/upstream-official/ui/src/index.css）对齐：
+ *   · **默认浅色**，`html.dark` 切深色。主题由 `?theme=` / postMessage 决定
+ *     （见 rooms.js 的 initTheme），CSS 里不放 prefers-color-scheme 主开关 ——
+ *     单一真相来源，避免「系统偏好」和「父页主题」打架。
+ *   · 所有颜色走变量，**禁止硬编码色值**：深色下留下一个硬编码色，
+ *     一眼就能看出这是"另一套皮"。
+ *   · 语义：brand=强调/当前，muted=次要信息，danger=错误，warn=警告（跳过/打断）。
  */
 
 :root {
-  color-scheme: dark;
-  --bg: #10151e;
-  --panel: #1a212d;
-  --panel-2: #212a38;
-  --line: #364154;
-  --text: #e5e9f2;
-  --muted: #a4b3c9;
-  --link: #99c6ff;
-  --danger: #ffb9b9;
-  --warn: #ffcc99;
+  color-scheme: light;
+  --bg: #ffffff;
+  --panel: #ffffff;
+  --panel-2: #f5f5f5;
+  --line: #e4e5ee;
+  --text: #171717;
+  --muted: #737373;
+  --link: #4948cf;
+  --brand: #5b5ce2;
+  --danger: #b42335;
+  --warn: #80571b;
+  --ok: #15803d;
+  --radius: 0.5rem;
   font: 16px/1.55 system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif;
 }
 
+html.dark {
+  color-scheme: dark;
+  --bg: #0a0a0a;
+  --panel: #0a0a0a;
+  --panel-2: #171717;
+  --line: #262626;
+  --text: #f5f5f5;
+  --muted: #a3a3a3;
+  --link: #a5b4fc;
+  --brand: #5b5ce2;
+  --danger: #f87171;
+  --warn: #fbbf24;
+  --ok: #4ade80;
+}
+
 * { box-sizing: border-box; }
+
+/* 作者样式里的 display（如 label 的 grid）会盖掉 UA 的 [hidden]{display:none}，
+ * 会让 hidden 元素照样显示 —— 显式兜一条，别让表单联动看起来"没生效"。 */
+[hidden] { display: none !important; }
 
 body {
   margin: 0;
@@ -25,85 +53,118 @@ body {
   color: var(--text);
 }
 
+/* header 尺寸对齐主区：主 UI 的栏目标题是 15px/600，这里不要更大。 */
 header {
   display: flex;
   align-items: center;
   gap: 20px;
-  padding: 14px 28px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--line);
+  background: var(--panel);
 }
 
-header h1 { font-size: 20px; margin: 0; }
-.brand { color: var(--link); text-decoration: none; font-weight: 600; }
+header h1 { font-size: 15px; font-weight: 600; line-height: 1.35; margin: 0; }
+.brand { color: var(--link); text-decoration: none; font-weight: 600; font-size: 15px; }
 .brand:hover { text-decoration: underline; }
 
 #connection {
   margin-left: auto;
   color: var(--muted);
-  font-size: 14px;
+  font-size: 13px;
   padding: 3px 10px;
   border: 1px solid var(--line);
   border-radius: 999px;
+  background: var(--panel-2);
 }
-#connection[data-state="live"] { color: #b7e6b0; border-color: #3d6b39; }
-#connection[data-state="down"] { color: var(--warn); border-color: #7a5c2e; }
+#connection[data-state="live"] {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
+}
+#connection[data-state="down"] {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+}
 
 #error {
-  margin: 14px 28px 0;
+  margin: 14px 16px 0;
   padding: 12px 16px;
   color: var(--danger);
-  background: #2a1c1f;
-  border: 1px solid #6b3a3f;
-  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger) 8%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+  border-radius: var(--radius);
   white-space: pre-wrap;
+}
+
+/* 引导提示（房间刚建好该做什么）：绿色、会自动消失，
+   和 #error 的红条区分开——红条是"你得处理"，绿条是"下一步"。 */
+#notice {
+  margin: 14px 16px 0;
+  padding: 12px 16px;
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 10%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, var(--line));
+  border-radius: var(--radius);
 }
 
 main {
   display: grid;
   grid-template-columns: 320px minmax(0, 1fr);
-  gap: 28px;
+  gap: 24px;
   max-width: 1240px;
   margin: 0 auto;
-  padding: 24px;
+  padding: 20px 16px;
   align-items: start;
 }
 
-aside { border-right: 1px solid var(--line); padding-right: 24px; }
+/* 只有房间列表这一栏有分隔线；设置抽屉是浮层，不能继承这条右边框。 */
+#rooms-panel { border-right: 1px solid var(--line); padding-right: 20px; }
 
 .panel-head { display: flex; align-items: center; gap: 12px; }
-.panel-head h2 { font-size: 19px; margin: 0 0 12px; }
+.panel-head h2 { font-size: 16px; font-weight: 600; margin: 0 0 12px; }
 .panel-head #refresh { margin-left: auto; }
 
-h3 { font-size: 15px; margin: 0 0 4px; color: var(--muted); font-weight: 600; }
+h3 { font-size: 14px; margin: 0 0 4px; color: var(--muted); font-weight: 600; }
 
 form {
   display: grid;
   gap: 10px;
-  margin: 18px 0;
-  padding: 16px;
+  margin: 16px 0;
+  padding: 12px 16px;
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius);
 }
 
-label { display: grid; gap: 4px; font-size: 14px; color: var(--muted); }
+label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+label.inline { display: flex; align-items: center; gap: 8px; }
+label.inline input[type="checkbox"] { width: auto; margin: 0; }
 
 input, textarea, select, button {
   font: inherit;
   color: var(--text);
   background: var(--panel-2);
-  border: 1px solid #4a5768;
-  border-radius: 6px;
-  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--radius) - 2px);
+  padding: 8px 10px;
 }
 
-textarea { resize: vertical; min-height: 72px; }
-button { cursor: pointer; background: #24405f; border-color: #38587f; }
-button:hover:not(:disabled) { background: #2c4d73; }
-button:disabled { opacity: .55; cursor: progress; }
-button.link { background: none; border: none; color: var(--link); padding: 0 4px; text-decoration: underline; }
+textarea { resize: vertical; min-height: 64px; }
+button {
+  cursor: pointer;
+  background: color-mix(in srgb, var(--brand) 10%, var(--panel));
+  border-color: color-mix(in srgb, var(--brand) 30%, var(--line));
+}
+button:hover:not(:disabled) { background: color-mix(in srgb, var(--brand) 16%, var(--panel)); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+button.link {
+  background: none;
+  border: none;
+  color: var(--link);
+  padding: 0 4px;
+  text-decoration: underline;
+}
 
-:focus-visible { outline: 2px solid #a7ceff; outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 
 .room-button {
   display: block;
@@ -112,19 +173,53 @@ button.link { background: none; border: none; color: var(--link); padding: 0 4px
   margin: 8px 0;
   background: var(--panel);
 }
-.room-button.current { border-color: var(--link); color: #fff; }
+.room-button.current {
+  border-color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 10%, var(--panel));
+  color: var(--text);
+}
+
+/* 房间列表右键菜单：fixed 定位到指针处，由 rooms.js 夹在视口内。 */
+.rooms-hint { font-size: 12px; margin: 4px 0 0; }
+.room-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 132px;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 18%);
+}
+.room-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  border-radius: calc(var(--radius) - 2px);
+  background: none;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.room-menu-item:hover,
+.room-menu-item:focus-visible {
+  background: color-mix(in srgb, var(--danger) 12%, var(--panel));
+  color: var(--danger);
+}
 
 .empty {
   color: var(--muted);
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1.7;
   border: 1px dashed var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius);
   padding: 14px;
 }
 
-.muted { color: var(--muted); font-size: 14px; }
-.muted code { font-size: 13px; word-break: break-all; }
+.muted { color: var(--muted); font-size: 13px; }
+.muted code { font-size: 12px; word-break: break-all; }
 
 .members { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
 .member { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -133,17 +228,115 @@ button.link { background: none; border: none; color: var(--link); padding: 0 4px
   font-size: 12px;
   padding: 1px 8px;
   border-radius: 999px;
-  background: #29374b;
+  background: var(--panel-2);
   border: 1px solid var(--line);
   color: var(--muted);
 }
 /* 主持人在点名制里是「主导对话的人」，badge 要给点区分度。 */
 .badge-host {
-  background: #1d3a5f;
-  border-color: #3b6ea5;
-  color: #cfe4ff;
+  background: color-mix(in srgb, var(--brand) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--brand) 35%, var(--line));
+  color: var(--text);
 }
+/* 输入方式徽标：模型/话筒/外部音源，弱化处理，别和主持人抢注意力。 */
+.badge-mode { font-variant-numeric: tabular-nums; }
 .member-voice { font-size: 12px; }
+
+/* 语音室成员状态徽标：颜色即状态，观众不用逐字读文案。 */
+.member-status {
+  font-size: 12px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.member-status[data-status="speaking"] {
+  background: color-mix(in srgb, var(--brand) 14%, var(--panel));
+  border-color: color-mix(in srgb, var(--brand) 40%, var(--line));
+  color: var(--text);
+}
+.member-status[data-status="waiting"] {
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--warn) 35%, var(--line));
+  color: var(--warn);
+}
+.member-status[data-status="done"] {
+  background: color-mix(in srgb, var(--ok) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--line));
+  color: var(--ok);
+}
+.member-status[data-status="skipped"] {
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  border-color: color-mix(in srgb, var(--danger) 32%, var(--line));
+  color: var(--danger);
+}
+/* 被主持人打断：比"已跳过"更具体的状态，用 warn 系（不是错误，是人为干预）。 */
+.member-status[data-status="interrupted"] {
+  background: color-mix(in srgb, var(--warn) 14%, var(--panel));
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+  color: var(--warn);
+}
+.member-status[data-status="listening"] { opacity: .85; }
+/* 被禁言：走 danger 系。这不是"出错"，是人为限制，但必须比"监听中"更抢眼。 */
+.member-status[data-status="muted"] {
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--line));
+  color: var(--danger);
+}
+.badge-muted {
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--line));
+  color: var(--danger);
+}
+.member-mute[aria-pressed="true"] { color: var(--danger); }
+
+/* 话筒静音提示条：贴在输入区上方。用 warn 系而不是 danger：
+   静音是用户自己按的开关，不是故障。 */
+.mic-hint {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  border-radius: var(--radius);
+}
+
+/* 发言顺序表（点名制）：当前指针高亮，↑↓/移除即时 PATCH。 */
+#speak-controls {
+  margin: 16px 0;
+  padding: 12px 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.speak-add-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.speak-add-row select { flex: 1 1 180px; }
+.speak-order { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 6px; }
+.speak-order-item {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 10px; border: 1px solid var(--line); border-radius: calc(var(--radius) - 2px);
+  background: var(--panel-2);
+}
+.speak-order-item.current {
+  border-color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 8%, var(--panel));
+  box-shadow: inset 3px 0 0 var(--brand);
+}
+.speak-order-name { font-weight: 600; margin-right: auto; }
+.speak-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+/* 打断是刹车键：用 warn 描边，和"下一位/跳过"区分开，但不要做成红色炸弹。 */
+#speak-interrupt {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+  color: var(--warn);
+}
+#speak-interrupt:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warn) 18%, var(--panel));
+}
 
 /* 语音条：录音按钮 + 状态 + 自动播放开关 */
 .voice-bar {
@@ -155,16 +348,17 @@ button.link { background: none; border: none; color: var(--link); padding: 0 4px
 }
 .record {
   padding: 8px 14px;
-  border-radius: 8px;
+  border-radius: calc(var(--radius) - 2px);
   border: 1px solid var(--line);
-  background: #29374b;
+  background: var(--panel-2);
   color: inherit;
   cursor: pointer;
 }
-/* 录音中：按钮变色 + 呼吸感，让人一眼知道麦克风开着 */
+/* 录音中：按钮变红 + 呼吸感，让人一眼知道麦克风开着 */
 .record.recording {
-  background: #7a2b2b;
-  border-color: #c0564f;
+  background: color-mix(in srgb, var(--danger) 18%, var(--panel));
+  border-color: color-mix(in srgb, var(--danger) 50%, var(--line));
+  color: var(--danger);
   animation: pulse 1.4s ease-in-out infinite;
 }
 @keyframes pulse {
@@ -186,23 +380,663 @@ button.link { background: none; border: none; color: var(--link); padding: 0 4px
   max-height: 58vh;
   overflow: auto;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius);
   padding: 4px 12px;
-  background: #131924;
+  background: var(--panel-2);
 }
 
 .message { border-bottom: 1px solid var(--line); padding: 12px 0; }
 .message:last-child { border-bottom: none; }
-.message .meta { color: var(--muted); display: block; margin-bottom: 4px; }
+.message .meta { color: var(--muted); display: block; margin-bottom: 4px; font-size: 12px; }
 .message .body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.message .delivery { color: var(--muted); display: block; margin-top: 6px; font-size: 13px; }
+.message .delivery { color: var(--muted); display: block; margin-top: 6px; font-size: 12px; }
 
 a { color: var(--link); }
 
 @media (max-width: 820px) {
   main { grid-template-columns: 1fr; padding: 16px; gap: 18px; }
-  aside { border-right: none; border-bottom: 1px solid var(--line); padding: 0 0 16px; }
+  #rooms-panel { border-right: none; border-bottom: 1px solid var(--line); padding: 0 0 16px; }
   header { padding: 12px 16px; gap: 12px; }
   #error { margin: 12px 16px 0; }
   #messages { max-height: none; }
 }
+
+/* ==================================================================
+   语音室主界面（v3）：工具条开关 + 舞台（视频/头像条）+ 转录 + 抽屉
+   ------------------------------------------------------------------
+   嵌入模式（?embed=1，被主界面 iframe 打开）：
+     · 隐藏左侧房间列表（主界面侧栏已经有一份，重复摆放会挤掉主视觉）
+     · header 压成一条状态带（品牌名/标题在 iframe 里是复读）
+   透明模式（.room-transparent）：
+     · 只留文字，背景全透明，给 OBS 浏览器源叠加到别的画面上用；
+     · 文字块用半透明黑底 + 白字，这样叠在亮画面上也读得清。
+   ================================================================== */
+
+.room-head { gap: 10px; flex-wrap: wrap; }
+/* 工具条吸顶且压在设置抽屉之上：抽屉一开就盖住开关的话，用户想切语音/视频
+   得先关抽屉——那三个开关就变成了摆设。 */
+#room-pane .room-head {
+  position: sticky;
+  top: 0;
+  z-index: 65;
+  background: var(--panel);
+  padding-bottom: 6px;
+}
+.room-head h2 { margin: 0; }
+.room-head #room-id { font-size: 12px; }
+
+.stage-switches { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.switch {
+  padding: 5px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.switch[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--brand) 16%, var(--panel));
+  border-color: color-mix(in srgb, var(--brand) 45%, var(--line));
+  color: var(--text);
+}
+
+/* ---- 直播舞台（v4） ----
+ * 形态是"直播"不是"对话"：一个主视频位 + 一条成员图标栏 + 一条主持控制条。
+ * 竖屏（默认）：主视频 9:16 居中，图标栏在下方横向滚动。
+ * 横屏：主视频 16:9 占左，图标栏成为右侧竖列（grid 两列）。
+ * 只有 <html> 上的 orient-portrait / orient-landscape 决定形态，JS 不写内联样式。
+ */
+#stage {
+  /* 主视频位的高度上限：竖屏 56vh / 横屏 50vh，嵌入模式下再收紧（见 body.embed）。 */
+  --live-main-h: min(56vh, 520px);
+  display: grid;
+  gap: 10px;
+  margin: 10px 0 14px;
+}
+
+.stage-live { --live-rail-w: 132px; }
+
+.live-main {
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  /* 视频位是画面，不是面板：深浅主题下都该是黑的（和摄像头未开时的观感一致）。 */
+  background: #000;
+  width: 100%;
+  margin: 0 auto;
+  aspect-ratio: 9 / 16;
+  max-width: calc(var(--live-main-h) * 9 / 16);
+  cursor: pointer;
+}
+.live-main[data-status="muted"] { border-color: color-mix(in srgb, var(--muted) 55%, var(--line)); }
+
+/* 竖屏时是 9:16；横屏切成 16:9 并占满左列（见下面的 orient-landscape 段）。 */
+
+#stage-video { display: block; width: 100%; height: 100%; object-fit: cover; }
+#stage-video[hidden] { display: none !important; }
+
+/* 头像占位：不是主持人本人有画面时，如实显示"谁在主位 + 现在什么状态"。 */
+.live-main-ph {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 16px;
+  text-align: center;
+  color: #fff;
+}
+.live-main-avatar {
+  display: grid;
+  place-items: center;
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
+  background: var(--panel-2);
+  color: #fff;
+  font-size: 34px;
+  font-weight: 700;
+  user-select: none;
+}
+.live-main-name {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.live-main-status {
+  margin: 0;
+  font-size: 12px;
+  color: rgba(255, 255, 255, .78);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.live-main-tag {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #fff;
+  background: color-mix(in srgb, var(--brand) 72%, #000);
+  pointer-events: none;
+}
+
+/* 左下身份徽标 / 右下「回主持」：压在画面上，别让它们撑高主位。 */
+.live-main-bar {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.live-main-bar .switch { pointer-events: auto; }
+.live-main-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.live-badge {
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #fff;
+  background: rgba(0, 0, 0, .55);
+  border: 1px solid rgba(255, 255, 255, .28);
+}
+.live-badge-host {
+  background: color-mix(in srgb, var(--brand) 62%, #000);
+  border-color: rgba(255, 255, 255, .38);
+}
+.live-badge-muted {
+  background: color-mix(in srgb, var(--danger) 62%, #000);
+  border-color: rgba(255, 255, 255, .3);
+}
+
+/* 成员图标栏：只放"别人"。其他成员一律是图标（头像圆 + 名字 + 状态），
+   不给视频元素 —— 远端成员本来就没有流，摆一个空 video 只会让人以为坏了。 */
+.live-rail {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 6px;
+  min-height: 120px;
+}
+.live-rail-empty {
+  align-self: center;
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.live-tile {
+  flex: 0 0 auto;
+  width: 84px;
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 8px 6px 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  transition: border-color .15s ease, box-shadow .15s ease, opacity .15s ease;
+}
+.live-tile[data-status="speaking"] {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 28%, transparent);
+}
+/* 被禁言：整块变暗 + 名字划掉 —— "他现在不在这条对话里"要看得出重量差别。 */
+.live-tile.is-muted { opacity: .55; }
+.live-tile.is-muted .tile-name { text-decoration: line-through; }
+.live-tile[data-status="muted"] { border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
+
+.tile-pin {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+.tile-pin:hover:not(:disabled) { background: none; }
+.tile-avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: #fff;
+  font-weight: 700;
+  font-size: 17px;
+  letter-spacing: .02em;
+  user-select: none;
+}
+.tile-avatar .tile-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--panel);
+  background: var(--muted);
+}
+.live-tile[data-status="speaking"] .tile-dot { background: var(--ok); animation: pulse 1.4s ease-in-out infinite; }
+.live-tile[data-status="waiting"] .tile-dot { background: var(--warn); }
+.live-tile[data-status="done"] .tile-dot { background: var(--brand); }
+.live-tile[data-status="skipped"] .tile-dot,
+.live-tile[data-status="interrupted"] .tile-dot { background: var(--danger); }
+.live-tile[data-status="muted"] .tile-dot { background: var(--danger); }
+.tile-name {
+  font-size: 12px;
+  font-weight: 600;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tile-status {
+  font-size: 11px;
+  color: var(--muted);
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tile-mute {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.tile-mute[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--danger) 14%, var(--panel));
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--line));
+  color: var(--danger);
+}
+
+/* 主持控制条：话筒 / 横竖屏 / 人数 / 视频设备。 */
+.live-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.live-controls select {
+  max-width: 220px;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.live-controls .muted { font-size: 12px; }
+.capacity-badge {
+  font-size: 12px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.capacity-badge.is-full {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+}
+
+/* 话筒已静音：按钮要像"关掉的开关"，不能只是文案变了。 */
+#mic-toggle[aria-pressed="false"] {
+  background: color-mix(in srgb, var(--danger) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--line));
+  color: var(--danger);
+}
+#toggle-orientation[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--brand) 16%, var(--panel));
+  border-color: color-mix(in srgb, var(--brand) 45%, var(--line));
+  color: var(--text);
+}
+
+/* ---- 横屏：主视频 16:9 在左，图标栏在右（竖向滚动） ---- */
+html.orient-landscape #stage {
+  --live-main-h: min(50vh, 460px);
+  grid-template-columns: minmax(0, 1fr) var(--live-rail-w);
+  grid-template-areas:
+    "main rail"
+    "controls controls";
+  align-items: start;
+}
+html.orient-landscape .live-main {
+  grid-area: main;
+  aspect-ratio: 16 / 9;
+  /* 与竖屏那条的 max-width: calc(--live-main-h * 9/16) 对称：
+     宽度也必须被高度上限反推出的宽度夹住，否则左列很宽时
+     （1600×1000 这种）aspect-ratio 会被 max-height 压成 3.4:1 的长条。 */
+  max-width: calc(var(--live-main-h) * 16 / 9);
+  max-height: var(--live-main-h);
+  margin: 0;
+  /* 被夹窄之后居中，别在左列贴边留一大块空白。 */
+  margin-inline: auto;
+}
+html.orient-landscape .live-rail {
+  grid-area: rail;
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+  max-height: var(--live-main-h);
+  min-height: 0;
+  padding: 2px;
+}
+html.orient-landscape .live-tile { width: 100%; }
+html.orient-landscape .live-controls { grid-area: controls; }
+
+/* 竖屏（显式声明，方便读；没有类是默认，但留着让两种状态都"看得见"） */
+html.orient-portrait #stage { grid-template-columns: minmax(0, 1fr); }
+html.orient-portrait .live-main { margin: 0 auto; }
+
+/* 横屏 + 矮视口（笔记本 1366×768 的常见情况）：主视频再收一档，
+   保证下面的转录和输入框还在视口里 —— 直播界面不能把聊天挤没。 */
+@media (max-height: 700px) {
+  html.orient-landscape #stage { --live-main-h: min(42vh, 360px); }
+}
+
+/* ---- 转录 + 输入 ---- */
+/* 房间详情撑满一屏：转录区拿走剩余高度，输入框贴底。
+   不这么做的话，房间里没几条消息时下半屏全是空白，看着像页面没加载完。 */
+#room-detail { display: flex; flex-direction: column; min-height: calc(100vh - 210px); }
+#messages-wrap { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 120px; gap: 6px; }
+#messages { flex: 1 1 auto; max-height: none; min-height: 120px; }
+.composer { display: grid; gap: 8px; margin: 12px 0 0; flex: 0 0 auto; }
+.composer-row { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
+.composer-author { max-width: 140px; }
+.voice-bar { margin: 0; }
+.composer-text textarea { min-height: 52px; }
+.composer-actions { display: flex; justify-content: flex-end; }
+.composer-actions button { min-width: 96px; }
+
+/* ---- 房间设置抽屉 ---- */
+#settings-drawer {
+  position: fixed;
+  /* 顶部让出吸顶工具条的高度：抽屉的标题/关闭按钮不能被它盖住。 */
+  top: 64px;
+  right: 0;
+  z-index: 60;
+  width: min(440px, 94vw);
+  height: calc(100% - 64px);
+  overflow-y: auto;
+  padding: 14px 16px 48px;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  box-shadow: -14px 0 36px rgba(0, 0, 0, .2);
+}
+#settings-drawer[hidden] { display: none !important; }
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  /* sticky 相对抽屉自身定位：不能再往上顶出去，
+     否则会被吸顶工具条（z-index 更高）盖住，「关闭」点不到。 */
+  position: sticky;
+  top: 0;
+  margin: 0 -16px 10px;
+  padding: 12px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.drawer-head h3 { font-size: 15px; font-weight: 600; color: var(--text); margin: 0; }
+.drawer-section { display: grid; gap: 8px; padding: 12px 0 4px; border-top: 1px solid var(--line); }
+.drawer-section:first-of-type { border-top: none; }
+.drawer-section h4 { font-size: 13px; font-weight: 600; color: var(--text); margin: 0; }
+.drawer-section h5 { font-size: 13px; font-weight: 600; color: var(--text); margin: 0; }
+#settings-drawer form { margin: 0; padding: 0; background: none; border: none; gap: 8px; }
+#settings-drawer #speak-controls { margin: 0; padding: 0; background: none; border: none; }
+
+/* ---- 嵌入模式（主界面 iframe） ---- */
+body.embed header { padding: 6px 14px; }
+body.embed header .brand,
+body.embed header h1 { display: none; }
+body.embed #rooms-panel { display: none; }
+body.embed main {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  max-width: none;
+  padding: 10px 14px 16px;
+}
+body.embed #stage { --live-main-h: min(46vh, 420px); }
+body.embed .live-rail { min-height: 96px; }
+body.embed .live-main-avatar { width: 64px; height: 64px; font-size: 26px; }
+body.embed #room-empty { margin-top: 12px; }
+
+/* ---- 透明模式（叠到其他画面上，通常配 OBS 浏览器源） ---- */
+html.room-transparent,
+html.room-transparent body { background: transparent; }
+html.room-transparent header {
+  background: transparent;
+  border-bottom-color: rgba(255, 255, 255, .16);
+  color: #fff;
+}
+html.room-transparent .brand,
+html.room-transparent h1 { color: #fff; }
+html.room-transparent #connection {
+  color: rgba(255, 255, 255, .85);
+  background: rgba(0, 0, 0, .35);
+  border-color: rgba(255, 255, 255, .22);
+}
+html.room-transparent #room-pane { background: transparent; }
+html.room-transparent #room-pane .room-head { background: transparent; }
+/* 直播舞台在透明形态下也要透：主视频位本来就黑，图标栏/控制条不能留白底补丁。
+   文字层保留半透明黑底，叠在亮画面上仍读得清（OBS 浏览器源）。 */
+html.room-transparent .live-main { background: rgba(0, 0, 0, .55); border-color: rgba(255, 255, 255, .18); }
+html.room-transparent .live-tile {
+  background: rgba(0, 0, 0, .40);
+  border-color: rgba(255, 255, 255, .18);
+  color: #fff;
+}
+html.room-transparent .live-controls {
+  background: rgba(0, 0, 0, .42);
+  border-color: rgba(255, 255, 255, .16);
+  backdrop-filter: blur(2px);
+}
+html.room-transparent .live-controls select {
+  background: rgba(255, 255, 255, .10);
+  border-color: rgba(255, 255, 255, .22);
+  color: #fff;
+}
+html.room-transparent .live-controls .muted,
+html.room-transparent .live-rail-empty { color: rgba(255, 255, 255, .75); }
+html.room-transparent .tile-name { color: #fff; }
+html.room-transparent .tile-status { color: rgba(255, 255, 255, .75); }
+html.room-transparent .tile-avatar .tile-dot { border-color: rgba(0, 0, 0, .6); }
+html.room-transparent .tile-mute {
+  background: rgba(255, 255, 255, .12);
+  border-color: rgba(255, 255, 255, .22);
+  color: rgba(255, 255, 255, .85);
+}
+html.room-transparent .capacity-badge {
+  background: rgba(0, 0, 0, .5);
+  border-color: rgba(255, 255, 255, .28);
+  color: #fff;
+}
+html.room-transparent #mic-hint { color: rgba(255, 255, 255, .8); }
+html.room-transparent #messages,
+html.room-transparent .composer,
+html.room-transparent #messages-wrap .empty {
+  background: rgba(0, 0, 0, .42);
+  border-color: rgba(255, 255, 255, .16);
+  color: #fff;
+  backdrop-filter: blur(2px);
+}
+html.room-transparent .message { border-bottom-color: rgba(255, 255, 255, .12); }
+html.room-transparent .message .body { color: #fff; }
+html.room-transparent .message .meta,
+html.room-transparent .message .delivery,
+html.room-transparent .muted,
+html.room-transparent #mention-hint { color: rgba(255, 255, 255, .72); }
+html.room-transparent .composer label { color: rgba(255, 255, 255, .78); }
+html.room-transparent input,
+html.room-transparent textarea { background: rgba(255, 255, 255, .10); color: #fff; border-color: rgba(255, 255, 255, .22); }
+html.room-transparent #bulletin { color: rgba(255, 255, 255, .72); }
+html.room-transparent .live-main { border-color: rgba(255, 255, 255, .18); }
+/* 透明形态下所有"原本靠白底才读得清"的东西都要翻成浅色：
+   房间名、开关药丸、录音按钮、发送按钮。它们在 OBS 里叠到深色画面上时，
+   留一个白底元素就是一块补丁。 */
+html.room-transparent #title,
+html.room-transparent #room-id { color: #fff; }
+html.room-transparent #room-id { color: rgba(255, 255, 255, .65); }
+/* 标题做成小药丸：透明形态在白色页面上打开时，裸白字会直接消失，
+   用户会以为坏了。半透明底 + 白字在亮底/暗底上都读得出来。 */
+html.room-transparent #title {
+  background: rgba(0, 0, 0, .38);
+  padding: 2px 10px;
+  border-radius: 999px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .8);
+}
+html.room-transparent .tile-name,
+html.room-transparent .tile-status,
+html.room-transparent .switch,
+html.room-transparent .muted {
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .75);
+}
+html.room-transparent .switch {
+  background: rgba(0, 0, 0, .55);
+  border-color: rgba(255, 255, 255, .32);
+  color: #fff;
+}
+html.room-transparent .switch[aria-pressed="true"] {
+  /* 按下态不能用「白色 20%」：白字 + 白底 = 看不见。用品牌色半透明。 */
+  background: rgba(91, 92, 226, .62);
+  border-color: rgba(255, 255, 255, .45);
+  color: #fff;
+}
+html.room-transparent .record {
+  background: rgba(255, 255, 255, .14);
+  border-color: rgba(255, 255, 255, .30);
+  color: #fff;
+}
+html.room-transparent #record-state,
+html.room-transparent #mention-hint { color: rgba(255, 255, 255, .75); }
+html.room-transparent .composer-actions button,
+html.room-transparent #send button[type="submit"] {
+  background: rgba(255, 255, 255, .18);
+  border-color: rgba(255, 255, 255, .35);
+  color: #fff;
+}
+/* 抽屉在透明形态下要能读：它是个操作面板，不是叠加内容。 */
+html.room-transparent #settings-drawer { background: rgba(10, 10, 10, .92); }
+html.room-transparent .drawer-head { background: rgba(10, 10, 10, .92); border-bottom-color: rgba(255, 255, 255, .16); }
+html.room-transparent .drawer-section h4,
+html.room-transparent .drawer-section h5,
+html.room-transparent .drawer-head h3,
+html.room-transparent #settings-drawer label { color: rgba(255, 255, 255, .85); }
+html.room-transparent .member { color: #fff; }
+html.room-transparent .speak-order-item { background: rgba(255, 255, 255, .10); border-color: rgba(255, 255, 255, .18); color: #fff; }
+html.room-transparent .badge,
+html.room-transparent .member-status { background: rgba(255, 255, 255, .12); border-color: rgba(255, 255, 255, .2); color: rgba(255, 255, 255, .85); }
+
+/* ---- 独立输出窗口（?output=1）----
+ * 给 OBS 当「窗口捕获」源：整窗只有直播画面，聊天/房间列表/控制条/设置
+ * 全部拿掉。它是 window.open 出来的顶层窗口（不是 iframe），所以能稳稳地
+ * 整窗 requestFullscreen；视频流直接引用控制页的 MediaStream，不二次采集。
+ */
+html.room-output,
+html.room-output body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #000;
+}
+body.output header,
+body.output #error,
+body.output #notice,
+body.output #rooms-panel,
+body.output #bulletin,
+body.output #messages-wrap,
+body.output #mic-hint,
+body.output #send,
+body.output #settings-drawer,
+body.output #stage-switches,
+body.output .room-head,
+body.output .live-controls,
+body.output .live-main-bar,
+body.output .live-rail {
+  display: none !important;
+}
+body.output main {
+  display: block;
+  height: 100vh;
+  max-width: none;
+  padding: 0;
+}
+body.output #room-detail { display: block; height: 100vh; min-height: 0; }
+body.output #stage {
+  height: 100vh;
+  margin: 0;
+  gap: 0;
+  grid-template-columns: minmax(0, 1fr);
+  --live-main-h: 100vh;
+}
+body.output .live-main,
+html.orient-landscape body.output .live-main {
+  /* 视频位铺满整个窗口：输出的是画面，不是 9:16 的手机预览。
+     object-fit: contain 保证采集卡 whatever 比例都完整、不被裁切。 */
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  aspect-ratio: auto;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  cursor: default;
+}
+body.output #stage-video { object-fit: contain; width: 100%; height: 100%; }
+body.output .live-main-ph { gap: 12px; }
+body.output .live-main-avatar { width: 96px; height: 96px; font-size: 38px; }
+
+/* 工具条：整窗默认只有画面；鼠标移到窗口顶部才显现，不干扰采集。 */
+#output-bar {
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: #fff;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, .72), rgba(0, 0, 0, 0));
+  opacity: 0;
+  transition: opacity .18s ease;
+}
+#output-bar[hidden] { display: none; }
+body.output:hover #output-bar,
+#output-bar:focus-within { opacity: 1; }
+#output-bar #output-title { font-weight: 600; }
+#output-bar .muted { color: rgba(255, 255, 255, .72); }
+#output-bar button {
+  margin-left: auto;
+  color: #fff;
+  background: rgba(255, 255, 255, .16);
+  border: 1px solid rgba(255, 255, 255, .38);
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+#output-bar button + button { margin-left: 0; }
+#output-bar button:hover { background: rgba(255, 255, 255, .3); }

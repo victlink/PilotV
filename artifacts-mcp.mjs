@@ -195,6 +195,7 @@ const TOOLS = [
         room_id: { type: "string", description: "房间 ID" },
         text: { type: "string", description: "消息正文（明文）" },
         author: { type: "string", description: "发言人显示名，例如 worker、评审官" },
+        member_id: { type: "string", description: "成员 ID（强烈建议填：身份归因、内容去重、TTS 音色和增量游标都靠它；不填时按 author 显示名兜底）" },
         role: { type: "string", enum: ["user", "bot"], description: "发言人角色，默认 bot" },
         kind: { type: "string", enum: ["text", "activity", "status"], description: "消息类型，默认 text" },
         mentions: { type: "array", items: { type: "string" }, description: "被 @ 的成员显示名数组" },

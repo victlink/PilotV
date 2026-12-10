@@ -54,15 +54,23 @@ RING_SIZE = 500
 #   off       只记录明文，不做任何自动投递（人手动刹车，防止互相 @ 死循环）
 ROOM_POLICIES = ("everyone", "mentions", "member", "off", "rollcall")
 ROOM_KINDS = ("text", "activity", "status", "voice")
+# role 只是「只读派生镜像」：取值域留着给旧 GET / 旧前端读徽标，
+# 但**不再参与任何授权/校验**。真正的身份是 is_host，真正的发言来源是
+# input_mode —— 用户明确说过「agent 角色不是审查、指挥这类职能」。
 ROOM_ROLES = ("worker", "reviewer", "human", "host")
+# 成员的发言来源（这是本轮唯一的"角色"概念）：
+#   microphone     人对着话筒说，ASR 转文字落库
+#   external_audio 外部音源（只做枚举，本轮不采集）
+#   model          模型控制，由编排器下发指令让 agent 自己说
+ROOM_INPUT_MODES = ("microphone", "external_audio", "model")
 # 消息来源盖章：agent=agent 自己回写，human=网页上的人，api=脚本/MCP 调用。
 ROOM_SOURCES = ("agent", "human", "api")
-# 需要独立会话的成员角色：worker / reviewer 各自一个 sessionKey，
-# 两个人共用一个会话就分不清是谁说的话了，所以 store 层直接拒。
+# 已废弃：会话键要求改由 input_mode 决定（input_mode == 'model' 才必须有会话），
+# 不再按 role 判断。v1 的 ROOM_NEEDS_SESSION 常量已删除 —— 全仓没有其它引用，
+# 留着只会诱导后来的人又在 role 上做授权。
 #
-# host（主持人）也要独立会话：主持人说的话得能回放、能被别的 agent 引到，
-# 而且主持人和 worker 共用会话会让「谁在说话」在转录里彻底糊掉。
-ROOM_NEEDS_SESSION = ("worker", "reviewer", "host")
+# 同理：role 现在只是 (is_host, input_mode) 的只读派生镜像（见 _role_mirror），
+# 任何新代码都不要用 role 做判断。
 
 # rollcall（点名制）的语义，和上面几个并列：
 #   host 发言里 @ 到谁，就只投给谁；没 @ 任何人时，房间里所有非 human 成员
@@ -71,9 +79,109 @@ ROOM_NEEDS_SESSION = ("worker", "reviewer", "host")
 #   又不会因为每句话都把全员叫醒而烧 token。
 ROOM_LISTENING_STATES = ("listening",)
 
+# 房间人数上限（含主持人）。1 = 只有主持人一个人直播；9 = 一个主视频位
+# + 8 个图标位，再多图标栏就挤成马赛克了，所以上限写死 9。
+# 库里 NULL 表示"没设过"，读出来按默认 6 —— 不写 NOT NULL DEFAULT 的理由
+# 与 room_members 那组 ALTER 完全一致（见 _ROOM_COLUMN_MIGRATIONS 上方注释）。
+ROOM_DEFAULT_CAPACITY = 6
+ROOM_MIN_CAPACITY = 1
+ROOM_MAX_CAPACITY = 9
+
 
 def now_iso() -> str:
     return datetime.now(CST).isoformat(timespec="seconds")
+
+
+def _as_bool(value) -> bool:
+    """把表单/JSON 里五花八门的真假值归一成 bool。
+
+    前端勾选框给的是字符串 "0"/"1"，MCP 脚本给的是 JSON bool，
+    老数据里还可能是整数 0/1 或 None，全都要能读。
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value).strip().lower() in ("1", "true", "yes", "on", "y", "t")
+
+
+def _norm_capacity(value) -> int:
+    """把表单/JSON 传进来的「房间人数上限」归一成 1..9 的整数。
+
+    写入路径用的：非法值必须**报错**，不能悄悄夹紧。用户把上限填成 0 或 12
+    却看到"保存成功"，比直接告诉他范围更难排查。
+    """
+    try:
+        cap = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"房间人数上限必须是 {ROOM_MIN_CAPACITY}..{ROOM_MAX_CAPACITY} 的整数："
+            f"{value!r}") from None
+    # 2.5 这类"看着像数字但不是人数"的值也要拒：int() 会悄悄取整成 2，
+    # 用户看到"保存成功"却得到一个不是自己填的上限。
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError(
+            f"房间人数上限必须是 {ROOM_MIN_CAPACITY}..{ROOM_MAX_CAPACITY} 的整数："
+            f"{value!r}")
+    if cap < ROOM_MIN_CAPACITY or cap > ROOM_MAX_CAPACITY:
+        raise ValueError(
+            f"房间人数上限必须是 {ROOM_MIN_CAPACITY}..{ROOM_MAX_CAPACITY} 的整数："
+            f"{cap}")
+    return cap
+
+
+def _coerce_capacity(raw, default: int = ROOM_DEFAULT_CAPACITY) -> int:
+    """读库路径用的：NULL / 非法值一律回落到默认 6，绝不抛异常。
+
+    读接口不该因为一行脏数据整页 500：上限坏掉的最坏结果是"按默认 6 人"，
+    而不是房间打不开。
+    """
+    if raw is None or raw == "":
+        return default
+    try:
+        cap = int(raw)
+    except (TypeError, ValueError):
+        return default
+    if cap < ROOM_MIN_CAPACITY or cap > ROOM_MAX_CAPACITY:
+        return default
+    return cap
+
+
+def _legacy_identity_from_role(role, session_key) -> tuple:
+    """老调用方只给 `role` 时的身份推导 —— 与库迁移的回填 SQL 一一对应。
+
+    第二轮起 role 不再参与校验，但**不能**因此让老调用方（旧 rooms.js、
+    既有脚本、外部 MCP 客户端）把「主持人」加成「worker」：它们的语义就是
+    靠 role 表达的。所以只在调用方没显式给 is_host / input_mode 时，
+    按下面的映射兜底，且映射与 `_backfill_room_member_identity()` 完全一致：
+
+        host            → is_host=1，有会话走模型、没会话走话筒
+        human           → is_host=0，话筒输入
+        worker/reviewer → is_host=0，模型控制
+        其它/空         → is_host=0，模型控制（绝不悄悄变成主持人）
+
+    返回 (is_host, input_mode)。
+    """
+    raw = str(role or "").strip().lower()
+    if raw == "host":
+        has_session = bool(str(session_key or "").strip())
+        return 1, ("model" if has_session else "microphone")
+    if raw == "human":
+        return 0, "microphone"
+    return 0, "model"
+
+
+def _role_mirror(is_host: int, input_mode: str) -> str:
+    """把 (is_host, input_mode) 折成写库用的 role 镜像值。
+
+    老读端（旧 rooms.js 徽标、外部脚本）仍会读 role，写派生值能保证它们
+    看到的是「人类没被标成 worker」这类合理结果。
+    """
+    if is_host:
+        return "host"
+    return "human" if input_mode == "microphone" else "worker"
 
 
 def message_fingerprint(text: str) -> str:
@@ -313,6 +421,13 @@ class ArtifactStore:
                     respond_policy TEXT NOT NULL DEFAULT 'mentions',
                     bulletin       TEXT,
                     task_id        TEXT,
+                    speak_order_json TEXT NOT NULL DEFAULT '[]',
+                    speak_cursor   INTEGER NOT NULL DEFAULT 0,
+                    speak_state    TEXT NOT NULL DEFAULT 'idle',
+                    speak_awaiting_member_id TEXT,
+                    speak_awaiting_seq       INTEGER,
+                    speak_awaiting_consumed_seq INTEGER,
+                    speak_awaiting_since     TEXT,
                     created_at     TEXT,
                     updated_at     TEXT
                 );
@@ -321,11 +436,22 @@ class ArtifactStore:
                     member_id    TEXT PRIMARY KEY,
                     room_id      TEXT NOT NULL,
                     display_name TEXT NOT NULL,
+                    -- role 是只读派生镜像（is_host/input_mode 算出来的），
+                    -- 新写入一律用派生值，不再信客户端。
                     role         TEXT NOT NULL DEFAULT 'worker',
                     session_key  TEXT,
                     model        TEXT,
                     tts_engine   TEXT,
                     tts_voice    TEXT,
+                    -- microphone / external_audio / model：谁在说这话
+                    input_mode   TEXT NOT NULL DEFAULT 'model',
+                    -- 房内至多 1，0/1
+                    is_host      INTEGER NOT NULL DEFAULT 0,
+                    -- 人格设定：粘贴原文，不做职能描述
+                    character    TEXT,
+                    background   TEXT,
+                    profile_json TEXT,
+                    last_input_seq INTEGER NOT NULL DEFAULT 0,
                     created_at   TEXT,
                     UNIQUE(room_id, display_name)
                 );
@@ -377,7 +503,44 @@ class ArtifactStore:
     # 所以新列必须显式 ALTER，而且要用 PRAGMA table_info 先探再改：
     # 这个迁移会被每次启动跑到，不能假设它只执行一次。
     _ROOM_COLUMN_MIGRATIONS = {
-        "room_members": (("tts_engine", "TEXT"), ("tts_voice", "TEXT")),
+        "rooms": (
+            ("speak_order_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("speak_cursor", "INTEGER NOT NULL DEFAULT 0"),
+            ("speak_state", "TEXT NOT NULL DEFAULT 'idle'"),
+            ("speak_awaiting_member_id", "TEXT"),
+            ("speak_awaiting_seq", "INTEGER"),
+            ("speak_awaiting_consumed_seq", "INTEGER"),
+            ("speak_awaiting_since", "TEXT"),
+            # 房间级语音开关（NULL = 默认开）。关闭 = 纯文字聊天室：
+            # 后端不再为 agent 的总结合成 TTS，前端也不自动播放历史音频。
+            # 同样留 NULL 表示"老行按默认开"，不写 NOT NULL DEFAULT 1，
+            # 理由与 room_members 那组相同（见下面的长注释）。
+            ("voice_enabled", "INTEGER"),
+            # 直播形态（第三轮）的两个新列，同样留 NULL 表示"老行按默认"：
+            #   capacity    人数上限（含主持人），NULL = 默认 6，合法 1..9
+            #   host_mic_on 主持话筒开关，NULL = 默认开（1）
+            # 绝不写 NOT NULL DEFAULT：那会把老行一次性填成具体值，从此分不清
+            # 「老行还没迁移」和「用户确实选了 6 / 确实静音了」。
+            ("capacity", "INTEGER"),
+            ("host_mic_on", "INTEGER"),
+        ),
+        # 这一组**必须可空**（不要写 NOT NULL DEFAULT）：
+        # ALTER TABLE ... ADD COLUMN x TEXT NOT NULL DEFAULT 'model' 会把所有老行
+        # 直接填成 'model'，从此再也分不清「老行还没迁移」和「用户确实选了 model」，
+        # 回填语句就会在每次启动反复覆盖用户后来的编辑。
+        # 留 NULL 当作一次性迁移标记（回填后不再为 NULL），幂等且不需要额外的
+        # migrated 标记列；新库仍由上面的 CREATE 提供 NOT NULL DEFAULT 强约束。
+        "room_members": (("tts_engine", "TEXT"), ("tts_voice", "TEXT"),
+                         ("last_input_seq", "INTEGER NOT NULL DEFAULT 0"),
+                         ("input_mode", "TEXT"),
+                         ("is_host", "INTEGER"),
+                         ("character", "TEXT"),
+                         ("background", "TEXT"),
+                         ("profile_json", "TEXT"),
+                         # 是否被主持人禁言（NULL = 默认不禁言）。
+                         # 禁言 = 不投递、不记 listening、不推进 last_input_seq；
+                         # 解除后下一次被点名会补齐"禁言期间的全部未读内容"。
+                         ("muted", "INTEGER")),
         "room_messages": (("fingerprint", "TEXT"), ("audio_path", "TEXT"),
                           ("audio_engine", "TEXT"), ("audio_voice", "TEXT")),
     }
@@ -421,6 +584,56 @@ class ArtifactStore:
                 ON room_messages(room_id, member_id, fingerprint)
             WHERE fingerprint IS NOT NULL
             """)
+        # 列补齐之后才能回填（回填 SQL 要读 input_mode）。
+        self._backfill_room_member_identity()
+
+    def _backfill_room_member_identity(self):
+        """把老库的 role 语义一次性搬到 (is_host, input_mode)。
+
+        幂等守卫一律是 `input_mode IS NULL`（= 尚未迁移的老行），所以每次启动
+        都跑也不会覆盖用户后来的编辑 —— 这正是 ALTER 那五列必须可空的原因。
+        role 侧统一 LOWER(TRIM()) 归一，容忍历史脏值（'host '、'HOST' 等）。
+
+        character / background 刻意留 NULL：PRD 明写「留空由设定者补」，
+        编造默认人格文本等于替用户写人设，绝对不做。
+        """
+        # ① 旧 host → 主持人；有会话说明它本来就是模型驱动，没会话则当话筒。
+        self._db.execute(
+            "UPDATE room_members"
+            "   SET is_host = 1,"
+            "       input_mode = CASE WHEN TRIM(COALESCE(session_key, '')) <> ''"
+            "                         THEN 'model' ELSE 'microphone' END"
+            " WHERE input_mode IS NULL"
+            "   AND LOWER(TRIM(COALESCE(role, ''))) = 'host'")
+        # ② 旧 human → 话筒输入、非主持。
+        self._db.execute(
+            "UPDATE room_members SET is_host = 0, input_mode = 'microphone'"
+            " WHERE input_mode IS NULL"
+            "   AND LOWER(TRIM(COALESCE(role, ''))) = 'human'")
+        # ③ 旧 worker / reviewer → 模型控制、非主持。
+        self._db.execute(
+            "UPDATE room_members SET is_host = 0, input_mode = 'model'"
+            " WHERE input_mode IS NULL"
+            "   AND LOWER(TRIM(COALESCE(role, ''))) IN ('worker', 'reviewer')")
+        # ④ 兜底：role 为空/未知/拼写异常 → 模型控制、非主持。
+        #    绝不因为「看不懂」就把人悄悄变成主持人。
+        self._db.execute(
+            "UPDATE room_members SET is_host = 0, input_mode = 'model'"
+            " WHERE input_mode IS NULL")
+        # ⑤ 主持人唯一性收敛：房内多个 host 时保住最早的那个（created_at, member_id），
+        #    其余降级。这条每次都跑，但收敛之后不再命中，天然幂等。
+        self._db.execute(
+            "UPDATE room_members SET is_host = 0"
+            " WHERE is_host = 1"
+            "   AND member_id <> ("
+            "        SELECT r2.member_id FROM room_members r2"
+            "         WHERE r2.room_id = room_members.room_id"
+            "           AND r2.is_host = 1"
+            "         ORDER BY COALESCE(r2.created_at, '') ASC, r2.member_id ASC"
+            "         LIMIT 1)")
+        # 逐条 execute + 统一 commit（不用 executescript：它会隐式提交，
+        # 打乱调用方的 WAL/事务节奏）。
+        self._db.commit()
 
     def close(self):
         with self._lock:
@@ -1152,15 +1365,23 @@ class ArtifactStore:
         if policy not in ROOM_POLICIES:
             raise ValueError(f"未知 respond_policy: {policy}")
         rid = p.get("id") or f"room_{uuid.uuid4().hex[:12]}"
+        # 人数上限：传了就校验，没传存 NULL（读出来按默认 6）。
+        # 存 NULL 而不是存 6，是为了让"用户没设过"和"用户明确设成 6"可分。
+        raw_cap = p.get("capacity")
+        capacity = None if raw_cap is None or raw_cap == "" \
+            else _norm_capacity(raw_cap)
         ts = now_iso()
         with self._lock:
             self._db.execute(
-                "INSERT INTO rooms (id,name,respond_policy,bulletin,task_id,created_at,updated_at)"
-                " VALUES (?,?,?,?,?,?,?)",
-                (rid, name, policy, p.get("bulletin"), p.get("task_id"), ts, ts))
+                "INSERT INTO rooms (id,name,respond_policy,bulletin,task_id,"
+                " capacity,created_at,updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (rid, name, policy, p.get("bulletin"), p.get("task_id"),
+                 capacity, ts, ts))
             self._db.commit()
         self._audit("room.created", artifact_id=rid, actor=p.get("actor") or name,
-                    payload={"name": name, "respond_policy": policy})
+                    payload={"name": name, "respond_policy": policy,
+                             "capacity": capacity})
         return self.get_room(rid)
 
     def list_rooms(self) -> list:
@@ -1186,16 +1407,30 @@ class ArtifactStore:
         name = (p.get("display_name") or "").strip()
         if not name:
             raise ValueError("display_name 不能为空")
-        role = p.get("role") or "worker"
-        if role not in ROOM_ROLES:
-            raise ValueError(f"未知 role: {role}")
         session_key = (p.get("session_key") or "").strip() or None
-        # worker / reviewer 必须各自绑定一个独立的会话。
-        # 共用一个会话就分不清「谁在说话」，而且投递状态会互相覆盖，
-        # 所以在存储层就拒掉，而不是等到编排器那里才发现。
-        if role in ROOM_NEEDS_SESSION and not session_key:
-            raise ValueError(f"{role} 成员必须给一个自己的 session_key")
+        # 身份（是不是主持人）与输入方式（谁说这话）分开表达；
+        # role 不再是可选项，只做派生镜像。老调用方只给 role 时按
+        # _legacy_identity_from_role 兜底，语义与库迁移回填完全一致。
+        legacy_host, legacy_mode = _legacy_identity_from_role(
+            p.get("role"), session_key)
+        input_mode = (p.get("input_mode") or "").strip().lower() or legacy_mode
+        if input_mode not in ROOM_INPUT_MODES:
+            raise ValueError(
+                f"未知 input_mode: {input_mode}"
+                f"（只支持 {'/'.join(ROOM_INPUT_MODES)}）")
+        if p.get("is_host") is None:
+            is_host = 1 if legacy_host else 0
+        else:
+            is_host = 1 if _as_bool(p.get("is_host")) else 0
+        # 会话只属于模型成员：话筒/外部音源是"人说话"，留一个没用的会话键
+        # 只会去和真正的 agent 抢唯一性，所以直接置空。
+        if input_mode == "model" and not session_key:
+            raise ValueError(
+                "模型控制（input_mode=model）的成员必须给一个自己的 session_key")
+        if input_mode != "model":
+            session_key = None
         mid = p.get("member_id") or f"m_{uuid.uuid4().hex[:10]}"
+        role_mirror = _role_mirror(is_host, input_mode)
         ts = now_iso()
         with self._lock:
             dup = self._db.execute(
@@ -1203,6 +1438,29 @@ class ArtifactStore:
                 (room_id, name)).fetchone()
             if dup:
                 raise ValueError(f"成员已存在: {name}")
+            # 人数上限是**服务端硬约束**：前端会禁用「添加角色」按钮，但表单
+            # 能被绕过（curl / MCP / 旧页面 / 两个人的页签同时提交），
+            # 所以真正的闸门必须在这里，且在同一个事务里数一次人数。
+            room_row = self._db.execute(
+                "SELECT capacity FROM rooms WHERE id=?", (room_id,)).fetchone()
+            cap = _coerce_capacity(
+                room_row["capacity"]
+                if room_row is not None and "capacity" in room_row.keys() else None)
+            count = int(self._db.execute(
+                "SELECT COUNT(*) AS c FROM room_members WHERE room_id=?",
+                (room_id,)).fetchone()["c"] or 0)
+            if count >= cap:
+                raise ValueError(
+                    f"房间人数已达上限（{cap} 人，含主持人）："
+                    "请先在房间设置里调大上限，或移除成员")
+            # 主持人至多 1 个（裁决：不强制"恰好 1"，但绝不允许 2）。
+            if is_host:
+                other = self._db.execute(
+                    "SELECT display_name FROM room_members"
+                    " WHERE room_id=? AND is_host=1", (room_id,)).fetchone()
+                if other:
+                    raise ValueError(
+                        f"房间里已经有主持人「{other['display_name']}」：主持人至多 1 个")
             if session_key:
                 same = self._db.execute(
                     "SELECT display_name FROM room_members"
@@ -1215,21 +1473,33 @@ class ArtifactStore:
             self._db.execute(
                 "INSERT INTO room_members"
                 " (member_id,room_id,display_name,role,session_key,model,"
-                " tts_engine,tts_voice,created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
-                (mid, room_id, name, role, session_key, p.get("model"),
+                "  tts_engine,tts_voice,input_mode,is_host,character,background,"
+                "  profile_json,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (mid, room_id, name, role_mirror, session_key, p.get("model"),
                  (p.get("tts_engine") or "").strip() or None,
-                 (p.get("tts_voice") or "").strip() or None, ts))
+                 (p.get("tts_voice") or "").strip() or None,
+                 input_mode, is_host,
+                 (p.get("character") or "").strip() or None,
+                 (p.get("background") or "").strip() or None,
+                 (p.get("profile_json") or "").strip() or None, ts))
             self._db.commit()
         self._audit("room.member_added", artifact_id=room_id, actor=name,
-                    payload={"member_id": mid, "role": role})
+                    payload={"member_id": mid, "role": role_mirror,
+                             "input_mode": input_mode, "is_host": is_host})
         with self._lock:
             row = self._db.execute(
                 "SELECT * FROM room_members WHERE member_id=?", (mid,)).fetchone()
         return self._row_to_member(row)
 
     def update_room_member(self, room_id: str, member_id: str, payload: dict) -> dict:
-        """改成员（换会话、换角色、改名）。会话仍然必须是自己独占的。"""
+        """改成员（换会话、换输入方式、换人格、改名、禁言/解除禁言）。
+
+        会话仍然必须是自己独占的，主持人仍然至多 1 个；
+        role 按 (is_host, input_mode) 重新派生，不接受客户端直传。
+        muted 只是"能不能读这条房间的内容"，与身份/输入方式完全正交，
+        所以单独一列，不参与 role 派生。
+        """
         if not self.get_room(room_id):
             raise KeyError(room_id)
         p = dict(payload or {})
@@ -1239,15 +1509,32 @@ class ArtifactStore:
                 (room_id, member_id)).fetchone()
             if not row:
                 raise KeyError(member_id)
+            keys = row.keys()
             name = (p.get("display_name") or row["display_name"]).strip()
-            role = p.get("role") or row["role"]
-            if role not in ROOM_ROLES:
-                raise ValueError(f"未知 role: {role}")
+            cur_mode = (row["input_mode"] if "input_mode" in keys else None) or "model"
+            cur_host = int((row["is_host"] if "is_host" in keys else 0) or 0)
             session_key = p.get("session_key")
             session_key = (session_key if session_key is not None else row["session_key"])
             session_key = (session_key or "").strip() or None
-            if role in ROOM_NEEDS_SESSION and not session_key:
-                raise ValueError(f"{role} 成员必须给一个自己的 session_key")
+            legacy_host, legacy_mode = _legacy_identity_from_role(
+                p.get("role"), session_key)
+            # 显式 input_mode > 显式 role 的老语义 > 沿用现值。
+            input_mode = ((p.get("input_mode") or "").strip().lower()
+                          or (legacy_mode if p.get("role") else cur_mode))
+            if input_mode not in ROOM_INPUT_MODES:
+                raise ValueError(
+                    f"未知 input_mode: {input_mode}"
+                    f"（只支持 {'/'.join(ROOM_INPUT_MODES)}）")
+            if p.get("is_host") is None:
+                # 没显式给 is_host：给了 role 就按 role 语义走，否则沿用现值。
+                is_host = 1 if legacy_host else cur_host
+            else:
+                is_host = 1 if _as_bool(p.get("is_host")) else 0
+            if input_mode == "model" and not session_key:
+                raise ValueError(
+                    "模型控制（input_mode=model）的成员必须给一个自己的 session_key")
+            if input_mode != "model":
+                session_key = None
             other = self._db.execute(
                 "SELECT display_name FROM room_members"
                 " WHERE room_id=? AND session_key=? AND member_id<>?",
@@ -1256,25 +1543,52 @@ class ArtifactStore:
                 raise ValueError(
                     f"session_key 已被成员「{other['display_name']}」占用，"
                     "每个成员要用自己的会话")
+            # 改成主持人时也要查撞车：房内已经有别人是主持人就拒。
+            if is_host and not cur_host:
+                host_row = self._db.execute(
+                    "SELECT display_name FROM room_members"
+                    " WHERE room_id=? AND is_host=1 AND member_id<>?",
+                    (room_id, member_id)).fetchone()
+                if host_row:
+                    raise ValueError(
+                        f"房间里已经有主持人「{host_row['display_name']}」：主持人至多 1 个")
             dup = self._db.execute(
                 "SELECT member_id FROM room_members"
                 " WHERE room_id=? AND display_name=? AND member_id<>?",
                 (room_id, name, member_id)).fetchone()
             if dup:
                 raise ValueError(f"成员已存在: {name}")
+            role_mirror = _role_mirror(is_host, input_mode)
+            # 禁言：不传沿用现值（老行可能是 NULL → 仍是"不禁言"）。
+            if p.get("muted") is None:
+                muted = int((row["muted"] if "muted" in keys else 0) or 0)
+                muted = 1 if muted else 0
+            else:
+                muted = 1 if _as_bool(p.get("muted")) else 0
             self._db.execute(
                 "UPDATE room_members SET display_name=?, role=?, session_key=?, model=?,"
-                " tts_engine=?, tts_voice=?"
+                " tts_engine=?, tts_voice=?, input_mode=?, is_host=?,"
+                " character=?, background=?, profile_json=?, muted=?"
                 " WHERE room_id=? AND member_id=?",
-                (name, role, session_key, p.get("model", row["model"]),
+                (name, role_mirror, session_key, p.get("model", row["model"]),
                  p.get("tts_engine", row["tts_engine"]),
                  p.get("tts_voice", row["tts_voice"]),
+                 input_mode, is_host,
+                 (p.get("character") if p.get("character") is not None
+                  else (row["character"] if "character" in keys else None)),
+                 (p.get("background") if p.get("background") is not None
+                  else (row["background"] if "background" in keys else None)),
+                 (p.get("profile_json") if p.get("profile_json") is not None
+                  else (row["profile_json"] if "profile_json" in keys else None)),
+                 muted,
                  room_id, member_id))
             self._db.commit()
             out = self._db.execute(
                 "SELECT * FROM room_members WHERE member_id=?", (member_id,)).fetchone()
         self._audit("room.member_updated", artifact_id=room_id, actor=name,
-                    payload={"member_id": member_id, "role": role})
+                    payload={"member_id": member_id, "role": role_mirror,
+                             "input_mode": input_mode, "is_host": is_host,
+                             "muted": muted})
         return self._row_to_member(out)
 
     def remove_room_member(self, room_id: str, member_id: str) -> bool:
@@ -1295,11 +1609,44 @@ class ArtifactStore:
                     actor=row["display_name"], payload={"member_id": member_id})
         return True
 
+    def delete_room(self, room_id: str) -> bool:
+        """删除整个房间及其所有关联数据（成员 / 转录 / 投递）。
+
+        与 remove_room_member 不同，这是不可逆的整间清除，所以四张表在一个
+        事务里一起删：rooms 本身没有外键级联，漏删任何一张都会留下孤儿行
+        （下次按 room_id 查询还能翻出旧消息/旧投递）。编排器对「房间不存在」
+        有容错（返回 room-not-found），删掉正在使用的房间不会让后台崩掉。
+
+        返回 True 表示确实删掉了一间房；False 表示 room_id 本就不存在。
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT name FROM rooms WHERE id=?", (room_id,)).fetchone()
+            if not row:
+                return False
+            name = row["name"]
+            # 逐条 execute + 统一 commit（沿用本文件的事务约定，见 :634）：
+            # sqlite3 默认隔离级别会把这几条 DELETE 包进同一个事务，
+            # 要么一起删掉，要么一起回滚，不会留下孤儿行。
+            self._db.execute("DELETE FROM room_deliveries WHERE room_id=?", (room_id,))
+            self._db.execute("DELETE FROM room_messages WHERE room_id=?", (room_id,))
+            self._db.execute("DELETE FROM room_members WHERE room_id=?", (room_id,))
+            self._db.execute("DELETE FROM rooms WHERE id=?", (room_id,))
+            self._db.commit()
+        # 清掉该房间的主位偏好等浏览器本地状态由前端负责；这里只落库审计。
+        self._audit("room.deleted", artifact_id=room_id, actor=name,
+                    payload={"name": name})
+        return True
+
     def update_room(self, room_id: str, payload: dict) -> dict:
-        """改房间设置（目前是 respond_policy / bulletin / task_id / name）。"""
+        """改房间设置（respond_policy / bulletin / task_id / name / speak_order /
+        voice_enabled / capacity / host_mic_on）。"""
         if not self.get_room(room_id):
             raise KeyError(room_id)
         p = dict(payload or {})
+        # 发言顺序单独处理：它要顺带重置游标/轮次并校验成员归属，
+        # 不混进下面那条普通 UPDATE —— 校验失败时不应连带其它字段一起被改。
+        speak_order = p.pop("speak_order", None)
         with self._lock:
             row = self._db.execute(
                 "SELECT * FROM rooms WHERE id=?", (room_id,)).fetchone()
@@ -1311,15 +1658,39 @@ class ArtifactStore:
                 raise ValueError("房间名不能为空")
             bulletin = p.get("bulletin", row["bulletin"])
             task_id = p.get("task_id", row["task_id"])
+            # 语音开关：不传就沿用现值（老行可能是 NULL → 仍是"默认开"）。
+            if p.get("voice_enabled") is None:
+                voice = (row["voice_enabled"]
+                         if "voice_enabled" in row.keys() else None)
+            else:
+                voice = 1 if _as_bool(p.get("voice_enabled")) else 0
+            # 人数上限：不传（None / 空串）沿用现值；传了必须 1..9。
+            # 刻意允许把上限调到**低于**当前人数（超员态）：用户想先收紧上限
+            # 再逐个移除成员时不该被拦住；前端会把"成员 7/6"标出来，
+            # 添加成员仍由 add_room_member 的硬约束挡住。
+            raw_cap = p.get("capacity")
+            if raw_cap is None or raw_cap == "":
+                capacity = (row["capacity"] if "capacity" in row.keys() else None)
+            else:
+                capacity = _norm_capacity(raw_cap)
+            # 主持话筒：不传沿用现值（NULL 仍是"默认开"）。
+            if p.get("host_mic_on") is None:
+                mic = (row["host_mic_on"] if "host_mic_on" in row.keys() else None)
+            else:
+                mic = 1 if _as_bool(p.get("host_mic_on")) else 0
             self._db.execute(
                 "UPDATE rooms SET name=?, respond_policy=?, bulletin=?, task_id=?,"
-                " updated_at=? WHERE id=?",
-                (name, policy or row["respond_policy"], bulletin, task_id,
-                 now_iso(), room_id))
+                " voice_enabled=?, capacity=?, host_mic_on=?, updated_at=? WHERE id=?",
+                (name, policy or row["respond_policy"], bulletin, task_id, voice,
+                 capacity, mic, now_iso(), room_id))
             self._db.commit()
         self._audit("room.updated", artifact_id=room_id, actor=name,
-                    payload={"respond_policy": policy or row["respond_policy"]})
-        return self.get_room(room_id)
+                    payload={"respond_policy": policy or row["respond_policy"],
+                             "capacity": capacity, "host_mic_on": mic})
+        room = self.get_room(room_id)
+        if speak_order is not None:
+            room = self.set_speak_order(room_id, speak_order)
+        return room
 
     def list_room_members(self, room_id: str) -> list:
         with self._lock:
@@ -1338,6 +1709,340 @@ class ArtifactStore:
                 "SELECT * FROM room_members WHERE room_id=? AND display_name=?",
                 (room_id, want)).fetchone()
         return self._row_to_member(row) if row else None
+
+    # ---- 项目室 · 发言顺序 / 增量游标（语音聊天室 rollcall）
+
+    def find_member_by_name(self, room_id: str, name: str):
+        """find_member 的语义化别名（作者名 → member_id 兜底用）。"""
+        return self.find_member(room_id, name)
+
+    def set_speak_order(self, room_id: str, member_ids: list) -> dict:
+        """设置有序发言表并重置本轮游标。
+
+        逐个校验 member_id 属于该房间、**只有模型控制的成员**可入表、无重复，
+        否则 ValueError。
+        不清零任何成员的 last_input_seq —— 顺序变了，已消费的增量边界仍在。
+        """
+        if not self.get_room(room_id):
+            raise KeyError(room_id)
+        if not isinstance(member_ids, (list, tuple)):
+            raise ValueError("speak_order 必须是数组")
+        clean = []
+        seen = set()
+        with self._lock:
+            for raw in member_ids:
+                mid = str(raw)
+                if mid in seen:
+                    raise ValueError(f"发言顺序里有重复成员: {mid}")
+                row = self._db.execute(
+                    "SELECT input_mode FROM room_members"
+                    " WHERE room_id=? AND member_id=?",
+                    (room_id, mid)).fetchone()
+                if not row:
+                    raise ValueError(f"成员不属于该房间: {mid}")
+                mode = (row["input_mode"] if "input_mode" in row.keys() else None) or "model"
+                if mode != "model":
+                    raise ValueError(
+                        f"只有模型控制（input_mode=model）的成员能排入发言顺序: {mid}")
+                seen.add(mid)
+                clean.append(mid)
+            self._db.execute(
+                "UPDATE rooms SET speak_order_json=?, speak_cursor=0, speak_state='idle',"
+                " speak_awaiting_member_id=NULL, speak_awaiting_seq=NULL,"
+                " speak_awaiting_consumed_seq=NULL, speak_awaiting_since=NULL,"
+                " updated_at=? WHERE id=?",
+                (_jdump(clean), now_iso(), room_id))
+            self._db.commit()
+        self._audit("room.speak_order_set", artifact_id=room_id,
+                    payload={"speak_order": clean})
+        self.bus.publish("room.speak", {"room_id": room_id, "state": "idle",
+                                        "cursor": 0, "speak_order": clean})
+        return self.get_room(room_id)
+
+    def append_speak_member(self, room_id: str, member_id: str) -> list:
+        """把**模型控制**的成员追加到发言顺序表末尾（不动游标/状态）。
+        点名一个还没排进顺序表的成员时用；不重置已经开始的轮次。
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT speak_order_json FROM rooms WHERE id=?", (room_id,)).fetchone()
+            if not row:
+                raise KeyError(room_id)
+            order = _jload(row["speak_order_json"], []) or []
+            if member_id in order:
+                return order
+            m = self._db.execute(
+                "SELECT input_mode FROM room_members"
+                " WHERE room_id=? AND member_id=?",
+                (room_id, member_id)).fetchone()
+            if not m:
+                raise ValueError(f"成员不属于该房间: {member_id}")
+            mode = (m["input_mode"] if "input_mode" in m.keys() else None) or "model"
+            if mode != "model":
+                raise ValueError(
+                    f"只有模型控制（input_mode=model）的成员能排入发言顺序: {member_id}")
+            order.append(member_id)
+            self._db.execute(
+                "UPDATE rooms SET speak_order_json=?, updated_at=? WHERE id=?",
+                (_jdump(order), now_iso(), room_id))
+            self._db.commit()
+        self.bus.publish("room.speak", {"room_id": room_id, "speak_order": order})
+        return order
+
+    def set_speak_cursor(self, room_id: str, cursor: int) -> int:
+        """把轮次指针指到指定下标（点名成员时对齐顺序表）。
+        不动 speak_state —— 随后的 begin_speak_turn 才负责占用发言位。
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT speak_order_json FROM rooms WHERE id=?", (room_id,)).fetchone()
+            if not row:
+                raise KeyError(room_id)
+            order = _jload(row["speak_order_json"], []) or []
+            c = max(0, min(int(cursor or 0), len(order)))
+            self._db.execute(
+                "UPDATE rooms SET speak_cursor=?, updated_at=? WHERE id=?",
+                (c, now_iso(), room_id))
+            self._db.commit()
+        return c
+
+    def begin_speak_turn(self, room_id: str, member_id: str,
+                         trigger_seq: int, consumed_seq: int) -> bool:
+        """原子占用发言位：仅当 speak_state != 'awaiting' 时写入并返回 True。
+
+        并发点名 fail closed —— 第二个 begin 因 WHERE 条件不满足返回 False。
+        consumed_seq 是本次投递指令实际使用的增量窗口最大 seq，供成功后推进游标。
+        """
+        ts = now_iso()
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE rooms SET speak_state='awaiting',"
+                " speak_awaiting_member_id=?, speak_awaiting_seq=?,"
+                " speak_awaiting_consumed_seq=?, speak_awaiting_since=?, updated_at=?"
+                " WHERE id=? AND speak_state<>'awaiting'",
+                (member_id, int(trigger_seq), int(consumed_seq), ts, ts, room_id))
+            ok = cur.rowcount > 0
+            self._db.commit()
+        if ok:
+            self.bus.publish("room.speak", {
+                "room_id": room_id, "state": "awaiting", "member_id": member_id,
+                "seq": int(trigger_seq), "consumed_seq": int(consumed_seq), "since": ts})
+        return ok
+
+    def finish_speak_turn(self, room_id: str, member_id: str) -> bool:
+        """成员成功回写总结：推进 last_input_seq 到 consumed_seq 并前移游标。
+
+        仅当 awaiting 且 member_id 匹配时生效；游标 >= 顺序表长度 → round_done。
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT speak_state, speak_awaiting_member_id, speak_awaiting_consumed_seq,"
+                " speak_cursor, speak_order_json FROM rooms WHERE id=?", (room_id,)).fetchone()
+            if not row or row["speak_state"] != "awaiting" \
+                    or row["speak_awaiting_member_id"] != member_id:
+                return False
+            consumed = int(row["speak_awaiting_consumed_seq"] or 0)
+            order = _jload(row["speak_order_json"], []) or []
+            cursor = int(row["speak_cursor"] or 0) + 1
+            state = "round_done" if cursor >= len(order) else "idle"
+            # 只在成功回写时推进，且单调 MAX —— 失败/超时不推进，不丢内容。
+            self._db.execute(
+                "UPDATE room_members SET last_input_seq=MAX(last_input_seq,?)"
+                " WHERE room_id=? AND member_id=?", (consumed, room_id, member_id))
+            self._db.execute(
+                "UPDATE rooms SET speak_cursor=?, speak_state=?,"
+                " speak_awaiting_member_id=NULL, speak_awaiting_seq=NULL,"
+                " speak_awaiting_consumed_seq=NULL, speak_awaiting_since=NULL,"
+                " updated_at=? WHERE id=?", (cursor, state, now_iso(), room_id))
+            self._db.commit()
+        self.bus.publish("room.speak", {"room_id": room_id, "state": state,
+                                        "member_id": member_id, "cursor": cursor,
+                                        "consumed_seq": consumed})
+        return True
+
+    def skip_speak_turn(self, room_id: str, member_id: str, reason: str) -> bool:
+        """跳过/超时：游标前移但不动 last_input_seq（内容留给下一位/下一轮补）。"""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT speak_state, speak_awaiting_member_id, speak_cursor,"
+                " speak_order_json FROM rooms WHERE id=?", (room_id,)).fetchone()
+            if not row or row["speak_state"] != "awaiting" \
+                    or row["speak_awaiting_member_id"] != member_id:
+                return False
+            order = _jload(row["speak_order_json"], []) or []
+            cursor = int(row["speak_cursor"] or 0) + 1
+            state = "round_done" if cursor >= len(order) else "idle"
+            self._db.execute(
+                "UPDATE rooms SET speak_cursor=?, speak_state=?,"
+                " speak_awaiting_member_id=NULL, speak_awaiting_seq=NULL,"
+                " speak_awaiting_consumed_seq=NULL, speak_awaiting_since=NULL,"
+                " updated_at=? WHERE id=?", (cursor, state, now_iso(), room_id))
+            self._db.commit()
+        self.bus.publish("room.speak", {"room_id": room_id, "state": state,
+                                        "member_id": member_id, "cursor": cursor,
+                                        "reason": reason or "skipped"})
+        return True
+
+    def skip_muted_member(self, room_id: str, member_id: str, reason: str) -> bool:
+        """他**正是被等的那个发言者**时，把游标越过他；其余情况一行 DB 都不写。
+
+        语义（v4 收窄，别再把范围放大）：
+          只有 `speak_state == 'awaiting'` 且 `speak_awaiting_member_id == member_id`
+          才算命中 —— 这时与 skip_speak_turn 完全一致（cursor+1、状态回
+          idle/round_done、一次性清空 speak_awaiting_*、publish room.speak、返回 True）。
+          其它一切情况返回 **False 且不写库**。
+
+        为什么必须收窄（BUG-1，线上一步就能踩到）：
+          旧实现还有一条 `elif member_id in order:` 分支，会无条件把
+          `speak_state` 改成 idle/round_done。主持人禁言一个「排在后面的」成员时，
+          这条分支就会踩坏**正在发言的那个人**：awaiting 仍指着他，state 却已经不是
+          'awaiting' 了，于是 finish_speak_turn / skip_speak_turn /
+          interrupt_speak_turn / speak_interrupt 四条路全部判失败 ——
+          房间永久卡在"有人在发言但谁也推进不了"的死状态。
+
+        排队中的禁言成员不在这里提前动 cursor：由 speak_next **懒跳过**
+        （见 orchestrator.speak_next 的有界循环）。谁在什么时刻被越过属于
+        "推进轮次"的职责，不该混进"改一个成员的属性"里。
+
+        关键（两条路径都一样）：**不动 last_input_seq**。禁言期间的消息一条都没被
+        消费，等他被解除禁言、再次被点名时，_incremental_window 会从"禁言前最后
+        一次已读"一路补到现在 —— 这就是「解除禁言后读到禁言期间所有未读内容」的
+        实现基础。
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT speak_state, speak_awaiting_member_id, speak_cursor,"
+                " speak_order_json FROM rooms WHERE id=?", (room_id,)).fetchone()
+            if not row or row["speak_state"] != "awaiting" \
+                    or row["speak_awaiting_member_id"] != member_id:
+                return False
+            order = _jload(row["speak_order_json"], []) or []
+            cursor = int(row["speak_cursor"] or 0) + 1
+            state = "round_done" if cursor >= len(order) else "idle"
+            self._db.execute(
+                "UPDATE rooms SET speak_cursor=?, speak_state=?,"
+                " speak_awaiting_member_id=NULL, speak_awaiting_seq=NULL,"
+                " speak_awaiting_consumed_seq=NULL, speak_awaiting_since=NULL,"
+                " updated_at=? WHERE id=?", (cursor, state, now_iso(), room_id))
+            self._db.commit()
+        self.bus.publish("room.speak", {"room_id": room_id, "state": state,
+                                        "member_id": member_id, "cursor": cursor,
+                                        "reason": reason or "muted"})
+        return True
+
+    def end_speak_round(self, room_id: str, reason: str = "") -> dict:
+        """把整轮收尾：游标推到顺序表末尾、state=round_done、清空 awaiting_*。
+
+        只有一个用途：speak_next 走完有界循环后，发现"剩下的人全都被禁言/已移除"，
+        没有一个能开口 —— 与其把游标停在中间让下一次点击继续原地打转，
+        不如干脆宣布本轮结束（用户可以「再来一轮」或调整顺序）。
+
+        刻意不做的事：不动任何成员的 last_input_seq、不记投递、不重置 cursor 到 0
+        （reset_speak_round 才是"从头再来"）。cursor 取 max(现值, len(order)) 保证
+        只进不退。
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT speak_cursor, speak_order_json FROM rooms WHERE id=?",
+                (room_id,)).fetchone()
+            order = (_jload(row["speak_order_json"], []) or []) if row else []
+            cursor = max(int((row["speak_cursor"] if row else 0) or 0), len(order))
+            if row:
+                self._db.execute(
+                    "UPDATE rooms SET speak_cursor=?, speak_state='round_done',"
+                    " speak_awaiting_member_id=NULL, speak_awaiting_seq=NULL,"
+                    " speak_awaiting_consumed_seq=NULL, speak_awaiting_since=NULL,"
+                    " updated_at=? WHERE id=?", (cursor, now_iso(), room_id))
+                self._db.commit()
+        self.bus.publish("room.speak", {"room_id": room_id, "state": "round_done",
+                                        "cursor": cursor,
+                                        "reason": reason or "all_skipped"})
+        room = self.get_room(room_id)
+        return room or {}
+
+    def interrupt_speak_turn(self, room_id: str, member_id: str, reason: str) -> bool:
+        """主持人打断：清 awaiting、状态回 idle，**游标与 last_input_seq 都不动**。
+
+        与 skip_speak_turn 的唯一差别是游标不前移 —— 被中断者仍然是
+        「下一个该发言的人」，主持人可以直接再说「继续」把它重新叫起来。
+        原子性裁决：只有当下确实是在等这个人，才允许清；否则返回 False，
+        由调用方按「已经结束」处理（finish 赢了竞态）。
+
+        注意持久态写 'idle' 而不是 'interrupted'：持久态只需要表达"没人在
+        发言"，'interrupted' 是**事件**语义，由下面的 SSE 承载。把它写成持久
+        state 会让重启后的房间永久卡在一个不存在的状态里。
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT speak_state, speak_awaiting_member_id, speak_cursor"
+                " FROM rooms WHERE id=?", (room_id,)).fetchone()
+            if not row or row["speak_state"] != "awaiting" \
+                    or row["speak_awaiting_member_id"] != member_id:
+                return False
+            cursor = int(row["speak_cursor"] or 0)
+            self._db.execute(
+                "UPDATE rooms SET speak_state='idle',"
+                " speak_awaiting_member_id=NULL, speak_awaiting_seq=NULL,"
+                " speak_awaiting_consumed_seq=NULL, speak_awaiting_since=NULL,"
+                " updated_at=? WHERE id=?", (now_iso(), room_id))
+            self._db.commit()
+        self.bus.publish("room.speak", {"room_id": room_id, "state": "interrupted",
+                                        "member_id": member_id, "cursor": cursor,
+                                        "reason": reason or "host_interrupt"})
+        return True
+
+    def reset_speak_round(self, room_id: str) -> dict:
+        """主持人显式「再来一轮」：cursor=0、state=idle、清 awaiting；
+        不动任何成员的 last_input_seq，也不自动投递。"""
+        with self._lock:
+            self._db.execute(
+                "UPDATE rooms SET speak_cursor=0, speak_state='idle',"
+                " speak_awaiting_member_id=NULL, speak_awaiting_seq=NULL,"
+                " speak_awaiting_consumed_seq=NULL, speak_awaiting_since=NULL,"
+                " updated_at=? WHERE id=?", (now_iso(), room_id))
+            self._db.commit()
+        room = self.get_room(room_id)
+        self.bus.publish("room.speak", {"room_id": room_id, "state": "idle",
+                                        "cursor": 0, "reason": "restart"})
+        return room
+
+    def get_member_input_seq(self, room_id: str, member_id: str) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT last_input_seq FROM room_members"
+                " WHERE room_id=? AND member_id=?", (room_id, member_id)).fetchone()
+        return int(row["last_input_seq"] or 0) if row else 0
+
+    def set_member_input_seq(self, room_id: str, member_id: str, seq: int) -> None:
+        """单调推进：SET last_input_seq=MAX(last_input_seq, ?)。"""
+        with self._lock:
+            self._db.execute(
+                "UPDATE room_members SET last_input_seq=MAX(last_input_seq,?)"
+                " WHERE room_id=? AND member_id=?", (int(seq or 0), room_id, member_id))
+            self._db.commit()
+
+    def incremental_messages(self, room_id: str, after_seq: int,
+                             limit: int = 200) -> list:
+        """增量窗口：seq > 游标、可见明文（text/voice）、升序。
+        activity/status 噪音永不进窗口。
+        """
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM room_messages WHERE room_id=? AND seq>?"
+                " AND kind IN ('text','voice') AND state='visible'"
+                " ORDER BY seq ASC LIMIT ?",
+                (room_id, int(after_seq or 0), int(limit or 200))).fetchall()
+        return [self._row_to_message(r) for r in rows]
+
+    def update_room_message_audio(self, room_id: str, seq: int,
+                                  audio_path: str, engine: str, voice: str) -> None:
+        """把 TTS 合成结果的站内 URL 与引擎/音色回填到消息行。"""
+        with self._lock:
+            self._db.execute(
+                "UPDATE room_messages SET audio_path=?, audio_engine=?, audio_voice=?"
+                " WHERE room_id=? AND seq=?",
+                (audio_path, engine, voice, room_id, int(seq)))
+            self._db.commit()
 
     def post_room_message(self, room_id: str, payload: dict):
         """落一条明文消息，返回 (message, created)。
@@ -1373,6 +2078,15 @@ class ArtifactStore:
                 author = row["display_name"]
         elif not author:
             author = p.get("author")
+        # 作者名 → member_id 兜底：agent 回写常常只带 author（MCP 老参数），
+        # 没有 member_id 就没法做指纹去重、TTS 归因、游标推进。
+        # 只对 bot/agent 发言做，且只归因到非 human 成员；
+        # host/人自己发言保持原样，避免改变既有重复文本的行为。
+        if not member_id and author and role == "bot" \
+                and (p.get("source") or "agent") == "agent":
+            _m = self.find_member(room_id, author)
+            if _m and _m.get("role") != "human":
+                member_id = _m["member_id"]
         mentions = p.get("mentions")
         if mentions is None:
             mentions = self._auto_mentions(room_id, text)
@@ -1532,11 +2246,17 @@ class ArtifactStore:
         只数**真的投出去过**的那些（submitted/accepted/completed/failed/rejected）。
         skipped 不算：策略关掉、成员没会话、任务不匹配这些「本来就没投」的情况
         不该消耗预算 —— 否则房间空转几次就把额度用光了。
+
+        listening 同样不算：它是「听见但不回」，没有起 turn、没有烧 token，
+        根本不是一次投递。只数 skipped 的旧写法会让 9 人房里主持人闲聊 3 句就攒出
+        24 条 listening，直接撞上 20 次预算 → 「下一位」永远返回
+        speak-budget-exhausted（房间看着一切正常却推不动，极难排查）。
         """
         with self._lock:
             return self._db.execute(
                 "SELECT COUNT(*) FROM room_deliveries"
-                " WHERE room_id=? AND state<>'skipped'", (room_id,)).fetchone()[0]
+                " WHERE room_id=? AND state NOT IN ('skipped','listening')",
+                (room_id,)).fetchone()[0]
 
     def room_next_seq(self, room_id: str) -> int:
         with self._lock:
@@ -1594,10 +2314,38 @@ class ArtifactStore:
         return out
 
     def _row_to_room(self, row) -> dict:
-        return {"id": row["id"], "name": row["name"],
-                "respond_policy": row["respond_policy"],
-                "bulletin": row["bulletin"] or "", "task_id": row["task_id"],
-                "created_at": row["created_at"], "updated_at": row["updated_at"]}
+        keys = row.keys()
+        out = {"id": row["id"], "name": row["name"],
+               "respond_policy": row["respond_policy"],
+               "bulletin": row["bulletin"] or "", "task_id": row["task_id"],
+               "created_at": row["created_at"], "updated_at": row["updated_at"]}
+        # 迁移前的老行没有 speak_* 列：读不到就按中性默认值给，别让前端炸。
+        out["speak_order"] = (_jload(row["speak_order_json"], []) or []
+                              if "speak_order_json" in keys else [])
+        out["speak_cursor"] = int(row["speak_cursor"] or 0) if "speak_cursor" in keys else 0
+        out["speak_state"] = (row["speak_state"] or "idle") if "speak_state" in keys else "idle"
+        out["speak_awaiting_member_id"] = (
+            (row["speak_awaiting_member_id"] or "")
+            if "speak_awaiting_member_id" in keys else "")
+        out["speak_awaiting_seq"] = (
+            int(row["speak_awaiting_seq"] or 0) if "speak_awaiting_seq" in keys else 0)
+        out["speak_awaiting_consumed_seq"] = (
+            int(row["speak_awaiting_consumed_seq"] or 0)
+            if "speak_awaiting_consumed_seq" in keys else 0)
+        out["speak_awaiting_since"] = (
+            (row["speak_awaiting_since"] or "") if "speak_awaiting_since" in keys else "")
+        # 语音开关：NULL / 缺列都按 1（开）处理。这是"语音室"的默认形态，
+        # 老房间升级上来不该突然只剩文字。
+        raw_voice = row["voice_enabled"] if "voice_enabled" in keys else None
+        out["voice_enabled"] = 0 if raw_voice is not None and not int(raw_voice) else 1
+        # 人数上限：NULL / 缺列 / 脏值一律按默认 6（读接口不能因为一行脏数据 500）。
+        out["capacity"] = _coerce_capacity(
+            row["capacity"] if "capacity" in keys else None)
+        # 主持话筒：NULL / 缺列都按 1（开）—— 建好的房间默认能说话，
+        # 不该升级上来突然变哑巴。
+        raw_mic = row["host_mic_on"] if "host_mic_on" in keys else None
+        out["host_mic_on"] = 0 if raw_mic is not None and not int(raw_mic) else 1
+        return out
 
     def _row_to_member(self, row) -> dict:
         keys = row.keys()
@@ -1608,6 +2356,26 @@ class ArtifactStore:
         # 迁移前的老行没有这几列：读不到的按 None 给，别让前端炸。
         out["tts_engine"] = row["tts_engine"] if "tts_engine" in keys else None
         out["tts_voice"] = row["tts_voice"] if "tts_voice" in keys else None
+        # 增量游标：老行读不到按 0，等于「从房间开头开始消费」。
+        out["last_input_seq"] = (
+            int(row["last_input_seq"] or 0) if "last_input_seq" in keys else 0)
+        # 身份/输入方式/人格一律归一，绝不让前端碰到 None：
+        # input_mode 老行（或极端竞态下）可能是 NULL，按 "model" 兜底；
+        # is_host 统一成 int 0/1（前端直接当布尔用）；
+        # character/background/profile_json 统一成字符串，空串表示"没设定"。
+        out["input_mode"] = (
+            (row["input_mode"] if "input_mode" in keys else None) or "model")
+        out["is_host"] = int(
+            (row["is_host"] if "is_host" in keys else 0) or 0)
+        out["character"] = (
+            (row["character"] if "character" in keys else None) or "")
+        out["background"] = (
+            (row["background"] if "background" in keys else None) or "")
+        out["profile_json"] = (
+            (row["profile_json"] if "profile_json" in keys else None) or "")
+        # 禁言：老行/缺列按 0（不禁言）。归一成 int 0/1，前端直接当布尔用。
+        out["muted"] = 1 if int(
+            (row["muted"] if "muted" in keys else 0) or 0) else 0
         return out
 
     def _row_to_message(self, row) -> dict:

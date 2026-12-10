@@ -65,6 +65,8 @@ test('classifyPath 让成果台先于通用 /api', () => {
   assert.equal(classifyPath('/api/artifacts'), 'artifacts');
   assert.equal(classifyPath('/api/artifacts/abc'), 'artifacts');
   assert.equal(classifyPath('/artifacts-static/x.png'), 'artifacts');
+  assert.equal(classifyPath('/rooms'), 'artifacts');
+  assert.equal(classifyPath('/rooms/'), 'artifacts');
   assert.equal(classifyPath('/api/projects'), 'backend');
   assert.equal(classifyPath('/memory-dashboard'), 'backend');
   assert.equal(classifyPath('/ws'), 'socket');

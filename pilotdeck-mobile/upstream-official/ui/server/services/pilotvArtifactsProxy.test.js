@@ -115,6 +115,7 @@ describe('isArtifactsPath', () => {
     expect(isArtifactsPath('/api/artifacts/rooms')).toBe(true);
     expect(isArtifactsPath('/artifacts-static/vendor/model-viewer.min.js')).toBe(true);
     expect(isArtifactsPath('/artifacts/rooms')).toBe(true);
+    expect(isArtifactsPath('/rooms')).toBe(true);
   });
 
   it('不吃上游 SPA 自己的 /artifacts 页面路由，也不碰别的 API', () => {

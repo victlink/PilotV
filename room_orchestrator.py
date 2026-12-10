@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 
 import aiohttp
@@ -60,6 +61,15 @@ DEFAULT_WS_URL = "ws://127.0.0.1:18789/ws"
 # 用完以后房间仍然照常记录明文，只是不再自动叫醒 agent；
 # 要继续就在网页上明确新建房间。这是**有意的刹车**，不是故障。
 ROOM_DELIVERY_BUDGET = int(os.environ.get("PILOTV_ROOM_DELIVERY_BUDGET", "20"))
+
+# 顺序/点名制下，被叫成员必须在这个秒数内回写总结，否则自动跳过并推进下一位。
+# 超时不推进该成员的 last_input_seq —— 内容留给下一位或下一轮补，不丢。
+ROOM_SPEAK_TIMEOUT_SEC = int(os.environ.get("PILOTV_ROOM_SPEAK_TIMEOUT_SEC", "60"))
+
+# 主持人的"刹车词"。命中即打断当前发言人（优先于点名/下一位等一切指令）。
+# 只匹配主持人自己的发言：别人说"停"不该停掉别人的话。
+# 单个「停」也算：真实口令是「停一下 / 停停 / 先停」，写死"停止"会漏掉最口语的那句。
+_INTERRUPT_RE = re.compile(r"(打断|停|打住|interrupt)", re.IGNORECASE)
 
 # 连接节奏。gateway 未必比 console 先起来，所以「连一次就行」的做法不成立：
 # 连不上要退避重试，掉线要重连。数字都做成可配的，测试里可以调快。
@@ -90,6 +100,36 @@ def _consume(fut):
             fut.exception()
     except Exception:
         pass
+
+
+def _input_mode(member) -> str:
+    """成员的发言来源，缺字段一律按 model 兜底。
+
+    为什么要兜底而不是拒绝：member 字典的来源有三处 —— 存储层的 GET、
+    测试里手写的假成员、以及任何外部脚本构造的对象。前两者之外的历史
+    数据可能根本没有 input_mode 字段；这里按最保守的方式（模型成员）
+    处理，既不会把老成员永久排除在投递之外，也不会把"话筒人"当成
+    模型叫醒（那种情况下存储层已经落成 microphone 了）。
+    """
+    return ((member or {}).get("input_mode") or "model")
+
+
+def _is_host(member) -> bool:
+    """是不是主持人 —— 身份，不是职能。缺字段按「不是」处理。"""
+    return bool((member or {}).get("is_host"))
+
+
+def _is_muted(member) -> bool:
+    """是不是被主持人禁言了。缺字段按"没有"处理。
+
+    禁言的语义（贯穿这一整层，改的时候别只看一个函数）：
+      · 不投递 —— 模型不会被叫醒，也不会被点名后的指令灌进去；
+      · 不记 listening —— 连"听见了"都不记，这才是真的"不读取会话内容"；
+      · 不推进 last_input_seq —— 边界停在他进小黑屋前最后一次已读的位置；
+    因此解除禁言后第一次被点名，_incremental_window 会自动覆盖
+    "禁言前最后已读"到"现在"的全部内容，不需要任何补投代码。
+    """
+    return bool((member or {}).get("muted"))
 
 
 def resolve_token() -> str:
@@ -380,6 +420,8 @@ class RoomOrchestrator:
         self._conn_task = None
         self._connect_lock = asyncio.Lock()
         self._inflight = set()
+        # 每个正在 awaiting 的成员配一个超时任务：(room_id, member_id) -> Task
+        self._speak_timeout_tasks = {}
         self.reconnect_initial = (RECONNECT_INITIAL if reconnect_initial is None
                                   else float(reconnect_initial))
         self.reconnect_max = (RECONNECT_MAX if reconnect_max is None
@@ -413,6 +455,13 @@ class RoomOrchestrator:
         self._conn_task = asyncio.create_task(self._connection_loop())
 
     async def stop(self):
+        for task in list(self._speak_timeout_tasks.values()):
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._speak_timeout_tasks.clear()
         for name in ("_conn_task", "_task"):
             task = getattr(self, name)
             if task is None:
@@ -545,7 +594,12 @@ class RoomOrchestrator:
         mentioned = msg.get("mentions") or []
         out = []
         for member in members:
-            if member.get("role") == "human":
+            # 禁言闸门放在最前面：被禁言的成员一个字节都不该收到。
+            # 放在 input_mode 之后也行，但放最前面能保证将来加新策略
+            # （everyone/member/...）时不会漏掉这一条。
+            if _is_muted(member):
+                continue
+            if _input_mode(member) != "model":
                 continue
             name = member.get("display_name") or ""
             if not name or name == author:
@@ -587,7 +641,11 @@ class RoomOrchestrator:
         # host 点了名 → 被点的那些要开口，剩下的仍在听但不必开口。
         out = []
         for member in room.get("members", []):
-            if member.get("role") == "human":
+            # 禁言的成员连 listening 记录都不记 —— 用户要的是"不读取会话内容"，
+            # 记一条 listening 就等于告诉它"你听过这条"，语义上已经读了。
+            if _is_muted(member):
+                continue
+            if _input_mode(member) != "model":
                 continue
             name = member.get("display_name") or ""
             if not name or name == author:
@@ -604,69 +662,565 @@ class RoomOrchestrator:
         if not room:
             return
         policy = room.get("respond_policy") or "mentions"
-        targets = self._targets(room, msg)
+        seq = msg.get("seq")
+
         if policy == "off":
             # 急停也要留下痕迹：网页上要能看到「这条没投，因为房间被关了」。
+            # off 是零投递，但仍对所有消息留痕（包括 activity/status）。
             for member in room.get("members", []):
-                if member.get("role") == "human":
+                # off 只对「本来有可能被投递的人」留痕：
+                # 话筒/外部音源成员永远不可能被模型投递，别给他们刷 skipped。
+                if _input_mode(member) != "model":
                     continue
-                if self.store.delivery_state(room_id, msg.get("seq"),
+                if self.store.delivery_state(room_id, seq,
                                              member.get("member_id")) is not None:
                     continue
                 self.store.record_delivery(
-                    room_id, msg.get("seq"), member.get("member_id"), "skipped",
+                    room_id, seq, member.get("member_id"), "skipped",
                     reason="房间策略为 off：不自动投递")
             return
+
+        # activity/status 是噪音：永不驱动投递，也永不进增量窗口。
+        if (msg.get("kind") or "text") not in ("text", "voice"):
+            return
+
+        if policy == "rollcall":
+            await self._handle_rollcall(room, msg)
+            return
+
+        # ------- 非 rollcall：保持原有投递语义 -------
+        targets = self._targets(room, msg)
         for member in targets:
             mid = member.get("member_id")
-            prev = self.store.delivery_state(room_id, msg.get("seq"), mid)
+            prev = self.store.delivery_state(room_id, seq, mid)
             if prev is not None:
                 continue  # 已经投过：宁可漏投也不要重复投
             room_task = room.get("task_id")
             msg_task = msg.get("task_id")
             if room_task and msg_task and room_task != msg_task:
                 self.store.record_delivery(
-                    room_id, msg.get("seq"), mid, "skipped",
+                    room_id, seq, mid, "skipped",
                     reason=f"任务不匹配: {msg_task} != {room_task}")
                 continue
             if not member.get("session_key"):
                 self.store.record_delivery(
-                    room_id, msg.get("seq"), mid, "skipped",
-                    reason="成员没有 session_key")
+                    room_id, seq, mid, "skipped", reason="成员没有 session_key")
                 continue
             if self.store.room_delivery_count(room_id) >= ROOM_DELIVERY_BUDGET:
                 self.store.record_delivery(
-                    room_id, msg.get("seq"), mid, "skipped",
+                    room_id, seq, mid, "skipped",
                     reason=f"房间自动投递预算（{ROOM_DELIVERY_BUDGET} 次）已用完："
                            "请明确新建房间，或把策略改成 off")
                 continue
-            await self._deliver(room, member, msg)
-        # rollcall 的「全员监听」：没被点名成员也要留痕，网页上才看得出
-        # 「这条消息大家都听见了，只是没人被要求开口」。
-        # 记 listening 而不是 skipped —— skipped  implies 出问题了，
-        # listening 是点名制的正常状态。
+            await self._deliver(room, member, msg, seq)
+
+    async def _handle_rollcall(self, room, msg):
+        """点名制：只有主持人的文字能驱动新发言；其余消息一律不触发新投递。
+
+        · host 说「停/打断」→ speak_interrupt（**优先于一切**，正在发言也生效）
+        · host 发言 → 「下一位/继续/next」走 speak_next，@名字走点名，没点名全员 listening
+        · awaiting 成员回写 → finish_speak_turn 推进游标、取消超时、记 completed
+        · 其它成员/其它来源 → 直接 return（防 @ 递归、保证未轮到者静默）
+        """
+        rid = room.get("id")
+        seq = msg.get("seq")
+        author = msg.get("author") or ""
+        author_member = self._member_by_name(room, author)
+        # 主持人是**身份**（is_host），不是 role 里那个"职能"字符串。
+        is_host = _is_host(author_member)
+
+        if is_host:
+            text = (msg.get("text") or "").strip()
+            # ★ 打断优先于一切：正在有人发言时，主持人的「打断/停」必须生效。
+            #   v1 在这里直接 return（"已有成员在发言：不打断"），等于把主持人的
+            #   刹车键拆了 —— 这是第二轮要修的核心缺口。
+            if _INTERRUPT_RE.search(text):
+                if room.get("speak_state") == "awaiting":
+                    res = await self.speak_interrupt(
+                        rid, reason=f"主持人指令：{text[:40]}")
+                    if not res.get("ok"):
+                        self._log(f"打断失败: {res.get('error')}")
+                    return
+                # 没人在发言时收到「停」：不静默 —— 记一条 listening，
+                # 让前端能看出"指令收到了、只是没有对象"。
+                self._record_listening(room, msg)
+                return
+            if room.get("speak_state") == "awaiting":
+                # 非打断类指令（点名/下一位）在有人发言时仍然不生效：
+                # 主持人要么先「打断」，要么点「跳过」，不能一边等一边换人。
+                return
+            if re.search(r"(下一位|下一个人|下一个|继续|next)", text, re.IGNORECASE):
+                await self.speak_next(rid, source="host", trigger_msg=msg)
+                return
+            mentioned = msg.get("mentions") or []
+            if mentioned:
+                target = self._member_by_name(room, mentioned[0])
+                # 点名没落到本房成员：不能静默。主持人看不到任何反应会以为
+                # 按钮坏了 / 指令没发出去。至少留一条日志 + 全员 listening，
+                # 让前端"有变化"。这里**没有** member_id 可挂，所以不记账。
+                if not target:
+                    self._log(
+                        f"点名未命中：{mentioned[0]!r} 不是房间 {rid} 的成员"
+                        f"（seq={seq}，可能是拼写错误或成员已移出）")
+                    self._record_listening(room, msg)
+                    return
+                # 被禁言的成员：不投递、不记 listening。这里**只**负责"他恰好
+                # 正卡在发言位上"的那一种情形（skip_muted_member 只认 awaiting）。
+                # 返回值 False 是**预期**，不代表失败：他不是 awaiting 时游标早就
+                # 由 set_speak_cursor 指到他了，下一次「下一位」会被 speak_next 的
+                # 懒跳过带走；提前动 cursor 反而会踩坏正在发言的那个人（BUG-1）。
+                # 注意这里不碰 last_input_seq：禁言期间的内容留给他解除后补读。
+                if _is_muted(target):
+                    self._record_skip_muted(room, target, seq)
+                    self.store.skip_muted_member(
+                        rid, target.get("member_id"), "该成员已被禁言")
+                    # 其余人仍然"听见了"（这条是公开的，禁言只针对他一个人）。
+                    self._record_listening(room, msg)
+                    return
+                # 不能点名"由模型发言"一个话筒/外部音源成员：那是人在说话。
+                # 但同样不能静默 —— 必须落一条 skipped，否则主持人点名后
+                # 房间页毫无反馈，与"点名成功但对方没回"无法区分。
+                mode = _input_mode(target)
+                if mode != "model":
+                    self._record_skip_not_model(room, target, seq, mode)
+                    # 没投递成功这件事不影响其他人的 listening 状态记录；
+                    # 也**不**推进 speak_cursor：话筒成员这一轮没发言，
+                    # 游标不应越过他（否则"下一位"会跳人）。
+                    self._record_listening(room, msg)
+                    return
+                mid = target.get("member_id")
+                order = room.get("speak_order") or []
+                if mid not in order:
+                    order = self.store.append_speak_member(rid, mid)
+                self.store.set_speak_cursor(rid, order.index(mid))
+                await self._deliver(room, target, msg, seq)
+                # 被点名者去发言，其余非 human 成员仍是「听见但不回」，
+                # 记 listening 供前端展示（静默且状态可见）。
+                self._record_listening(room, msg)
+                return
+            # 没点名：全员听见但不回（记 listening，不投递、不烧 token）。
+            self._record_listening(room, msg)
+            return
+
+        # 非 host 发言：只有 awaiting 成员回写总结才推进轮次。
+        writer_mid = msg.get("member_id")
+        if not writer_mid and author_member:
+            writer_mid = author_member.get("member_id")
+        if writer_mid and writer_mid == room.get("speak_awaiting_member_id"):
+            trigger_seq = room.get("speak_awaiting_seq") or 0
+            if self.store.finish_speak_turn(rid, writer_mid):
+                self._cancel_timeout(rid, writer_mid)
+                self.store.record_delivery(
+                    rid, trigger_seq, writer_mid, "completed",
+                    reason=f"回写总结 seq={seq}，增量游标已推进")
+            return
+        # 其余一律静默：不 steer、不 submit、不回写、不合成。
+        return
+
+    def _record_listening(self, room, msg):
+        """rollcall 下没被点名的成员记 listening（不投递、不烧 token）。"""
+        rid = room.get("id")
+        seq = msg.get("seq")
         for member in self._listening_targets(room, msg):
             mid = member.get("member_id")
-            if self.store.delivery_state(room_id, msg.get("seq"), mid) is not None:
+            if self.store.delivery_state(rid, seq, mid) is not None:
                 continue
             self.store.record_delivery(
-                room_id, msg.get("seq"), mid, "listening",
+                rid, seq, mid, "listening",
                 reason="点名制：这条没点名，成员听见但不自动回复")
 
-    async def _deliver(self, room, member, msg):
+    def _record_skip_not_model(self, room, target, seq, mode):
+        """主持人点名了一个话筒/外部音源成员：落一条 skipped 供前端显示。
+
+        投递不出去是**设计如此**（那不是模型，是人在说话），但对主持人
+        必须可见 —— 否则「点名了但毫无反应」和「点名成功、对方还没回」
+        在页面上完全一样。空 seq 时退化成只记日志：没有幂等键就记账会
+        污染投递表（不同消息挤在同一个 (room, seq, member) 上互相覆盖）。
+        """
+        rid = room.get("id")
+        name = target.get("display_name") or target.get("member_id") or "该成员"
+        reason = ("该成员是话筒输入，需本人对着麦发言"
+                  if mode == "microphone"
+                  else "该成员是外部音源输入，需本人让音源出声发言人才能说话")
+        if seq:
+            self.store.record_delivery(
+                rid, seq, target.get("member_id"), "skipped", reason=reason)
+        else:
+            self._log(f"点名 {name} 不可投递（{mode}），但拿不到触发消息 seq，未记账")
+        self._log(f"点名 {name} 不可投递：input_mode={mode}，已记 skipped")
+
+    def _record_skip_muted(self, room, target, seq):
+        """主持人点名了一个**已被禁言**的成员：落一条 skipped 供前端显示。
+
+        和 _record_skip_not_model 一样，必须留下可见痕迹：否则主持人点了名
+        却毫无反应，与"点名成功、对方还没回"在页面上完全一样。
+        空 seq 时退化成只记日志 —— 没有幂等键就记账会污染投递表
+        （不同消息挤在同一个 (room, seq, member) 上互相覆盖）。
+        """
+        rid = room.get("id")
+        mid = target.get("member_id")
+        name = target.get("display_name") or mid or "该成员"
+        reason = "该成员已被禁言：本条不投递，解除禁言后会补齐未读内容"
+        if seq:
+            self.store.record_delivery(rid, seq, mid, "skipped", reason=reason)
+        else:
+            self._log(f"点名 {name} 已被禁言，但拿不到触发消息 seq，未记账")
+        self._log(f"点名 {name} 已被禁言：不投递，游标已越过他（last_input_seq 不动）")
+
+    async def speak_next(self, room_id, source="manual", trigger_msg=None):
+        """按发言顺序叫下一位开口。返回 {ok, room, delivered} 或 {ok:False,error,message}。
+
+        manual（网页「下一位」按钮）必须落一条真实 activity 消息拿 trigger_seq，
+        才能复用 (room, seq, member) 投递幂等键；host 用文字说「下一位」时
+        直接复用那条 text 消息的 seq，不额外造消息。
+        round_done 时 manual 不允许推进（要显式 /speak/restart），host 文字允许隐式重开。
+        """
+        store = self.store
+        room = store.get_room(room_id)
+        if not room:
+            return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
+        policy = room.get("respond_policy") or "mentions"
+        if policy == "off":
+            return {"ok": False, "error": "room-policy-off",
+                    "message": "房间策略为 off，不能推进发言"}
+        state = room.get("speak_state") or "idle"
+        if state == "awaiting":
+            return {"ok": False, "error": "speak-busy", "message": "已有成员正在发言"}
+        if state == "round_done" and source != "host":
+            return {"ok": False, "error": "speak-round-done",
+                    "message": "本轮已结束，请点「再来一轮」"}
+        order = room.get("speak_order") or []
+        if not order:
+            # 两种"空"要分开讲：刚建好的房间最常见的就是连角色都没有，
+            # 只说"顺序为空"会让人以为房间没建成（用户报过这个误解）。
+            if not room.get("members"):
+                return {"ok": False, "error": "speak-order-empty",
+                        "message": "房间还没有角色：先添加角色（第一个建议设为主持人），"
+                                   "再把模型角色加入发言顺序"}
+            return {"ok": False, "error": "speak-order-empty",
+                    "message": "发言顺序为空：先把角色加入发言顺序，再点「下一位」"}
+        if store.room_delivery_count(room_id) >= ROOM_DELIVERY_BUDGET:
+            return {"ok": False, "error": "speak-budget-exhausted",
+                    "message": f"房间投递预算（{ROOM_DELIVERY_BUDGET} 次）已用完"}
+        cursor = int(room.get("speak_cursor") or 0)
+        if state == "round_done" and source == "host":
+            store.reset_speak_round(room_id)
+            room = store.get_room(room_id)
+            cursor = 0
+        if cursor >= len(order):
+            return {"ok": False, "error": "speak-round-done",
+                    "message": "本轮已结束，请点「再来一轮」"}
+
+        # 懒跳过：已移除 / 已被禁言 / 非模型输入的成员都不该被"下一位"选中。
+        # 为什么不能选出来再让 _deliver 的闸门拦：那条路径在
+        # begin_speak_turn 之前就 return 了，游标不动 → 下一次点「下一位」
+        # 还是同一个人，房间永远卡住。所以这里必须**真的把游标推过去**。
+        # 有界循环（最多 len(order) 次）保证不会无限转。
+        skipped_names = []
+        muted_names = []
+        not_model_names = []
+        member = None
+        for _ in range(len(order)):
+            if cursor >= len(order):
+                break
+            mid = order[cursor]
+            candidate = next((m for m in room.get("members", [])
+                              if m.get("member_id") == mid), None)
+            if candidate is None:
+                # 成员已被移除：顺序表里留着历史 id，直接越过（不刷屏，只记日志）。
+                self._log(f"发言顺序里的成员 {mid} 已不存在，越过（cursor={cursor}→{cursor + 1}）")
+                store.set_speak_cursor(room_id, cursor + 1)
+                skipped_names.append(mid)
+                cursor += 1
+                continue
+            if _is_muted(candidate):
+                name = candidate.get("display_name") or mid
+                self._log(f"@{name} 已被禁言：本次「下一位」越过他（cursor={cursor}→{cursor + 1}）")
+                store.set_speak_cursor(room_id, cursor + 1)
+                skipped_names.append(name)
+                muted_names.append(name)
+                cursor += 1
+                continue
+            mode = _input_mode(candidate)
+            if mode != "model":
+                # 话筒/外部音源是「人自己出声」，模型不能替它发言。
+                # 顺序表本该只收模型成员（set_speak_order 会拒），这一条只可能来自
+                # 历史脏数据 —— 但一旦残留就会把轮次钉死在同一个人身上，和禁言
+                # 卡轮次是同一类问题，所以同样在推进时越过他。
+                name = candidate.get("display_name") or mid
+                self._log(f"@{name} 是 {mode} 输入（不能由模型发言）："
+                          f"本次「下一位」越过他（cursor={cursor}→{cursor + 1}）")
+                store.set_speak_cursor(room_id, cursor + 1)
+                skipped_names.append(name)
+                not_model_names.append(name)
+                cursor += 1
+                continue
+            member = candidate
+            break
+
+        if member is None:
+            # 一圈走完没人能开口：收尾本轮，别把游标停在中间让下次原地打转。
+            store.end_speak_round(room_id, "顺序表里剩下的人都无法发言")
+            # 三类原因分开说：混成一句会让人照着错的提示去排查。
+            # 有禁言者时优先报禁言：那是唯一"解除后立刻能继续"的原因。
+            if muted_names:
+                out = {"ok": False, "error": "speak-all-muted",
+                       "message": "顺序表里剩下的人都被禁言了：先解除禁言，或调整发言顺序",
+                       "skipped": skipped_names, "skipped_muted": muted_names}
+                if not_model_names:
+                    out["skipped_not_model"] = not_model_names
+                return out
+            if not_model_names:
+                return {"ok": False, "error": "speak-order-not-model",
+                        "message": "顺序表里只剩下话筒/外部音源成员："
+                                   "这类成员要本人出声，不能由模型代发",
+                        "skipped": skipped_names,
+                        "skipped_not_model": not_model_names}
+            return {"ok": False, "error": "speak-order-empty",
+                    "message": "顺序表里的成员已不存在",
+                    "skipped": skipped_names}
+
+        mid = member.get("member_id")
+        if trigger_msg is not None:
+            trigger_seq = trigger_msg.get("seq")
+        else:
+            host_name = next((m.get("display_name") for m in room.get("members", [])
+                              if _is_host(m)), "主持人")
+            act, _ = store.post_room_message(room_id, {
+                "author": host_name, "role": "user", "kind": "activity",
+                "text": f"主持人推进到下一位：@{member.get('display_name')}",
+                "source": "human", "dedupe": False,
+                "idempotency_key": f"room:{room_id}:speak-next:{cursor}:{mid}",
+            })
+            trigger_seq = act["seq"]
+            trigger_msg = act
+
+        await self._deliver(room, member, trigger_msg, trigger_seq)
+        dstate = store.delivery_state(room_id, trigger_seq, mid) or {}
+        out = {"ok": True, "room": store.get_room(room_id),
+               "delivered": {"member_id": mid,
+                             "display_name": member.get("display_name"),
+                             "state": dstate.get("state") or "unknown",
+                             "reason": dstate.get("reason") or ""}}
+        if skipped_names:
+            # 让前端能提示"跳过了谁"，而不是默默换了个人。
+            # skipped 是"所有被越过的人"，语义不变（前端已在用）；
+            # 想按原因区分时看下面两个可选数组。
+            out["skipped"] = skipped_names
+            if muted_names:
+                out["skipped_muted"] = muted_names
+            if not_model_names:
+                out["skipped_not_model"] = not_model_names
+        return out
+
+    async def speak_skip(self, room_id, reason=""):
+        """主持人跳过当前成员：游标前移，不动 last_input_seq。"""
+        store = self.store
+        room = store.get_room(room_id)
+        if not room:
+            return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
+        if room.get("speak_state") != "awaiting":
+            return {"ok": False, "error": "speak-not-awaiting",
+                    "message": "当前没有正在发言的成员"}
+        mid = room.get("speak_awaiting_member_id")
+        trigger_seq = room.get("speak_awaiting_seq") or 0
+        self._cancel_timeout(room_id, mid)
+        if not store.skip_speak_turn(room_id, mid, reason or "主持人跳过"):
+            return {"ok": False, "error": "speak-skip-failed", "message": "跳过失败"}
+        member = next((m for m in room.get("members", [])
+                       if m.get("member_id") == mid), None)
+        store.record_delivery(room_id, trigger_seq, mid, "skipped",
+                              reason=reason or "主持人跳过")
+        return {"ok": True, "room": store.get_room(room_id),
+                "delivered": {"member_id": mid,
+                              "display_name": (member or {}).get("display_name"),
+                              "state": "skipped", "reason": reason}}
+
+    async def speak_mute(self, room_id, member_id):
+        """主持人禁言某个成员：让他立刻闭嘴，并把他从轮次里让过去。
+
+        三步顺序与 speak_interrupt 的「打断三步铁律」完全一致，不能换：
+          1) 先摘超时守护 —— 否则 60s 的定时器会在 abort 期间抢跑 skip，
+             把游标推走，而我们要推的是"禁言"这一条路径；
+          2) 再让网关侧取消正在飞的 turn —— 禁言必须立刻生效，不能等他写完；
+          3) 最后把游标越过他（skip_muted_member）—— 注意这个方法**只**在"他正是
+             被等的那个发言者"时才动游标；他还排在后面的话，交给下一次
+             「下一位」的懒跳过（speak_next），不在这一刻提前推别人的轮次。
+        全程不碰 last_input_seq：禁言期间的内容留给他解除后补读。
+
+        解除禁言不需要对应的方法：muted=0 之后他就是一个普通成员，
+        下次被点名时 _incremental_window 自然补齐未读内容。
+        """
+        store = self.store
+        room = store.get_room(room_id)
+        if not room:
+            return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
+        mid = (member_id or "").strip()
+        member = next((m for m in room.get("members", [])
+                       if m.get("member_id") == mid), None)
+        if not member:
+            return {"ok": False, "error": "member-not-found", "message": "成员不存在"}
+        # 1) 摘超时。
+        self._cancel_timeout(room_id, mid)
+        # 2) 网关侧取消（失败不影响禁言本身，禁言是本地状态）。
+        aborted = await self._abort_member_turn(member, "被主持人禁言")
+        # 3) 游标越过他（他要是在发言位上的话）。
+        store.skip_muted_member(room_id, mid, "被主持人禁言")
+        # 正卡在他身上的那次投递，记成 skipped 更贴近事实（他也确实没说完）。
+        trigger_seq = int(room.get("speak_awaiting_seq") or 0)
+        was_awaiting = (room.get("speak_state") == "awaiting"
+                        and room.get("speak_awaiting_member_id") == mid)
+        if trigger_seq and was_awaiting:
+            note = "被主持人禁言：正在进行的发言已中断，内容留待解除后补读"
+            if not aborted.get("ok") and not aborted.get("no_active_turn"):
+                note = f"{note}（网关未取消：{aborted.get('error')}）"
+            store.record_delivery(room_id, trigger_seq, mid, "skipped", reason=note)
+        return {"ok": True, "aborted": aborted, "room": store.get_room(room_id)}
+
+    async def _abort_member_turn(self, member, reason):
+        """把某个成员正在飞的 turn 掐掉。返回 {ok, runId?, no_active_turn?, error?}。
+
+        判读不出来就**不 abort**（不猜）—— 和 _deliver 里「submit 前必须
+        classify 成功」是同一个纪律：宁可不取消，也不能取消错的那个 turn。
+        """
+        key = member.get("session_key")
+        if not key:
+            return {"ok": False, "error": "member-has-no-session"}
+        if not self._gateway_ready():
+            return {"ok": False, "error": "gateway-offline"}
+        try:
+            snap = await self.gateway.request(
+                "active_turn_snapshot", {"sessionKey": key, "includeEvents": False})
+        except GatewayError as exc:
+            return {"ok": False, "error": f"snapshot-failed: {exc}"}
+        try:
+            busy, run_id = classify_active_snapshot(snap, key)
+        except SnapshotError as exc:
+            return {"ok": False, "error": f"snapshot-ambiguous: {exc}"}
+        if not busy:
+            return {"ok": True, "no_active_turn": True}
+        params = {"sessionKey": key, "reason": reason or "host_interrupt"}
+        if run_id:
+            params["runId"] = run_id
+        try:
+            await self.gateway.request("abort_turn", params)
+        except GatewayError as exc:
+            return {"ok": False, "error": f"abort-failed: {exc}"}
+        return {"ok": True, "runId": run_id}
+
+    async def speak_interrupt(self, room_id, reason="host_interrupt"):
+        """主持人打断当前发言人：停 LLM turn + 停 TTS + 保留游标。
+
+        三步顺序不能换（换了就有竞态）：
+          1) 先摘超时守护 —— 否则 60s 定时器可能在 abort 期间抢跑 skip，
+             把游标推走，主持人再喊「继续」就跳过了本该重说的人；
+          2) 再让网关侧取消（失败不阻止本地解除，但要如实记账）；
+          3) 最后原子裁决清 awaiting —— finish 若已抢先成功，这一步返回 False，
+             本次打断就是 no-op（不算打断、不记 interrupted）。
+        """
+        store = self.store
+        room = store.get_room(room_id)
+        if not room:
+            return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
+        if (room.get("respond_policy") or "mentions") != "rollcall":
+            return {"ok": False, "error": "speak-not-rollcall",
+                    "message": "只有点名制房间有「正在发言」可打断"}
+        if room.get("speak_state") != "awaiting":
+            return {"ok": False, "error": "speak-not-awaiting",
+                    "message": "当前没有正在发言的成员"}
+        mid = room.get("speak_awaiting_member_id")
+        trigger_seq = int(room.get("speak_awaiting_seq") or 0)
+        member = next((m for m in room.get("members", [])
+                       if m.get("member_id") == mid), None)
+        if not member:
+            return {"ok": False, "error": "speak-member-missing",
+                    "message": "当前发言成员已不存在"}
+
+        # 1) 先摘超时守护。
+        self._cancel_timeout(room_id, mid)
+        # 2) 网关侧取消（失败也不回滚本地解除，但要如实记账）。
+        aborted = await self._abort_member_turn(member, reason)
+        # 3) 原子裁决：finish 已经成功过 → 这是 no-op，不算打断。
+        if not store.interrupt_speak_turn(
+                room_id, mid, reason or "host_interrupt"):
+            return {"ok": True, "already_finished": True, "aborted": aborted,
+                    "room": store.get_room(room_id)}
+        # 4) 记账 + 可观测：reason 里写清为什么没取消成功。
+        note = reason or "主持人打断"
+        if not aborted.get("ok"):
+            note = f"{note}（网关未取消：{aborted.get('error')}）"
+        elif aborted.get("no_active_turn"):
+            note = f"{note}（网关侧 turn 已自行结束）"
+        store.record_delivery(room_id, trigger_seq, mid, "interrupted", reason=note)
+        return {"ok": True, "room": store.get_room(room_id), "aborted": aborted,
+                "delivered": {"member_id": mid,
+                              "display_name": member.get("display_name"),
+                              "state": "interrupted", "reason": note}}
+
+    async def speak_restart(self, room_id):
+        """主持人显式「再来一轮」：只重置轮次，不自动投递。"""
+        if not self.store.get_room(room_id):
+            return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
+        return {"ok": True, "room": self.store.reset_speak_round(room_id)}
+
+    async def _deliver(self, room, member, msg, trigger_seq):
         room_id = room.get("id")
-        seq = msg.get("seq")
+        seq = trigger_seq
         mid = member.get("member_id")
         key = member.get("session_key")
         item_id = f"room-{room_id}-{seq}-{mid}"
-        text = self._instruction(room, member, msg)
+        policy = room.get("respond_policy") or "mentions"
 
-        # gateway 不在线：这一条明确记成没投出去。
-        # 绝不排队等重连后再补发 —— 补发就是历史重放，房间里的会话可能
-        # 已经被人接手了，再叫醒一次就是重复驱动。
+        # 禁言闸门：在 input_mode 之前。被禁言的成员不投递、不记 listening、
+        # 不推进 last_input_seq（skip 系列方法都不碰它），所以解除禁言后
+        # 下一次点名会把禁言期间的所有内容一次补齐。
+        # 常规路径已经由 speak_next 的懒跳过预筛过了（被禁言的人不会被选中），
+        # 这里只兜竞态：点名/@、或禁言在"选中之后、投递之前"这几十毫秒里发生。
+        if _is_muted(member):
+            reason = "该成员已被禁言：不读取本次内容，解除后补齐"
+            self.store.record_delivery(room_id, seq, mid, "skipped", reason=reason)
+            if policy == "rollcall":
+                self.store.skip_speak_turn(room_id, mid, reason)
+            return
+
+        # 输入方式闸门：话筒/外部音源成员是"人在说话"，模型不能替他发言。
+        # 这一处同时管住三件事：external_audio「只做枚举不做采集」的裁决、
+        # 旧发言顺序表里残留的 host/human 成员不会把轮次卡死、以及任何入口
+        # （点名 / 下一位 / 自然语言指令）都只有这一条拦截路径。
+        mode = _input_mode(member)
+        if mode != "model":
+            reason = (f"该成员是话筒/外部音源输入（input_mode={mode}），"
+                      "不能由模型发言")
+            self.store.record_delivery(room_id, seq, mid, "skipped", reason=reason)
+            if policy == "rollcall":
+                self.store.skip_speak_turn(room_id, mid, reason)
+            return
+
+        # 只有点名制才有轮次/超时；其它策略不占用发言位、不挂超时任务。
+        def arm_timeout():
+            if policy == "rollcall":
+                self._arm_timeout(room_id, mid)
+
+        # 增量裁窗：只取 seq > 该成员 last_input_seq 的可见明文，
+        # 署名+原文拼接（不总结、不改写、不替 agent 盖章）。
+        window, consumed = self._incremental_window(room, member)
+
+        # rollcall 下先原子占用发言位（并发点名 fail closed）。
+        if policy == "rollcall" and not self.store.begin_speak_turn(
+                room_id, mid, seq, consumed):
+            self.store.record_delivery(
+                room_id, seq, mid, "skipped",
+                reason="已有成员正在发言，本次点名未生效")
+            return
+
+        text = self._instruction(room, member, msg, window)
+        override = self._model_override(member)
+
+        # gateway 不在线：明确记 failed，不排队、不重放。
         if not self._gateway_ready():
             self.store.record_delivery(room_id, seq, mid, "failed",
                                        reason="gateway 未连接：这条没投出去（不重放）")
+            arm_timeout()
             return
 
         try:
@@ -676,17 +1230,26 @@ class RoomOrchestrator:
         except GatewayError as exc:
             self.store.record_delivery(room_id, seq, mid, "failed",
                                        reason=f"Cannot safely determine active turn: {exc}")
+            arm_timeout()
             return
 
-        # 快照必须能明确判读：active=false 才算空闲，active=true 必须带 runId。
-        # 判读不出来就拒绝投递 —— 宁可漏投，也不要在「可能正忙」的会话上起新 turn。
         try:
             busy, run_id = classify_active_snapshot(snap, key)
         except SnapshotError as exc:
             self.store.record_delivery(room_id, seq, mid, "failed", reason=str(exc))
+            arm_timeout()
             return
 
         if busy:
+            if override:
+                # steer_turn 不支持 modelOverride —— fail-loud：
+                # 记 skipped，不 steer、不静默换回默认模型。
+                reason = "会话忙，steer 无法切换成员模型；请等空闲后重试"
+                self.store.record_delivery(room_id, seq, mid, "skipped",
+                                           item_id=item_id, reason=reason)
+                if policy == "rollcall":
+                    self.store.skip_speak_turn(room_id, mid, reason)
+                return
             try:
                 res = await self.gateway.request("steer_turn", {
                     "sessionKey": key,
@@ -697,6 +1260,7 @@ class RoomOrchestrator:
             except GatewayError as exc:
                 self.store.record_delivery(room_id, seq, mid, "failed",
                                            item_id=item_id, reason=str(exc))
+                arm_timeout()
                 return
             res = res if isinstance(res, dict) else {}
             accepted = bool(res.get("accepted"))
@@ -705,21 +1269,25 @@ class RoomOrchestrator:
                 # accepted 只代表入队，不代表已被应用
                 self.store.record_delivery(room_id, seq, mid, "accepted",
                                            item_id=item_id, reason="steer 已入队")
+                arm_timeout()
                 return
-            # Only an explicitly idle turn permits fallback; cancellation is a stop.
             self._log(f"steer 被拒({reason}): {key}")
             self.store.record_delivery(room_id, seq, mid, "rejected",
                                        item_id=item_id,
                                        reason=reason or "steer 被拒（gateway 没给原因）")
             if reason != "no_active_turn":
+                arm_timeout()
                 return
 
         params = {"sessionKey": key, "channelKey": self.channel_key, "message": text}
+        if override:
+            params["modelOverride"] = override
         # 发出前就记账：submit_turn 没有受理回执，只能事后才知道成没成
         self.store.record_delivery(room_id, seq, mid, "submitted", item_id=item_id)
         task = asyncio.create_task(self._run_turn(params, room_id, seq, mid, item_id))
         self._inflight.add(task)
         task.add_done_callback(self._inflight.discard)
+        arm_timeout()
 
     async def _run_turn(self, params, room_id, seq, mid, item_id):
         try:
@@ -737,15 +1305,15 @@ class RoomOrchestrator:
     # 模型需要的是「别重复」的参照，不是完整履历。
     _HISTORY_LIMIT = 6
 
-    def _instruction(self, room, member, msg) -> str:
+    def _instruction(self, room, member, msg, window=None) -> str:
         """把房间消息变成给成员的指令：原文保留，来源标清。
 
-        刻意不加工、不总结 agent 的发言 —— 房间是明文，
-        这里只做「谁在什么房间里说了什么」的包装。
+        window 是 `_incremental_window()` 算出的增量明文行（署名+正文）。
+        一旦提供，就只拼这段增量并要求「只总结本次增量、带 member_id 回写」——
+        编排器不总结、不改写、不替 agent 盖章。
 
-        多带一段「你此前说过」：点名制下成员要开口，得知道自己已经
-        讲过什么，否则会反复讲同一件事。这段是**提示**而不是强制，
-        硬保证由存储层的内容指纹兜（见 artifacts_store.post_room_message）。
+        window 为 None 时保留旧的「你此前说过」提示分支：一是兼容非 rollcall
+        策略的历史用法，二是兼容既有单测对旧签名的调用。
         """
         lines = []
         bulletin = (room.get("bulletin") or "").strip()
@@ -753,11 +1321,24 @@ class RoomOrchestrator:
             lines.append("[房间公告]")
             lines.append(bulletin)
             lines.append("")
+        # 人格设定：粘贴原文，不改写、不总结、不加"你是审查员"这类职能描述。
+        # 用户明确说过「agent 角色不是审查/指挥等角色，而是性格/音色/知识背景」；
+        # 空则整段不出现，保持旧行为。
+        character = (member.get("character") or "").strip()
+        background = (member.get("background") or "").strip()
+        if character:
+            lines.append("[你的人格设定 · 性格]")
+            lines.append(character)
+            lines.append("")
+        if background:
+            lines.append("[你的人格设定 · 知识背景]")
+            lines.append(background)
+            lines.append("")
         lines.append(f"[房间「{room.get('name')}」· seq={msg.get('seq')}]")
         author = msg.get("author") or msg.get("role")
         # host 的发言要标出来：点名制下「主持人说了什么」决定谁该开口。
         author_member = self._member_by_name(room, author)
-        if author_member and author_member.get("role") == "host":
+        if _is_host(author_member):
             lines.append(f"发言人：{author}（主持人）")
         else:
             lines.append(f"发言人：{author}")
@@ -768,17 +1349,34 @@ class RoomOrchestrator:
         lines.append("")
         lines.append(msg.get("text") or "")
         lines.append("")
-        history = self._own_history(room, member)
-        if history:
-            lines.append("[你此前在这个房间说过的话 —— 别重复这些内容]")
-            for item in history:
-                lines.append(f"  · seq={item['seq']} {item['text']}")
+
+        if window is not None:
+            # 增量明文拼接：不总结、不改写、不盖章，只给署名+原文。
+            lines.append("[本次增量：自你上次成功总结以来房间新增的明文（未加工，按时间顺序）]")
+            if window:
+                for item in window:
+                    lines.append(f"  · {item}")
+            else:
+                lines.append("  （本次没有新内容）")
             lines.append("")
-        lines.append(
-            "处理完后请调用 post_room_message 把结论回写到这个房间（明文，"
-            "带 room_id=（见下行） 和你的名字）。没回写的话房间里的人看不到你的产出。"
-            "回写时不要重复你上面已经说过的内容。")
-        lines.append(f"room_id: {room.get('id')}; author: {member.get('display_name')}")
+            lines.append("请只针对上面的本次增量写一段总结（不要重复你此前已说过的内容），"
+                         "然后调用 post_room_message 回写到这个房间。")
+            lines.append("回写必须带：member_id=（见下行）、author=你的显示名、kind=text、"
+                         "source=agent、role=bot。未回写则房间里的人看不到你的产出，"
+                         "本轮也不会推进。")
+        else:
+            history = self._own_history(room, member)
+            if history:
+                lines.append("[你此前在这个房间说过的话 —— 别重复这些内容]")
+                for item in history:
+                    lines.append(f"  · seq={item['seq']} {item['text']}")
+                lines.append("")
+            lines.append(
+                "处理完后请调用 post_room_message 把结论回写到这个房间（明文，"
+                "带 room_id=（见下行） 和你的名字）。没回写的话房间里的人看不到你的产出。"
+                "回写时不要重复你上面已经说过的内容。")
+        lines.append(f"room_id: {room.get('id')}; author: {member.get('display_name')}; "
+                     f"member_id: {member.get('member_id')}")
         return "\n".join(lines)
 
     def _member_by_name(self, room, name):
@@ -803,3 +1401,89 @@ class RoomOrchestrator:
             return []
         # 存储层给的是「新的在前」；指令里按时间顺序读着更自然。
         return list(reversed(rows or []))
+
+    # --------------------------------------------------- 增量 / 模型 / 超时
+
+    def _incremental_window(self, room, member):
+        """算该成员的增量窗口：seq > last_input_seq、可见明文、升序。
+
+        只做「署名 + 正文」明文拼接，不总结、不改写、不替 agent 盖章。
+        返回 (lines, consumed_seq)：consumed_seq 是窗口最大 seq（空窗口 = 旧游标），
+        由 begin_speak_turn 记下「本次实际用了多少」，成功后才推进游标。
+        """
+        rid = room.get("id")
+        mid = member.get("member_id")
+        after = self.store.get_member_input_seq(rid, mid)
+        try:
+            rows = self.store.incremental_messages(rid, after, 200)
+        except Exception as exc:
+            self._log(f"增量裁窗失败（按空窗口处理，不推进游标）: {exc}")
+            return [], after
+        lines = []
+        consumed = after
+        for r in rows:
+            who = r.get("author") or r.get("role") or "?"
+            src = r.get("source") or "?"
+            lines.append(f"seq={r.get('seq')} @{who}（来源 {src}）：{r.get('text') or ''}")
+            try:
+                consumed = max(consumed, int(r.get("seq") or 0))
+            except (TypeError, ValueError):
+                pass
+        return lines, consumed
+
+    def _model_override(self, member):
+        """把成员 model（provider/model）转成 submit_turn 的 modelOverride。
+
+        格式不对就记 log 并返回 None —— 不猜、不静默换成默认模型顶替（fail-loud）。
+        """
+        raw = (member.get("model") or "").strip()
+        if not raw:
+            return None
+        provider, sep, model = raw.partition("/")
+        provider, model = provider.strip(), model.strip()
+        if not sep or not provider or not model:
+            self._log(f"成员 {member.get('display_name')} 的模型无法解析"
+                      f"（需 provider/model）: {raw}")
+            return None
+        return {"mode": "model", "provider": provider, "model": model}
+
+    def _arm_timeout(self, room_id, mid):
+        """为正在 awaiting 的成员挂超时守护；重复点名只保留一个任务。"""
+        key = (room_id, mid)
+        old = self._speak_timeout_tasks.pop(key, None)
+        if old is not None and not old.done():
+            old.cancel()
+            _consume(old)
+        task = asyncio.create_task(self._speak_timeout(room_id, mid))
+        self._speak_timeout_tasks[key] = task
+
+        def _forget(done):
+            if self._speak_timeout_tasks.get(key) is done:
+                self._speak_timeout_tasks.pop(key, None)
+            _consume(done)
+
+        task.add_done_callback(_forget)
+
+    def _cancel_timeout(self, room_id, mid):
+        """成员成功回写后取消超时守护，别让它在下一个轮次误伤。"""
+        key = (room_id, mid)
+        task = self._speak_timeout_tasks.pop(key, None)
+        if task is not None and not task.done():
+            task.cancel()
+            _consume(task)
+
+    async def _speak_timeout(self, room_id, mid):
+        """超时未回写 → 自动跳过并推进下一位；不动该成员 last_input_seq。"""
+        try:
+            await asyncio.sleep(ROOM_SPEAK_TIMEOUT_SEC)
+        except asyncio.CancelledError:
+            return
+        room = self.store.get_room(room_id)
+        if not room or room.get("speak_state") != "awaiting" \
+                or room.get("speak_awaiting_member_id") != mid:
+            return
+        trigger_seq = room.get("speak_awaiting_seq") or 0
+        reason = f"超时 {ROOM_SPEAK_TIMEOUT_SEC}s 未回写总结，自动推进下一位"
+        if self.store.skip_speak_turn(room_id, mid, reason):
+            self.store.record_delivery(room_id, trigger_seq, mid, "skipped",
+                                       reason=reason)

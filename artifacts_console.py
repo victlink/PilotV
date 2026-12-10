@@ -2699,6 +2699,25 @@ async def api_room_update(request):
 
 
 @_guard
+async def api_room_delete(request):
+    """删除整个聊天室（成员 / 转录 / 投递一并清除，不可逆）。
+
+    这是破坏性操作，前端必须二次确认后才调用。编排器对房间不存在有容错，
+    所以删除正在使用的房间也不会让后台任务崩掉。
+    """
+    store = _store_of(request)
+    rid = request.match_info["rid"]
+    try:
+        removed = store.delete_room(rid)
+    except Exception as exc:
+        print(f"[artifacts] 删除房间失败 {rid}: {type(exc).__name__}: {exc}", flush=True)
+        return _err("删除房间失败", 500)
+    if not removed:
+        return _err("房间不存在", 404)
+    return _json({"ok": True, "room_id": rid})
+
+
+@_guard
 async def api_room_add_member(request):
     payload = await request.json()
     store = _store_of(request)
@@ -2718,12 +2737,32 @@ async def api_room_update_member(request):
     store = _store_of(request)
     rid = request.match_info["rid"]
     mid = request.match_info["mid"]
+    # 先取一次旧值：只有 muted 从 0 变 1（真正的"禁言这一刻"）才去掐他的发言。
+    # 用库里的归一值判断而不是 payload.get("muted")，因为表单可能传字符串
+    # "0"（真值！），而且改名/换音色时不希望把已经禁言的人再往前推一次游标。
+    before = next((m for m in (store.get_room(rid) or {}).get("members", [])
+                   if m.get("member_id") == mid), None)
     try:
         member = store.update_room_member(rid, mid, payload)
     except KeyError:
         return _err("房间或成员不存在", 404)
     except ValueError as exc:
         return _err(str(exc), 400)
+    # 禁言是"立刻生效"的操作，不能只改一行库就完事：他可能正在写总结。
+    # 编排器负责摘超时 + 取消在飞的 turn + 把游标越过他（见 speak_mute）。
+    # 编排器没启用时只记日志 —— PATCH 已经成功改了 muted 列，回滚回去反而更糟：
+    # 下一个被点名/被投递的路径都会在 _deliver 的禁言闸门里挡住他。
+    if member.get("muted") and not (before or {}).get("muted"):
+        orch = request.app.get("artifacts_room_orchestrator")
+        if orch is not None:
+            try:
+                await orch.speak_mute(rid, mid)
+            except Exception as exc:
+                print(f"[artifacts] 禁言后停止发言失败 {rid}/{mid}: "
+                      f"{type(exc).__name__}: {exc}", flush=True)
+        else:
+            print(f"[artifacts] 房间编排器未启用：禁言 {rid}/{mid} 只落库，"
+                  "正在进行的发言不会被中断", flush=True)
     return _json({"member": member})
 
 
@@ -2741,18 +2780,87 @@ async def api_room_delete_member(request):
     return _json({"ok": True, "member_id": mid})
 
 
+def _is_rollcall_summary(room, msg, payload) -> bool:
+    """这条新消息是不是 rollcall 成员回写的总结（该不该按成员配置合成 TTS）。
+
+    四个条件缺一不可：点名制房间 / agent 回写的 text / 能归因到模型控制的成员 /
+    确实新建（幂等重发与指纹去重不重复合成）。
+
+    刻意**去掉**了 v1 的「主持人自己不合成」隐含排除：主持人也可以是模型自动
+    执行（is_host=1 且 input_mode=model），它的自动播报同样该有声音；
+    `source == 'agent'` 已经排除了人在网页上/话筒里说的话。
+    """
+    if not room or room.get("respond_policy") != "rollcall":
+        return False
+    # 房间语音开关关掉 = 纯文字聊天室：不再为总结跑 TTS。
+    # 这里必须挡住，否则前端静音了、后台还在合成（白烧算力，而且历史消息
+    # 里会凭空多出 audio_path，切回语音模式时一堆旧声音突然可播）。
+    if room.get("voice_enabled") == 0:
+        return False
+    if msg.get("kind") != "text" or msg.get("source") != "agent":
+        return False
+    mid = msg.get("member_id")
+    if not mid:
+        return False
+    for m in room.get("members", []):
+        if m.get("member_id") == mid and (m.get("input_mode") or "model") == "model":
+            return True
+    return False
+
+
 @_guard
 async def api_room_post_message(request):
     payload = await request.json()
     store = _store_of(request)
     rid = request.match_info["rid"]
+    # 话筒静音闸门：必须在 post_room_message **之前**。
+    # 静音后落库再"事后撤回"是错的做法 —— 消息已经进 append-only 转录、
+    # 已经 publish 给 SSE、编排器已经拿到 room.message 开始投递，
+    # 撤回就要反向补偿三处状态。这里直接 409，什么都不发生。
+    room_before = store.get_room(rid)
+    if room_before and room_before.get("host_mic_on") == 0:
+        host_name = next(((m.get("display_name") or "").strip()
+                          for m in room_before.get("members", [])
+                          if m.get("is_host")), "")
+        author = (payload.get("author") or "").strip()
+        if host_name and author == host_name:
+            return _err("话筒已静音：开启话筒后才能发言", 409,
+                        code="host-mic-muted")
     try:
         msg, created = store.post_room_message(rid, payload)
     except KeyError:
         return _err("房间不存在", 404)
     except ValueError as exc:
         return _err(str(exc), 400)
-    return _json({"message": msg, "created": created})
+    out = {"message": msg, "created": created}
+    # 总结回写 TTS 钩子：rollcall 成员回写的总结按该成员自己的引擎/音色合成，
+    # URL 回填到消息行；编排器因此能推进游标（推进不依赖 TTS 成功与否）。
+    if created and _is_rollcall_summary(store.get_room(rid), msg, payload):
+        import voice_tts
+        _ensure_qwen3_remote_registered()
+        room = store.get_room(rid)
+        member = next((m for m in room.get("members", [])
+                       if m.get("member_id") == msg.get("member_id")), None)
+        try:
+            res = await voice_tts.synthesize(
+                msg["text"], store.data_dir,
+                (member.get("tts_engine") or "").strip(),
+                (member.get("tts_voice") or "").strip())
+            url = "/api/artifacts/voice/audio/" + os.path.basename(res["path"])
+            store.update_room_message_audio(
+                rid, msg["seq"], url,
+                (member.get("tts_engine") or "").strip() or res.get("engine", ""),
+                (member.get("tts_voice") or "").strip() or res.get("voice", ""))
+            rows = store.room_messages(rid, after_seq=msg["seq"] - 1, limit=1)
+            if rows:
+                out["message"] = rows[0]
+            out["tts"] = {"ok": True, "url": url,
+                          "engine": out["message"].get("audio_engine"),
+                          "voice": out["message"].get("audio_voice")}
+        except Exception as exc:
+            # fail-loud：总结消息照常落库、游标照常推进，但如实报告合成失败。
+            out["tts"] = {"ok": False, "error": str(exc)}
+    return _json(out)
 
 
 @_guard
@@ -2885,6 +2993,107 @@ async def api_room_events(request):
     return resp
 
 
+@_guard
+async def api_room_speak_next(request):
+    """主持人「下一位」：按发言顺序叫下一位开口（只投给他，其余静默）。"""
+    store = _store_of(request)
+    rid = request.match_info["rid"]
+    room = store.get_room(rid)
+    if not room:
+        return _err("房间不存在", 404)
+    if (room.get("respond_policy") or "mentions") == "off":
+        return _err("房间策略为 off：不能推进发言", 409, code="room-policy-off")
+    orch = request.app.get("artifacts_room_orchestrator")
+    if orch is None:
+        return _err("房间编排器未启用（PILOTV_ROOM_ORCHESTRATOR），无法推进发言",
+                    409, code="orchestrator-disabled")
+    result = await orch.speak_next(rid, source="manual")
+    if not result.get("ok"):
+        return _err(result.get("message") or "无法推进发言", 409,
+                    code=result.get("error"))
+    out = {"room": result.get("room"), "delivered": result.get("delivered")}
+    # 「下一位」会懒跳过被禁言 / 已移除 / 非模型输入的成员（orchestrator.speak_next），
+    # 这三个字段必须原样透传：少透一个，前端"跳过了谁"的提示就永远不会出现，
+    # 用户只会看到"怎么换了个人"，然后去怀疑顺序表坏了（BUG-3）。
+    for key in ("skipped", "skipped_muted", "skipped_not_model"):
+        if result.get(key):
+            out[key] = result[key]
+    return _json(out)
+
+
+@_guard
+async def api_room_speak_skip(request):
+    """跳过当前发言成员：游标前移，不动 last_input_seq。"""
+    store = _store_of(request)
+    rid = request.match_info["rid"]
+    room = store.get_room(rid)
+    if not room:
+        return _err("房间不存在", 404)
+    if (room.get("respond_policy") or "mentions") == "off":
+        return _err("房间策略为 off：不能跳过发言", 409, code="room-policy-off")
+    orch = request.app.get("artifacts_room_orchestrator")
+    if orch is None:
+        return _err("房间编排器未启用，无法跳过发言", 409, code="orchestrator-disabled")
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    reason = ((payload or {}).get("reason") or "").strip() or "主持人跳过"
+    result = await orch.speak_skip(rid, reason=reason)
+    if not result.get("ok"):
+        return _err(result.get("message") or "无法跳过", 409, code=result.get("error"))
+    return _json({"room": result.get("room"), "delivered": result.get("delivered")})
+
+
+@_guard
+async def api_room_speak_interrupt(request):
+    """主持人打断当前发言人：停 LLM turn + 停 TTS，游标不动。
+
+    刻意**不**像 speak_next 那样先造一条 activity 消息 —— 打断不产生新的
+    trigger_seq，它消费的是 speak_awaiting_seq（被打断的那次投递）。
+    """
+    store = _store_of(request)
+    rid = request.match_info["rid"]
+    room = store.get_room(rid)
+    if not room:
+        return _err("房间不存在", 404)
+    if (room.get("respond_policy") or "mentions") == "off":
+        return _err("房间策略为 off：不能打断", 409, code="room-policy-off")
+    orch = request.app.get("artifacts_room_orchestrator")
+    if orch is None:
+        return _err("房间编排器未启用，无法打断", 409, code="orchestrator-disabled")
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    reason = ((payload or {}).get("reason") or "").strip() or "主持人打断"
+    result = await orch.speak_interrupt(rid, reason=reason)
+    if not result.get("ok"):
+        return _err(result.get("message") or "无法打断", 409, code=result.get("error"))
+    return _json({"room": result.get("room"),
+                  "delivered": result.get("delivered"),
+                  "already_finished": bool(result.get("already_finished"))})
+
+
+@_guard
+async def api_room_speak_restart(request):
+    """一轮走完后主持人显式「再来一轮」：只重置轮次，不自动投递。"""
+    store = _store_of(request)
+    rid = request.match_info["rid"]
+    room = store.get_room(rid)
+    if not room:
+        return _err("房间不存在", 404)
+    if (room.get("respond_policy") or "mentions") == "off":
+        return _err("房间策略为 off：不能重开一轮", 409, code="room-policy-off")
+    orch = request.app.get("artifacts_room_orchestrator")
+    if orch is None:
+        return _err("房间编排器未启用，无法重开一轮", 409, code="orchestrator-disabled")
+    result = await orch.speak_restart(rid)
+    if not result.get("ok"):
+        return _err(result.get("message") or "无法重开一轮", 409, code=result.get("error"))
+    return _json({"room": result.get("room")})
+
+
 # ------------------------------------------------------------------ 语音
 #
 # 语音聊天室的三块：转写（ASR）、合成（TTS）、引擎发现。
@@ -2929,6 +3138,12 @@ def voice_asr_status() -> dict:
     except Exception:
         pass
     return {"local": local, "remote": remote}
+
+
+# 本机 SenseVoice(FunASR) 能解码的容器格式。其余（webm/opus、mp4/aac、ogg）
+# 在解码阶段就会失败 —— 那是"格式不对"，不是"没人说话"，错误文案必须分开，
+# 否则用户会以为自己麦克风坏了。
+_LOCAL_ASR_FORMATS = {".wav", ".mp3", ".flac"}
 
 
 def _voice_error(exc, fallback_status=502):
@@ -2982,19 +3197,10 @@ async def api_voice_transcribe(request):
     data = await _read_voice_upload(request)
     if data is None:
         return _err("没收到音频：用 multipart 的 audio 字段，或 JSON 的 audio_path", 400)
-    audio_path, filename = data
-    # engine 选择：multipart 时从字段里读，JSON 时从 body 里读。
-    engine = ""
-    if request.content_type and "multipart/form-data" in request.content_type:
-        # multipart 已经在 _read_voice_upload 里消费掉了，读不到 engine 字段，
-        # 用默认本地引擎。想指定远端就用 JSON audio_path 那条路。
-        engine = ""
-    else:
-        try:
-            payload = await request.json()
-            engine = (payload or {}).get("engine", "")
-        except Exception:
-            engine = ""
+    audio_path, filename, fields = data
+    # engine 选择：multipart 的 engine 字段与 JSON 的 body.engine 等价，
+    # 都由 _read_voice_upload 一并取出（顺序无关，见该函数的说明）。
+    engine = str(fields.get("engine") or "").strip()
     if engine == "qwen3-remote":
         import voice_qwen3_remote
         try:
@@ -3003,56 +3209,85 @@ async def api_voice_transcribe(request):
             return _voice_error(exc, 502)
         return _json({"ok": True, "source_name": filename, **result})
     import voice_asr
+    local_exc = None
     try:
         result = await voice_asr.transcribe(audio_path)
-    except voice_asr.AsrError:
+    except voice_asr.AsrError as exc:
         # 本地 FunASR 挂了（exit 5 / 模型缺失）且**没**指定引擎时回退远端：
         # 跟 TTS 的默认回退同一哲学 —— 没指定引擎就要"有字"，有字比
         # "用哪个引擎转出来的字"重要。指定了 local 就尊重选择，不偷换。
+        # 例外变量在 except 块结束时会被 Python 清掉，先存一份普通名字再往下用。
+        local_exc = exc
         if engine:
             return _voice_error(exc)
         try:
             import voice_qwen3_remote
             result = await voice_qwen3_remote.transcribe_remote(audio_path)
-        except Exception:
-            return _voice_error(exc)  # 两边都不行，报本地那个更有用的错
+        except Exception as remote_exc:
+            # 两边都不行时，**格式**最可能是真凶：本地引擎只吃 wav/mp3/flac，
+            # 浏览器 MediaRecorder 默认吐 webm/opus。这时把上游那串带 exe
+            # 路径的日志原样丢给用户没有意义，换成一句能照做的中文。
+            ext = os.path.splitext(audio_path)[1].lower()
+            if ext and ext not in _LOCAL_ASR_FORMATS:
+                return _err(
+                    f"本地转写引擎读不了 {ext} 格式（只支持 "
+                    + "/".join(sorted(_LOCAL_ASR_FORMATS))
+                    + "）：浏览器录音请先在页面上转成 WAV 再上传",
+                    415, code="asr-format-unsupported")
+            return _voice_error(local_exc)  # 报本地那个更有用的错
     except Exception as exc:
         return _err(f"转写失败：{exc}", 502, kind="failed")
     return _json({"ok": True, "source_name": filename, **result})
 
 
 async def _read_voice_upload(request):
-    """从请求里取音频，返回 (绝对路径, 原始文件名) 或 None。
+    """从请求里取音频，返回 (绝对路径, 原始文件名, 其它表单字段) 或 None。
 
     multipart 分支会把文件存到 data_dir/voice/uploads 下再转写 ——
     SenseVoice 要的是文件路径，不吃流。上传的文件留着便于复现问题，
     但**不**做自动清理：清理是另一件事，混在这里会让"转写"这个
     动作有副作用（删掉用户可能还想听的原始录音）。
+
+    **字段顺序无关**：aiohttp 的 multipart 是按到达顺序读的，老实现只读第一个
+    字段并要求它就是 audio —— 客户端只要把 engine 放在 audio 前面就会收到
+    "没收到音频"。这里遍历所有字段，文件与普通值分开收。
     """
     store = _store_of(request)
     if request.content_type and "multipart/form-data" in request.content_type:
         reader = await request.multipart()
-        field = await reader.next()
-        if field is None or (field.name or "") != "audio":
-            return None
         out_dir = os.path.join(store.data_dir, "voice", "uploads")
-        os.makedirs(out_dir, exist_ok=True)
-        # 文件名不能直接用客户端给的：可能带路径穿越（../../etc/x）。
-        # 只取 basename，再拼一个 uuid 前缀防重名。
-        raw_name = os.path.basename(field.filename or "audio.wav")
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)[:80] or "audio.wav"
-        dest = os.path.join(out_dir, f"{uuid.uuid4().hex[:12]}-{safe}")
-        size = 0
-        with open(dest, "wb") as fh:
-            while True:
-                chunk = await field.read_chunk(64 * 1024)
-                if not chunk:
-                    break
-                size += len(chunk)
-                fh.write(chunk)
-        if size == 0:
+        fields = {}
+        dest = safe = None
+        while True:
+            field = await reader.next()
+            if field is None:
+                break
+            if field.name == "audio" and dest is None and field.filename is not None:
+                os.makedirs(out_dir, exist_ok=True)
+                # 文件名不能直接用客户端给的：可能带路径穿越（../../etc/x）。
+                # 只取 basename，再拼一个 uuid 前缀防重名。
+                raw_name = os.path.basename(field.filename or "audio.wav")
+                safe = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)[:80] or "audio.wav"
+                dest = os.path.join(out_dir, f"{uuid.uuid4().hex[:12]}-{safe}")
+                size = 0
+                with open(dest, "wb") as fh:
+                    while True:
+                        chunk = await field.read_chunk(64 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        fh.write(chunk)
+                if size == 0:
+                    return None
+            elif field.name:
+                # engine / 其它小字段：几十字节，直接按文本读。
+                try:
+                    fields[field.name] = (await field.text()).strip()
+                except Exception:
+                    fields[field.name] = ""
+        if dest is None:
             return None
-        return dest, safe
+        return dest, safe, fields
     # JSON 分支：audio_path 必须是已存在的文件。
     # 刻意不接受 URL：让服务端去 fetch 任意 URL 是个 SSRF 入口，
     # 房间里上传的音频应该来自本机录音，不是外部地址。
@@ -3066,7 +3301,7 @@ async def _read_voice_upload(request):
     audio_path = os.path.abspath(str(audio_path))
     if not os.path.isfile(audio_path):
         return None
-    return audio_path, os.path.basename(audio_path)
+    return audio_path, os.path.basename(audio_path), dict(payload or {})
 
 
 @_guard
@@ -3413,9 +3648,12 @@ async def _serve_static(request):
         return web.Response(status=404, text="not found")
     if not os.path.isfile(path):
         return web.Response(status=404, text=f"{rel} not found")
+    # 这套静态页是"改完立刻要看到"的运维界面：原来 max-age=300 会让
+    # 用户点完修复还看到 5 分钟前的旧脚本（报错照旧，容易被当成没修好）。
+    # 统一 no-cache 走条件请求（ETag/Last-Modified → 304），代价只有一次往返。
     return web.FileResponse(
         path, headers={"Content-Type": STATIC_TYPES[ext],
-                       "Cache-Control": "public, max-age=300"})
+                       "Cache-Control": "no-cache"})
 
 
 # --------------------------------------------------------------------- 挂载
@@ -3581,6 +3819,9 @@ def mount(app, console_root=None):
     r = app.router
     # 独立成果台页面已删除，这里只剩前端要用的静态资源与 API。
     r.add_get("/artifacts/rooms", lambda request: web.FileResponse(os.path.join(HERE, "static", "rooms.html")))
+    # 语音聊天室规范入口 /rooms：与 /artifacts/rooms 返回同一份页面，
+    # 5186 网关把 /rooms 判给 artifacts（8799），这里是它的落点。旧别名保留不删。
+    r.add_get("/rooms", lambda request: web.FileResponse(os.path.join(HERE, "static", "rooms.html")))
     r.add_get("/artifacts-static/{name:.*}", _serve_static)
     r.add_get("/api/artifacts", api_list)
     r.add_post("/api/artifacts", api_create)
@@ -3598,6 +3839,7 @@ def mount(app, console_root=None):
     r.add_get("/api/artifacts/rooms", api_room_list)
     r.add_get("/api/artifacts/rooms/{rid}", api_room_get)
     r.add_patch("/api/artifacts/rooms/{rid}", api_room_update)
+    r.add_delete("/api/artifacts/rooms/{rid}", api_room_delete)
     r.add_post("/api/artifacts/rooms/{rid}/members", api_room_add_member)
     r.add_patch("/api/artifacts/rooms/{rid}/members/{mid}", api_room_update_member)
     r.add_delete("/api/artifacts/rooms/{rid}/members/{mid}", api_room_delete_member)
@@ -3605,6 +3847,10 @@ def mount(app, console_root=None):
     r.add_get("/api/artifacts/rooms/{rid}/messages", api_room_messages)
     r.add_get("/api/artifacts/rooms/{rid}/deliveries", api_room_deliveries)
     r.add_get("/api/artifacts/rooms/{rid}/events", api_room_events)
+    r.add_post("/api/artifacts/rooms/{rid}/speak/next", api_room_speak_next)
+    r.add_post("/api/artifacts/rooms/{rid}/speak/skip", api_room_speak_skip)
+    r.add_post("/api/artifacts/rooms/{rid}/speak/interrupt", api_room_speak_interrupt)
+    r.add_post("/api/artifacts/rooms/{rid}/speak/restart", api_room_speak_restart)
     # 语音端点必须排在 /api/artifacts/{aid} 前面 —— aiohttp 按注册顺序匹配，
     # 否则 "voice" 会被 {aid} 吃掉，请求落到成果详情上去。
     r.add_get("/api/artifacts/voice/engines", api_voice_engines)

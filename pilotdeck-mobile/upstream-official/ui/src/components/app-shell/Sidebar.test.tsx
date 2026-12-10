@@ -17,28 +17,16 @@ vi.mock('react-router-dom', () => ({
   useNavigate: () => vi.fn(),
 }));
 
-vi.mock('lucide-react', () => ({
-  ChevronRight: () => null,
-  Loader2: () => <svg data-testid="running-indicator" />,
-  Folder: () => null,
-  GitBranch: () => null,
-  MessageSquarePlus: () => null,
-  Pin: () => null,
-  Plus: () => null,
-  Pencil: () => null,
-  Settings2: () => null,
-  PanelLeftOpen: () => null,
-  Trash2: () => null,
-  X: () => null,
-  LayoutDashboard: () => null,
-  Brain: () => null,
-  Zap: () => null,
-  BookOpen: () => null,
-  Sparkles: () => null,
-  CalendarClock: () => null,
-  PanelLeftClose: () => null,
-  ShieldCheck: () => null,
-}));
+// lucide-react 组件众多（语音室入口用到 Mic），逐一手写白名单极易漏项导致整文件转红。
+// 保留真实实现，仅覆盖测试需要断言的个别图标，避免新增图标时再次失配。
+vi.mock('lucide-react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('lucide-react')>();
+  return {
+    ...actual,
+    Loader2: () => <svg data-testid="running-indicator" />,
+    X: () => null,
+  };
+});
 
 const general: Project = {
   name: 'general',
@@ -605,7 +593,11 @@ describe('desktop working-directory actions', () => {
   it('keeps native file manager actions out of the browser', () => {
     renderSidebar(project);
     fireEvent.contextMenu(screen.getByText('PilotDeck'));
-    expect(screen.getAllByRole('menuitem')).toHaveLength(3);
+    // 上游项目菜单已含 Pin / Replay task / Rename / Delete 四项（「Replay task」为后续新增），
+    // 这里按真实菜单项断言，而不是写死只对当时三项成立的数字。
+    const labels = screen.getAllByRole('menuitem').map((item) => (item.textContent ?? '').trim());
+    expect(labels).toHaveLength(4);
+    expect(labels.join('|')).not.toMatch(/Finder|File Explorer|File Manager|文件管理器|资源管理器/);
   });
 
   it('inherits the parent working directory for a background conversation', async () => {

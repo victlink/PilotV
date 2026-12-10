@@ -161,6 +161,11 @@ export function classifyPath(pathname) {
   if (pathname === '/api/artifacts/rooms' || pathname.startsWith('/api/artifacts/rooms/')) {
     return 'room';
   }
+  // 语音聊天室规范入口：/rooms 交给成果台服务（8799）伺服静态房间页。
+  // /artifacts/rooms 是历史兼容别名，同一份页面，两者都归 artifacts。
+  if (pathname === '/rooms' || pathname.startsWith('/rooms/')) {
+    return 'artifacts';
+  }
   // 独立成果台页面已删除，只剩成果页要用的静态资源（vendor 三维渲染器、图标）和 API。
   if (pathname.startsWith('/artifacts-static/') || pathname.startsWith('/artifacts/')
     || pathname === '/api/artifacts' || pathname.startsWith('/api/artifacts/')) {

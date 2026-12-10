@@ -42,7 +42,8 @@
     "expand": "Expand explore",
     "scheduledTasks": "Scheduled Tasks",
     "approvalSession": "Review",
-    "multiWindow": "Windows"
+    "multiWindow": "Windows",
+    "voiceRoom": "Voice Room"
   },
   "quickActions": {
     "label": "Quick actions",
@@ -251,5 +252,23 @@
       "queued": "Queued",
       "paused": "Paused"
     }
+  },
+  "voiceRoomMenu": {
+    "aria": "Switch to another pane",
+    "chat": "Chat",
+    "files": "Files",
+    "artifacts": "Artifacts",
+    "windows": "Windows"
+  },
+  "voiceRooms": {
+    "title": "Voice rooms",
+    "expand": "Expand voice rooms",
+    "collapse": "Collapse voice rooms",
+    "create": "New room",
+    "empty": "No rooms yet — use + on the right",
+    "settings": "Room settings",
+    "refresh": "Refresh rooms",
+    "menuLabel": "Room menu",
+    "namePlaceholder": "Room name"
   }
 }

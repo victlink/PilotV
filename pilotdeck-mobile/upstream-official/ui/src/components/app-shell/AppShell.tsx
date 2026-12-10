@@ -434,6 +434,27 @@ function AppShellContent() {
     if (isDedicatedRoute) navigate(workspacePath);
     setActiveTab(tab);
   }, [dedicatedTab, isDedicatedRoute, navigate, selectedProject, setActiveTab, setSelectedSession, workspacePath, acknowledgeNavigation]);
+
+  // 语音室房间：选中 id 放在壳层（Sidebar 高亮 + MainArea 的 iframe src 共用）。
+  // 记住上一次的房间：刷新页面回到同一间，而不是永远从第一间开始。
+  const [voiceRoomId, setVoiceRoomId] = useState<string | null>(() => {
+    try { return window.localStorage.getItem('pilotdeck:voiceRoomId'); } catch { return null; }
+  });
+  // 右键「房间设置」的触发器：递增一次 = 让 iframe 打开设置抽屉一次。
+  const [voiceRoomSettingsNonce, setVoiceRoomSettingsNonce] = useState(0);
+  const handleSelectVoiceRoom = useCallback((
+    roomId: string,
+    options?: { openSettings?: boolean },
+  ) => {
+    if (roomId) {
+      setVoiceRoomId(roomId);
+      try { window.localStorage.setItem('pilotdeck:voiceRoomId', roomId); } catch { /* 忽略 */ }
+    }
+    if (options?.openSettings) setVoiceRoomSettingsNonce((previous) => previous + 1);
+    handleSelectTab('voice-room');
+    if (isMobile) setSidebarOpen(false);
+  }, [handleSelectTab, isMobile, setSidebarOpen]);
+
   const handleStartNewSession = useCallback((project: Project, options?: SessionNavigationOptions) => {
     didDefaultProjectRef.current = true;
     acknowledgeNavigation(null);
@@ -525,6 +546,8 @@ function AppShellContent() {
       onCollapse={onCollapseSidebar}
       onLoadMoreSessions={loadMoreSessions}
       loadingMoreProjectIds={loadingMoreProjectIds}
+      voiceRoomId={voiceRoomId}
+      onSelectVoiceRoom={handleSelectVoiceRoom}
     />
   );
   return (
@@ -561,6 +584,8 @@ function AppShellContent() {
                 selectedProject={selectedProject}
                 selectedSession={selectedSession}
                 activeTab={shellActiveTab}
+                voiceRoomId={voiceRoomId}
+                voiceRoomSettingsNonce={voiceRoomSettingsNonce}
                 // Keep workspace effects from navigating away from settings.
                 setActiveTab={isSettingsRoute ? setActiveTab : handleSelectTab}
                 ws={ws}

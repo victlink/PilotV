@@ -42,7 +42,8 @@
     "expand": "展开探索",
     "scheduledTasks": "定时",
     "approvalSession": "审核",
-    "multiWindow": "窗口"
+    "multiWindow": "窗口",
+    "voiceRoom": "语音室"
   },
   "quickActions": {
     "label": "快捷操作",
@@ -251,5 +252,23 @@
       "queued": "排队中",
       "paused": "已暂停"
     }
+  },
+  "voiceRoomMenu": {
+    "aria": "切换到其他栏目",
+    "chat": "对话",
+    "files": "文件",
+    "artifacts": "成果",
+    "windows": "窗口"
+  },
+  "voiceRooms": {
+    "title": "语音聊天室",
+    "expand": "展开语音聊天室",
+    "collapse": "收起语音聊天室",
+    "create": "新建房间",
+    "empty": "还没有房间，点标题右侧 + 新建",
+    "settings": "房间设置",
+    "refresh": "刷新房间列表",
+    "menuLabel": "房间菜单",
+    "namePlaceholder": "房间名称"
   }
 }

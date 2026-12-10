@@ -40,6 +40,8 @@ export function isArtifactsPath(pathname) {
   if (pathname === '/api/artifacts' || pathname.startsWith('/api/artifacts/')) return true;
   if (pathname.startsWith('/artifacts-static/')) return true;
   if (pathname === '/artifacts/rooms') return true;
+  // 语音聊天室规范入口：直连 3001 时也要把 /rooms 代理到 8799 房间页。
+  if (pathname === '/rooms') return true;
   return false;
 }
 

@@ -4,27 +4,34 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="same-origin">
-<title>PilotV 项目室</title>
+<title>PilotV 语音聊天室</title>
 <link rel="stylesheet" href="/artifacts-static/rooms.css">
 <script defer src="/artifacts-static/rooms.js"></script>
 </head>
 <body>
 <header>
   <a href="/" class="brand">PilotV</a>
-  <h1>项目室</h1>
+  <h1>语音聊天室</h1>
   <span id="connection" role="status" aria-live="polite">连接中</span>
 </header>
 
 <p id="error" role="alert" hidden></p>
+<p id="notice" role="status" aria-live="polite" hidden></p>
 
 <main>
-  <aside>
+  <!-- 独立打开 /rooms 时的房间列表；被主界面 iframe 嵌入（?embed=1）时隐藏，
+       房间改由左侧栏列出，避免同一份列表出现两次。 -->
+  <aside id="rooms-panel">
     <div class="panel-head">
       <h2>房间</h2>
       <button id="refresh" type="button">刷新</button>
     </div>
     <div id="rooms" role="list"></div>
+    <p class="muted rooms-hint">右键房间可删除</p>
     <p id="rooms-empty" class="empty" hidden>还没有房间。先在下面建一个。</p>
+
+    <!-- 房间右键菜单：默认隐藏，由 rooms.js 定位/填充。菜单项一律 textContent 写入。 -->
+    <div id="room-menu" class="room-menu" role="menu" hidden></div>
 
     <form id="create">
       <h3>新房间</h3>
@@ -34,84 +41,230 @@
       </label>
       <label>路由策略
         <select name="respond_policy">
-          <option value="mentions">mentions — 只有被 @ 的成员收到</option>
-          <option value="everyone">everyone — 所有成员都收到</option>
-          <option value="member">member — 成员发言才触发</option>
-          <option value="rollcall">rollcall — 点名制：主持人 @ 谁谁才开口</option>
+          <option value="rollcall">rollcall — 点名制：主持人 @ 谁谁才开口（语音室默认）</option>
           <option value="off">off — 只记录，不自动投递（急停）</option>
+          <option value="mentions" disabled>mentions — 只有被 @ 的成员收到（语音室不支持：角色会自转）</option>
+          <option value="everyone" disabled>everyone — 所有成员都收到（语音室不支持：角色会自转）</option>
+          <option value="member" disabled>member — 成员发言才触发（语音室不支持：角色会自转）</option>
+        </select>
+      </label>
+      <label>人数上限（含主持人，1–9）
+        <select name="capacity">
+          <option value="1">1（仅主持人）</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+          <option value="5">5</option>
+          <option value="6" selected>6（默认）</option>
+          <option value="7">7</option>
+          <option value="8">8</option>
+          <option value="9">9</option>
         </select>
       </label>
       <button type="submit">创建房间</button>
     </form>
   </aside>
 
-  <section>
-    <div class="panel-head">
+  <section id="room-pane">
+    <div class="panel-head room-head">
       <h2 id="title">选择或创建房间</h2>
       <span id="room-id" class="muted"></span>
+      <!-- 语音/视频/透明三个开关：语音是本页的主开关（关掉即纯文字房间），
+           视频把摄像头/采集卡铺在对话区，透明把文字层底色去掉（给 OBS 叠加）。 -->
+      <div id="stage-switches" class="stage-switches" hidden>
+        <button id="toggle-voice" type="button" class="switch" aria-pressed="true"
+                title="语音：agent 发言用 TTS 发声（关掉 = 纯文字聊天室）">🔊 语音</button>
+        <button id="toggle-video" type="button" class="switch" aria-pressed="false"
+                title="视频：把摄像头 / 采集卡画面铺在对话区">🎥 视频</button>
+        <button id="toggle-transparent" type="button" class="switch" aria-pressed="false"
+                title="透明：文字背后不铺底色，便于叠加到其他画面（OBS 浏览器源）">◻ 透明</button>
+        <button id="open-settings" type="button" class="switch"
+                title="房间设置：房间信息、成员、发言顺序">⚙ 设置</button>
+      </div>
     </div>
     <p id="bulletin" class="muted"></p>
 
     <div id="room-empty" class="empty" hidden>
-      选一个房间看转录，或者在左边新建一个。<br>
-      房间转录是<strong>明文</strong>的：agent 用 MCP 的 post_room_message 回写什么，这里就显示什么。
+      在左侧选一个房间，或者新建一个。
     </div>
 
     <div id="room-detail" hidden>
-      <h3>成员</h3>
-      <ul id="members" class="members"></ul>
-      <p id="members-empty" class="empty" hidden>这个房间还没有成员。worker 和 reviewer 各加一个，各用各的会话。</p>
-
-      <form id="member">
-        <h3>添加成员</h3>
-        <label>显示名（@ 它就能寻址）<input name="display_name" required maxlength="80" autocomplete="off"></label>
-        <label>角色
-          <select name="role">
-            <option value="host">host — 主持人（说话的人，语音转写落在它名下）</option>
-            <option value="worker">worker — 干活的人</option>
-            <option value="reviewer">reviewer — 评审的人</option>
-            <option value="human">human — 只看不自动收指令</option>
-          </select>
-        </label>
-        <label>会话 session key（host/worker/reviewer 必填，且不能和别人共用）
-          <input name="session_key" maxlength="200" autocomplete="off">
-        </label>
-        <label>模型（可选）<input name="model" maxlength="120" autocomplete="off"></label>
-        <label>TTS 引擎（这个成员发言用什么声音读）
-          <select name="tts_engine" id="tts-engine">
-            <option value="">（默认：第一个可用引擎）</option>
-          </select>
-        </label>
-        <label>音色（可选，留空用引擎默认）
-          <select name="tts_voice" id="tts-voice">
-            <option value="">（引擎默认）</option>
-          </select>
-        </label>
-        <button type="submit">添加成员</button>
-      </form>
-
-      <h3>转录</h3>
-      <p id="messages-empty" class="empty" hidden>还没有消息。发一条 @某成员 的消息试试。</p>
-      <div id="messages" aria-label="有序房间转录" role="log"></div>
-
-      <form id="send">
-        <h3>发言</h3>
-        <label>署名<input name="author" value="小明" required maxlength="80" autocomplete="off"></label>
-        <label>消息（用 @显示名 触发投递；点名制下主持人 @ 谁谁才开口）
-          <textarea name="text" required maxlength="20000" rows="3"></textarea>
-        </label>
-        <p id="mention-hint" class="muted"></p>
-
-        <div class="voice-bar">
-          <button id="record" type="button" class="record">🎙 按住说话</button>
-          <span id="record-state" class="muted" role="status" aria-live="polite"></span>
-          <button id="autoplay" type="button" class="link" aria-pressed="true">🔊 agent 回复自动播放：开</button>
+      <!-- 直播舞台（v4）：主视频位 + 成员图标栏 + 主持控制条。
+           形态是"直播"而不是"聊天"：
+             · 主视频位默认是主持人，其他成员只占一个图标块（小头像），不放视频元素；
+             · 点任意图标块把它切到主视频位（远端没有画面，就如实显示占位）；
+             · 横屏 / 竖屏由 <html> 上的 orient-landscape / orient-portrait 决定，
+               样式全在 CSS，JS 只切类 + 记住选择。
+           保留 id=stage-roster 挂在图标栏上：旧样式/校验仍引用它。 -->
+      <div id="stage" class="stage-live">
+        <div class="live-main" id="live-main">
+          <video id="stage-video" autoplay muted playsinline hidden></video>
+          <div class="live-main-ph" id="live-main-ph">
+            <span class="live-main-avatar" id="live-main-avatar">?</span>
+            <p class="live-main-name" id="live-main-name"></p>
+            <p class="live-main-status" id="live-main-status"></p>
+            <span class="live-main-tag">主视频</span>
+          </div>
+          <div class="live-main-bar">
+            <span class="live-main-badges" id="live-main-badges"></span>
+            <button id="live-main-pin" type="button" class="switch" hidden
+                    title="取消主位选择，把主持人放回主视频位">↩ 回主持</button>
+          </div>
         </div>
 
-        <button type="submit">发送</button>
+        <div id="stage-roster" class="live-rail" aria-label="参与角色"></div>
+
+        <div class="live-controls">
+          <button id="mic-toggle" type="button" class="switch" aria-pressed="true"
+                  title="话筒：静音后主持人不发送任何内容，开启即发言">🎙 话筒开</button>
+          <button id="toggle-orientation" type="button" class="switch" aria-pressed="false"
+                  title="横屏 / 竖屏：只影响这个页面的直播舞台布局">⇋ 横屏</button>
+          <button id="open-output" type="button" class="switch"
+                  title="弹出独立的直播画面窗口（无聊天与控制条），拖进 OBS 当窗口源；窗口里可一键全屏">📺 输出窗口</button>
+          <span id="capacity-badge" class="capacity-badge">成员 0/6</span>
+          <select id="video-device" aria-label="视频设备"></select>
+          <span id="stage-media-state" class="muted" role="status" aria-live="polite"></span>
+        </div>
+      </div>
+
+      <div id="messages-wrap">
+        <p id="messages-empty" class="empty" hidden>还没有消息。发一条 @某成员 的消息试试。</p>
+        <div id="messages" aria-label="有序房间转录" role="log"></div>
+      </div>
+
+      <p id="mic-hint" class="muted mic-hint" hidden>话筒已静音：开启话筒后才能发言</p>
+
+      <form id="send" class="composer">
+        <div class="composer-row">
+          <label class="composer-author">署名<input name="author" value="小明" required maxlength="80" autocomplete="off"></label>
+          <div class="voice-bar">
+            <button id="record" type="button" class="record">🎙 按住说话</button>
+            <span id="record-state" class="muted" role="status" aria-live="polite"></span>
+          </div>
+        </div>
+        <label class="composer-text">消息（用 @显示名 点名；主持人 @ 谁谁才开口）
+          <textarea name="text" required maxlength="20000" rows="2"></textarea>
+        </label>
+        <p id="mention-hint" class="muted"></p>
+        <div class="composer-actions">
+          <button type="submit">发送</button>
+        </div>
       </form>
+
+      <!-- 房间设置抽屉：成员、发言顺序、房间信息都收在这里，
+           主界面因此只剩"谁在说、说了什么"。 -->
+      <aside id="settings-drawer" hidden aria-label="房间设置">
+        <header class="drawer-head">
+          <h3>房间设置</h3>
+          <button id="close-settings" type="button">关闭</button>
+        </header>
+
+        <section class="drawer-section">
+          <h4>房间信息</h4>
+          <form id="room-settings">
+            <label>名称<input name="name" maxlength="160" autocomplete="off"></label>
+            <label>公告<textarea name="bulletin" rows="2" maxlength="2000"></textarea></label>
+            <label>路由策略
+              <select name="respond_policy">
+                <option value="rollcall">rollcall — 点名制</option>
+                <option value="off">off — 只记录，不投递</option>
+              </select>
+            </label>
+            <label>人数上限（含主持人，1–9）
+              <select name="capacity">
+                <option value="1">1（仅主持人）</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6" selected>6（默认）</option>
+                <option value="7">7</option>
+                <option value="8">8</option>
+                <option value="9">9</option>
+              </select>
+            </label>
+            <button type="submit">保存房间信息</button>
+          </form>
+        </section>
+
+        <section class="drawer-section">
+          <h4>成员</h4>
+          <ul id="members" class="members"></ul>
+          <p id="members-empty" class="empty" hidden>这个房间还没有角色。模型角色要给一个独占的会话；话筒角色是人对着麦说话，不需要会话。</p>
+          <p id="members-full" class="empty" hidden>房间人数已满：先在「房间信息」里调大上限，或移除成员。</p>
+
+          <form id="member">
+            <h5>添加角色</h5>
+            <label>显示名（@ 它就能寻址）<input name="display_name" required maxlength="80" autocomplete="off"></label>
+
+            <label>输入方式（这个角色怎么说话）
+              <select name="input_mode" id="member-input-mode">
+                <option value="model">model — 模型生成，由主持人点名后发言</option>
+                <option value="microphone">microphone — 话筒输入（人说话，经 ASR 转写）</option>
+                <option value="external_audio" disabled>external_audio — 外部音源（P1 支持）</option>
+              </select>
+            </label>
+
+            <label class="inline">
+              <input type="checkbox" name="is_host" value="1"> 设为主持人（整个房间至多 1 个）
+            </label>
+
+            <label>性格（人格设定 · 自由文本，会原样注入它的发言指令）
+              <textarea name="character" rows="2" maxlength="2000"></textarea>
+            </label>
+            <label>知识背景（人格设定 · 自由文本）
+              <textarea name="background" rows="2" maxlength="2000"></textarea>
+            </label>
+
+            <label>音色 · 引擎（这个角色用什么声音读）
+              <select name="tts_engine" id="tts-engine">
+                <option value="">（默认：第一个可用引擎）</option>
+              </select>
+            </label>
+            <label>音色 · 具体声音（留空用引擎默认）
+              <select name="tts_voice" id="tts-voice">
+                <option value="">（引擎默认）</option>
+              </select>
+            </label>
+
+            <label id="session-field">会话 session key（<span id="session-hint">model 必填</span>，且不能和别人共用）
+              <input name="session_key" maxlength="200" autocomplete="off">
+            </label>
+            <label>模型（可选，格式 provider/model）<input name="model" list="model-options" maxlength="120" autocomplete="off"></label>
+            <datalist id="model-options"></datalist>
+            <button type="submit">添加角色</button>
+          </form>
+        </section>
+
+        <section id="speak-controls" class="drawer-section" hidden>
+          <h4>发言顺序（点名制）</h4>
+          <div class="speak-add-row">
+            <select id="speak-order-add" aria-label="选择要加入顺序的成员"></select>
+            <button id="speak-order-add-btn" type="button">加入顺序</button>
+            <button id="speak-order-add-all" type="button"
+                    title="把房间里所有模型角色按成员列表顺序追加进发言顺序">全部加入</button>
+          </div>
+          <ol id="speak-order" class="speak-order" aria-label="发言顺序"></ol>
+          <p id="speak-order-empty" class="empty" hidden>还没有安排发言顺序。加入成员后用「下一位」依次点名。</p>
+          <div class="speak-actions">
+            <button id="speak-next" type="button">下一位</button>
+            <button id="speak-skip" type="button">跳过当前</button>
+            <button id="speak-interrupt" type="button" title="让正在发言的角色立刻停下（游标不动，可直接说「继续」）">打断</button>
+            <span id="speak-state" class="muted" role="status" aria-live="polite"></span>
+          </div>
+        </section>
+      </aside>
     </div>
   </section>
 </main>
+
+<!-- 独立输出窗口（?output=1）的浮动工具条：默认透明，鼠标移到上缘才显现，
+     采集时不会把"全屏/关闭"按钮录进去；平时整窗只有直播画面。 -->
+<div id="output-bar" hidden>
+  <span id="output-title">直播输出</span>
+  <span id="output-state" class="muted"></span>
+  <button id="output-fullscreen" type="button">⛶ 全屏</button>
+  <button id="output-close" type="button">关闭</button>
+</div>
 </body>
 </html>

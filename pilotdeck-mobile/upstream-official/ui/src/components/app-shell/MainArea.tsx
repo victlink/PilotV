@@ -17,6 +17,7 @@ import { isGeneralProject } from './appShellSelection';
 import { REVIEW_CLOSE_EVENT } from '../chat-review/reviewEvents';
 import ApprovalSessionPanel from '../approval-session/ApprovalSessionPanel';
 import MultiWindowArea from './MultiWindowArea';
+import VoiceRoomFrame, { type VoiceRoomPaneView } from './VoiceRoomFrame';
 import { isWindowView, shouldOpenArtifacts, syncEmbeddedPaneView } from './embedMode';
 import { readState, writeState, WINDOW_LAYOUTS, type WindowLayout } from './multiWindow';
 
@@ -102,6 +103,19 @@ type MainAreaProps = MainContentProps & {
   onNavigateToSession?: (sessionId: string) => void;
   /** 多窗口窗格里的 iframe：隐藏侧栏开关和会递归打开的入口。 */
   isEmbedded?: boolean;
+  /**
+   * 一次性「请落在某个栏目」的请求。
+   * 语音室 FAB 点「成果/对话」时由 MainArea 顶层塞进来，MainAreaContent 消费
+   * 一次就清空。刻意不用 history.replaceState(?view=artifacts) 去骗
+   * shouldOpenArtifacts()：那会把一次 UI 动作写进 URL，刷新/分享后行为漂移。
+   */
+  paneRequest?: { view: 'chat' | 'files' | 'artifacts' };
+  /** 请求被消费后的回调（顶层据此清空状态，避免重复生效）。 */
+  onPaneRequestConsumed?: () => void;
+  /** 语音室选中的房间（左侧栏决定，iframe 的 src 用它）。 */
+  voiceRoomId?: string | null;
+  /** 右键「房间设置」的触发计数：递增一次 = 让 iframe 打开一次设置抽屉。 */
+  voiceRoomSettingsNonce?: number;
 };
 const PAGE_TABS_STORAGE_KEY = 'pilotdeck:pageTabsOpen';
 function readPageTabsOpen(isEmbedded: boolean) {
@@ -117,7 +131,16 @@ function MainAreaContent(props: MainAreaProps) {
   const { selectedProject, selectedSession, activeTab, setActiveTab, isSidebarCollapsed, onOpenSidebar, onStartNewSession, isEmbedded = false } = props;
   const [alwaysOnSubTab, setAlwaysOnSubTab] = useState<AlwaysOnSubTab>('dashboard');
   // 多窗口窗格可以用 ?view=artifacts 直接落在成果台上。
-  const [showArtifacts, setShowArtifacts] = useState(() => shouldOpenArtifacts());
+  const [showArtifacts, setShowArtifacts] = useState(
+    () => shouldOpenArtifacts() || props.paneRequest?.view === 'artifacts');
+  // 语音室 FAB 递进来的"请落在某个栏目"请求：消费一次就清空。
+  // files 走顶层的 setActiveTab('files')，这里只需要处理 chat/artifacts。
+  useEffect(() => {
+    if (!props.paneRequest) return;
+    if (props.paneRequest.view === 'artifacts') setShowArtifacts(true);
+    if (props.paneRequest.view === 'chat') setShowArtifacts(false);
+    props.onPaneRequestConsumed?.();
+  }, [props.paneRequest, props.onPaneRequestConsumed]);
   const [pageTabsOpen, setPageTabsOpen] = useState(() => readPageTabsOpen(isEmbedded));
   // 「多窗口」不再是顶栏按钮：它挂在右侧悬浮抽屉「成果」下面，点开是一个
   // 布局菜单。这里只存弹出层相对视口的位置，避免被抽屉的 overflow 裁掉。
@@ -360,6 +383,11 @@ function MainAreaContent(props: MainAreaProps) {
                     onClick={() => { setShowArtifacts(false); setActiveTab(FILES_TAB.id); leaveReviewPanel(); }} className={!showArtifacts && displayActiveTab === FILES_TAB.id ? 'active' : ''}><span>文件</span></button>
                 ) : null}
                 <button type="button" aria-pressed={showArtifacts} data-pane-state={showArtifacts ? 'on' : 'off'} onClick={() => { leaveReviewPanel(); setShowArtifacts(true); }} className={showArtifacts ? 'active' : ''}><span>成果</span></button>
+                {/* 语音室：与对话/文件/成果/窗口并列的页面切换页签，内嵌 /rooms */}
+                <button type="button" aria-pressed={!showArtifacts && displayActiveTab === 'voice-room'}
+                  data-pane-state={!showArtifacts && displayActiveTab === 'voice-room' ? 'on' : 'off'}
+                  onClick={() => { setShowArtifacts(false); setActiveTab('voice-room'); leaveReviewPanel(); }}
+                  className={!showArtifacts && displayActiveTab === 'voice-room' ? 'active' : ''}><span>{t('sidebar:explore.voiceRoom', { defaultValue: '语音室' })}</span></button>
                 {!isEmbedded ? (
                   <button type="button" ref={multiWindowButtonRef} aria-haspopup="menu" aria-expanded={Boolean(multiWindowMenu)}
                     aria-label={t('sidebar:explore.multiWindow', { defaultValue: '窗口' }) as string}
@@ -399,6 +427,19 @@ function MainAreaContent(props: MainAreaProps) {
 }
 
 export default function MainArea(props: MainAreaProps) {
+  // hooks 必须在所有提前 return 之前调用，且顺序恒定。
+  const [paneRequest, setPaneRequest] = useState<MainAreaProps['paneRequest']>();
+
+  // 语音室 FAB → 别的栏目。窗口是整页替换，直接切页签；文件/对话/成果回主内容区。
+  const goPane = useCallback((view: VoiceRoomPaneView) => {
+    if (view === 'windows') {
+      props.setActiveTab('windows');
+      return;
+    }
+    setPaneRequest({ view });
+    props.setActiveTab(view === 'files' ? 'files' : 'chat');
+  }, [props.setActiveTab]);
+
   if (props.activeTab === 'windows') return <MultiWindowArea
     projects={props.projects}
     selectedProject={props.selectedProject}
@@ -410,5 +451,20 @@ export default function MainArea(props: MainAreaProps) {
   />;
   if (props.activeTab === 'cron') return <ScheduledTasksArea isSidebarCollapsed={props.isSidebarCollapsed} onOpenSidebar={props.onOpenSidebar} />;
   if (props.activeTab === 'skills') return <SkillsArea onSkillsProjectChange={props.onSkillsProjectChange} onUseSkill={props.onUseSkill} isSidebarCollapsed={props.isSidebarCollapsed} onOpenSidebar={props.onOpenSidebar} selectedProject={props.selectedProject} projects={props.projects} />;
-  return <ChatHistorySearchControllerProvider><MainAreaContent {...props} /></ChatHistorySearchControllerProvider>;
+  // 语音聊天室：复用规范路由 /rooms 页面，以 iframe 形式内嵌在主区，
+  // FAB 浮在 iframe 之外负责"出得去"。房间由左侧栏选择后从 props 传进来。
+  if (props.activeTab === 'voice-room') return (
+    <VoiceRoomFrame
+      onNavigate={goPane}
+      roomId={props.voiceRoomId ?? null}
+      settingsNonce={props.voiceRoomSettingsNonce ?? 0}
+    />
+  );
+  return <ChatHistorySearchControllerProvider>
+    <MainAreaContent
+      {...props}
+      paneRequest={paneRequest}
+      onPaneRequestConsumed={() => setPaneRequest(undefined)}
+    />
+  </ChatHistorySearchControllerProvider>;
 }
