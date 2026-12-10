@@ -419,6 +419,9 @@ function renderLiveRail() {
     if (speechActiveId === m.member_id) tile.classList.add('is-active');
 
     // 主按钮 = 点名发言。类名沿用 .tile-pin（旧 CSS/校验仍引用它）。
+    // 图标上只留三样东西：圆形头像、右上角名字、叠在头像上的状态短词。
+    // 「主位 / 本轮已发言 / 禁言按钮」都撤掉了 —— 那些是控制信息，不该印在画面上；
+    // 禁言改到右侧成员列表里操作，主位这个概念也不再需要（画面已经是一个画布）。
     const pin = el('button', 'tile-pin');
     pin.type = 'button';
     pin.title = outputMode
@@ -426,43 +429,14 @@ function renderLiveRail() {
       : `点名 @${m.display_name} 发言（连点多个头像按点击顺序依次发言）`;
     const av = el('span', 'tile-avatar', avatarInitials(m.display_name));
     av.style.background = avatarColor(m.member_id);
-    av.appendChild(el('span', 'tile-dot'));
     pin.appendChild(av);
+    pin.appendChild(el('span', 'tile-state', statusWord(st.key)));
     pin.appendChild(el('span', 'tile-name', m.display_name));
-    pin.appendChild(el('span', 'tile-status', st.label));
     const qi = speechQueue.findIndex((q) => q.memberId === m.member_id);
     if (qi >= 0) pin.appendChild(el('span', 'tile-queue-no', `#${qi + 1}`));
     pin.onclick = () => requestSpeech(m);
     tile.appendChild(pin);
 
-    const actions = el('div', 'tile-actions');
-    if (!m.is_host) {
-      const mute = el('button', 'tile-mute', m.muted ? '解除' : '禁言');
-      mute.type = 'button';
-      mute.setAttribute('aria-pressed', m.muted ? 'true' : 'false');
-      mute.title = m.muted
-        ? `解除 @${m.display_name} 的禁言（解除后他会读到禁言期间的未读内容）`
-        : `禁言 @${m.display_name}：他不再读取房间内容`;
-      mute.onclick = (event) => {
-        // 图标块整体可点（点名）：禁言绝不能顺手把人点起来发言。
-        event.stopPropagation();
-        if (outputMode) return;
-        setMemberMuted(m, !m.muted).catch(showError);
-      };
-      actions.appendChild(mute);
-    }
-    const focus = el('button', 'tile-focus', '⤢ 主位');
-    focus.type = 'button';
-    focus.title = m.member_id === mainId
-      ? '把主视频位复位到主持人'
-      : `把 @${m.display_name} 切到主视频位`;
-    focus.onclick = (event) => {
-      event.stopPropagation();
-      if (outputMode) return;
-      setMainPin(m.member_id);
-    };
-    actions.appendChild(focus);
-    tile.appendChild(actions);
     // 单个图标的抓手：拖它把图标放到画布任意位置，拉右下角改大小。
     // 只在图标真的脱离图标栏（.stage-icons 里）时显示，见 rooms.css。
     const grip = el('span', 'layer-grip', '✥');
@@ -1534,9 +1508,9 @@ async function setVoiceEnabled(on) {
   if (btn) btn.setAttribute('aria-pressed', String(next));
   syncStageMenuChecks();
   if (!next) {
-    document.querySelectorAll('#messages audio').forEach((a) => {
-      try { a.pause(); } catch (e) { /* 忽略 */ }
-    });
+    // 关掉语音 = 立刻闭嘴，并把还没播的排队一起丢掉（不留一串"等会儿还会响"）
+    voiceQueue = [];
+    stopVoice();
   }
   if (!room) { await loadTranscript(); return; }
   try {
@@ -1641,6 +1615,108 @@ let editingMemberId = null;
 // 被主持人打断的成员：本轮不再自动播它的音频（"本轮"边界 = 换人发言）。
 // 服务端已合成的音频文件保留，只是不自动播 —— 用户还能手动点播放器。
 const suppressedAutoplay = new Set();
+
+/* ---- 语音播放：全页面只有一个播放器，按发言顺序逐条播 ----
+ * 旧实现是"每条消息各带一个 <audio> 并各自自动播放"，两个后果都很难受：
+ *   1) 转录每刷新一次（loadTranscript 重建 DOM）就把所有音频从头再播一遍
+ *      → 同一句被反复念，听起来像"循环阅读"；
+ *   2) 几条 agent 语音几乎同时到达 → 多个声音叠在一起，彻底乱套。
+ * 现在只有一个 <audio>：按 seq 排队、一条播完才播下一条、每个 seq 只播一次；
+ * 进房间时的历史消息一律不自动补播（那是"回放"，不是"发言"）。 */
+const voiceDone = new Set();   // 已播/已放弃的 seq：同一条永不重播
+let voiceAudio = null;         // 唯一的播放器
+let voiceQueue = [];           // [{ seq, mid, url }]
+let voicePlaying = null;       // 正在播的那一条
+let voiceBaseline = 0;         // 进房间时的最大 seq：<= 它的一律不自动播
+let voicePriming = false;      // 首次拉转录（历史）阶段：只记基线，不排队
+
+function ensureVoiceAudio() {
+  if (voiceAudio) return voiceAudio;
+  voiceAudio = document.createElement('audio');
+  voiceAudio.preload = 'auto';
+  voiceAudio.id = 'room-voice';
+  document.body.appendChild(voiceAudio);
+  voiceAudio.addEventListener('ended', () => { voicePlaying = null; pumpVoice(); });
+  voiceAudio.addEventListener('error', () => {
+    // 文件坏了/被删了：跳过这条，别把队列堵死（也绝不重试 —— 重试就是"循环念"）
+    voicePlaying = null;
+    pumpVoice();
+  });
+  return voiceAudio;
+}
+
+function voicePlayable() {
+  // 输出窗口是给 OBS 采的：声音由控制页放，两个窗口都放就会叠音。
+  return voiceEnabled && autoplayAgent && !outputMode;
+}
+
+function pumpVoice() {
+  if (voicePlaying) return;
+  if (!voicePlayable()) { voiceQueue = []; return; }
+  const item = voiceQueue.shift();
+  if (!item) return;
+  const a = ensureVoiceAudio();
+  voicePlaying = item;
+  voiceDone.add(item.seq);
+  try { a.src = item.url; } catch (e) { voicePlaying = null; return; }
+  a.play().catch(() => {
+    // 浏览器 autoplay 策略可能拦（页面还没有用户手势）：跳过，不排队重试。
+    voicePlaying = null;
+    pumpVoice();
+  });
+}
+
+/** 把一条消息排进语音队列：同一条只排一次，历史消息不排。 */
+function enqueueVoice(m) {
+  if (!m || !m.audio_path || !voicePlayable()) return;
+  const seq = Number(m.seq);
+  if (!Number.isFinite(seq) || seq <= voiceBaseline) return;
+  if (voiceDone.has(seq)) return;
+  if (voicePlaying && voicePlaying.seq === seq) return;
+  if (voiceQueue.some((q) => q.seq === seq)) return;
+  if (m.member_id && suppressedAutoplay.has(m.member_id)) return;
+  voiceQueue.push({ seq, mid: m.member_id || '', url: m.audio_path });
+  // 严格按发言顺序：重连补拉时后到的消息可能 seq 更小，插到正确的位置。
+  voiceQueue.sort((a, b) => a.seq - b.seq);
+  pumpVoice();
+}
+
+/** 转录刷新后对账：首次只记基线（历史不补播），之后把新消息排进队列。 */
+function syncVoiceQueue(all) {
+  const list = Array.isArray(all) ? all : [];
+  const maxSeq = list.reduce((mx, m) => Math.max(mx, Number(m.seq) || 0), 0);
+  if (voicePriming) {
+    voiceBaseline = maxSeq;
+    voicePriming = false;
+    return;
+  }
+  for (const m of list) enqueueVoice(m);
+}
+
+/** 停掉某个成员正在播的语音（主持人插话 / 被打断）。mid 为空 = 全停。
+ *  全停时连队列一起清：否则"停"完会立刻把下一条念出来，等于没停。 */
+function stopVoice(mid) {
+  if (mid) voiceQueue = voiceQueue.filter((q) => q.mid !== mid);
+  else voiceQueue = [];
+  if (voicePlaying && (!mid || voicePlaying.mid === mid)) {
+    if (voiceAudio) {
+      try { voiceAudio.pause(); voiceAudio.currentTime = 0; } catch (e) { /* 忽略 */ }
+    }
+    voicePlaying = null;
+  }
+  pumpVoice();
+}
+
+/** 换房间：清空队列、重置基线（这一间的历史一条都不补播）。 */
+function resetVoice() {
+  voiceQueue = [];
+  voicePlaying = null;
+  voiceDone.clear();
+  voicePriming = true;
+  if (voiceAudio) {
+    try { voiceAudio.pause(); voiceAudio.removeAttribute('src'); } catch (e) { /* 忽略 */ }
+  }
+}
 
 /* ---- 点名发言队列（点头像 = 点名）----
  * 对话框里不再列"可寻址"清单：主屏幕上任意一个 agent 头像点一下就是要求他
@@ -1888,6 +1964,16 @@ document.addEventListener('keydown', (ev) => {
 /** 该成员最近一次投递记录（deliveries 已按时间倒序）。 */
 function recentDelivery(mid) {
   return (recentDeliveries || []).find((d) => d.member_id === mid) || null;
+}
+
+/** 图标上只印三个词：发言中 / 等候发言 / 禁言。
+ *  其余状态（已跳过、被跳过、监听中…）不占文字 —— 环色已经说明"他现在不在说"，
+ *  再堆一行小字只会把头像挤小、把画面弄脏。 */
+function statusWord(key) {
+  if (key === 'speaking') return '发言中';
+  if (key === 'waiting') return '等候发言';
+  if (key === 'muted') return '禁言';
+  return '';
 }
 
 /** 成员在语音室里的状态：已禁言 / 发言中 / 被打断 / 已跳过 / 监听中 / 本轮已发言 / 等待点名。
@@ -2389,6 +2475,7 @@ async function loadTranscript() {
     for (const m of all) box.appendChild(renderMessage(m));
     if (nearBottom) box.scrollTop = box.scrollHeight;
     renderCaption(all);
+    syncVoiceQueue(all);
   } finally {
     refreshing = false;
     if (refreshQueued) {
@@ -2492,13 +2579,9 @@ function renderMessage(m) {
   renderText(body, m.text);
   article.appendChild(body);
 
-  // 语音消息：有音频就播出来。
-  // 刻意**不**自动播放所有消息 —— 房间里同时来好几条时会自动打架，
-  // 只给「有音频文件」的消息自动播放，且受语音开关控制。
-  // 语音关掉（文字聊天室）时连播放器都不渲染：那是另一套形态。
-  if (m.audio_path && voiceEnabled) {
-    article.appendChild(renderAudio(m));
-  }
+  // 语音不在消息里播：统一交给串行播放队列（见 enqueueVoice）。
+  // 以前每条消息挂一个 <audio> 并各自自动播，转录一刷新就整批重播，
+  // 多个 agent 同时出声时更是直接叠在一起 —— 那正是"循环念 + 多声叠音"的来源。
 
   const status = el('small', 'delivery');
   const list = m.deliveries || [];
@@ -2511,32 +2594,6 @@ function renderMessage(m) {
   }
   article.appendChild(status);
   return article;
-}
-
-/** 给一条带音频的消息渲染播放器。 */
-function renderAudio(m) {
-  const wrap = el('div', 'audio-row');
-  const audio = el('audio');
-  audio.controls = true;
-  audio.preload = 'metadata';
-  // audio_path 存的是站内 URL（/api/artifacts/voice/audio/xxx.mp3），
-  // 直接当 src 用。不用 innerHTML，避免音频 URL 里的引号搞坏结构。
-  audio.src = m.audio_path;
-  wrap.appendChild(audio);
-  const who = el('span', 'muted');
-  who.textContent = `${m.audio_engine || '默认引擎'}${m.audio_voice ? ' · ' + m.audio_voice : ''}`;
-  wrap.appendChild(who);
-  // agent 发言自动播放（可关）。只在「这条是 agent 写的」时自动播，
-  // 主持人自己的语音没必要自动放一遍。被主持人打断的成员本轮不再自动播。
-  if (voiceEnabled && autoplayAgent && m.source === 'agent' && !suppressedAutoplay.has(m.member_id)) {
-    audio.addEventListener('loadedmetadata', () => {
-      audio.play().catch(() => {
-        // 浏览器 autoplay 策略可能拦（没有用户手势时）。
-        // 拦了就静默：播放器还在，用户点一下就能听，不必弹错误。
-      });
-    }, { once: true });
-  }
-  return wrap;
 }
 
 async function select(id) {
@@ -2565,6 +2622,8 @@ async function select(id) {
   pinnedMemberId = loadPin(id);
   renderMembers();
   renderSpeakOrder();
+  // 语音队列同样按房间隔离：上一间没播完的直接丢掉，新房间历史不补播。
+  resetVoice();
   // 队列按房间隔离：切房间清掉上一间没说完的排队；输出窗口读控制页同步的状态。
   if (!outputMode) {
     speechQueue = [];
@@ -2589,19 +2648,10 @@ async function select(id) {
   connectStream(id);
 }
 
-/** 停掉某个成员正在播的音频（打断时用）。
- *  音频元素在消息文章里，靠 data-member-id 定位；服务端合成的文件不删，
- *  用户仍可手动点播放。
- */
+/** 停掉某个成员正在播的语音（打断时用）。
+ *  服务端合成的文件不删：他接着说的时候会合成新的，旧的留着可查。 */
 function stopMemberAudio(mid) {
-  if (!mid) return;
-  const esc = (window.CSS && CSS.escape) ? CSS.escape(String(mid))
-    : String(mid).replace(/["\\]/g, '');
-  const nodes = document.querySelectorAll(
-    `#messages article[data-member-id="${esc}"] audio`);
-  nodes.forEach((a) => {
-    try { a.pause(); a.currentTime = 0; } catch (e) { /* 忽略 */ }
-  });
+  stopVoice(mid);
 }
 
 /** room.speak 事件：先处理「打断/换人」的播放语义，再刷新数据。 */
@@ -2639,12 +2689,22 @@ function connectStream(id) {
     clearMirrorDraft();
     onSpeakEvent(event);
   });
-  for (const name of ['room.message', 'room.delivery']) {
-    stream.addEventListener(name, () => {
-      clearMirrorDraft();
-      refreshRoom().catch(showError);
-    });
-  }
+  stream.addEventListener('room.message', (event) => {
+    clearMirrorDraft();
+    // 主持人一开口就让正在播的 agent 语音让路：后端也会打断（room.speak
+    // interrupted），但那条事件要绕一圈；这里先静音，观众不会听到"两个人同时说"。
+    let payload = null;
+    try { payload = JSON.parse((event && event.data) || '{}'); } catch (e) { payload = null; }
+    const m = payload && payload.message;
+    if (m && voicePlaying && (m.source || '') !== 'agent' && (m.role || '') !== 'bot') {
+      stopVoice();
+    }
+    refreshRoom().catch(showError);
+  });
+  stream.addEventListener('room.delivery', () => {
+    clearMirrorDraft();
+    refreshRoom().catch(showError);
+  });
 }
 
 async function removeMember(m) {

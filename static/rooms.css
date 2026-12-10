@@ -710,41 +710,124 @@ html.orient-landscape #stage {
   padding: 2px;
   overflow: auto;
 }
-/* 图标块压在摄像头画面上：给一层毛玻璃 + 阴影，深色/亮色画面都读得清。
-   尺寸也收紧一档 —— 竖屏右侧那列要能放下 3–4 个人而不滚动。 */
+/* ---- 舞台上的发言人图标 = 圆形头像 + 右上角名字 + 头像上的状态短词 ----
+   为什么简化成这样：四个 agent 同时印在画面上时，原来那张"卡片"里的
+   名字/状态长句/禁言按钮/主位按钮会互相挤，观众第一眼想知道的只有两件事：
+   这是谁、他现在是不是在说话。所以——
+     · 圆形头像：人群识别靠它，越大越认得出；
+     · 右上角名字：不占头像面积，胶囊底压在画面上，亮/暗背景都读得清；
+     · 状态不再占一行字：环色 + 头像下沿一个短词（发言中/等候/禁言）。
+       绿=正在发言、黄=等候发言、红=禁言（用户指定的语义，别改成品牌色）。
+   「主位 / 本轮已发言 / 禁言按钮」全部去掉：那些是控制信息，不属于播出画面。
+   禁言仍可在右侧成员列表里操作。 */
 #stage .live-tile {
-  background: color-mix(in srgb, var(--panel) 86%, transparent);
-  backdrop-filter: blur(6px);
-  box-shadow: 0 4px 16px rgb(0 0 0 / 28%);
-  padding: 6px 4px 5px;
-  gap: 3px;
+  --ring: color-mix(in srgb, #fff 40%, transparent);
+  position: relative;
+  display: block;
+  width: 84px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  /* 头像字号、状态字都按"图标自身宽度"缩放（cqw），拖大拖小一致 */
+  container-type: inline-size;
+  overflow: visible;
 }
-#stage .live-tile .tile-avatar { width: 40px; height: 40px; font-size: 16px; }
-#stage .live-tile .tile-name { font-size: 11.5px; }
-#stage .live-tile .tile-status { font-size: 10px; line-height: 1.35; }
-#stage .live-tile .tile-name { max-width: 100%; }
-#stage .live-tile .tile-status { max-width: 100%; white-space: normal; }
-/* 图标栏里的名字只占"头像右边那一小条"（竖屏实测只有 20–30px）：允许换行就会
-   被拆成一字一行、第二行还会被卡片裁掉。统一单行 + 省略号，完整名字看点名提示。 */
-#stage-roster-list .live-tile .tile-name {
+#stage .live-tile[data-status="speaking"] { --ring: #2ee06f; }
+#stage .live-tile[data-status="waiting"] { --ring: #f2c230; }
+#stage .live-tile[data-status="muted"] { --ring: #ff4d4f; }
+#stage .live-tile .tile-pin {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+#stage .live-tile .tile-avatar {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  border: 3px solid var(--ring);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 38%);
+  font-size: max(15px, 26cqw);
+  transition: border-color .2s ease, box-shadow .2s ease;
+}
+/* 正在发言：环上加一圈呼吸光，远看也能一眼扫到"谁在说"。 */
+#stage .live-tile[data-status="speaking"] .tile-avatar {
+  box-shadow: 0 0 0 4px color-mix(in srgb, #2ee06f 32%, transparent),
+              0 6px 18px rgb(0 0 0 / 38%);
+  animation: ring-pulse 1.6s ease-in-out infinite;
+}
+@keyframes ring-pulse {
+  0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, #2ee06f 26%, transparent),
+                         0 6px 18px rgb(0 0 0 / 38%); }
+  50%      { box-shadow: 0 0 0 9px color-mix(in srgb, #2ee06f 6%, transparent),
+                         0 6px 18px rgb(0 0 0 / 38%); }
+}
+/* 旧卡片右下角那个状态点没有位置了：环色已经表达同一件事。 */
+#stage .live-tile .tile-dot { display: none; }
+
+/* 右上角名字（贴在头像外侧，允许溢出到画面上） */
+#stage .live-tile .tile-name {
+  position: absolute;
+  top: -7px;
+  right: -8px;
+  z-index: 2;
+  /* 宽度不超出头像本身：横屏一行时，宽胶囊会压到隔壁那个头像上 */
+  max-width: 100%;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: max(10px, 9cqw);
+  line-height: 1.55;
+  color: #fff;
+  background: rgb(0 0 0 / 66%);
+  border: 1px solid rgb(255 255 255 / 24%);
+  text-shadow: 0 1px 2px rgb(0 0 0 / 60%);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  pointer-events: none;
 }
-/* 卡片里已经有「↗ 主位」按钮了，名字后面那截「· 主位」在窄列里纯属碍事
-   （竖屏名字列只有 30px 出头，"主持人 · 主位" 会被截成"主持…"）。 */
+/* 名字后面那截「· 主位」不再需要：主位这个概念从画面上撤掉了 */
 #stage-roster-list .live-tile.is-main .tile-name::after { content: none; }
+
+/* 叠在头像上的状态短词 */
+#stage .live-tile .tile-state {
+  position: absolute;
+  left: 50%;
+  bottom: 6%;
+  transform: translateX(-50%);
+  z-index: 2;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: max(9px, 9cqw);
+  line-height: 1.7;
+  color: #fff;
+  background: rgb(0 0 0 / 60%);
+  white-space: nowrap;
+  pointer-events: none;
+}
+#stage .live-tile .tile-state:empty { display: none; }
+#stage .live-tile[data-status="speaking"] .tile-state { background: rgb(12 110 55 / 90%); }
+#stage .live-tile[data-status="waiting"] .tile-state { background: rgb(140 104 10 / 90%); }
+#stage .live-tile[data-status="muted"] .tile-state { background: rgb(150 24 26 / 90%); }
+
+#stage .live-tile .tile-queue-no {
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  z-index: 2;
+}
 /* 图标还在图标栏里时不需要它自己的抓手（那是"拖出图标栏"之后才用的），
    否则每个图标左上角都顶着一个 ✥，既挡头像又容易误拖。 */
 #stage-roster-list .live-tile .layer-grip,
 #stage-roster-list .live-tile .layer-resize { display: none !important; }
-#stage .live-tile .tile-actions { flex-wrap: wrap; gap: 3px; }
-#stage .live-tile .tile-mute,
-#stage .live-tile .tile-focus {
-  white-space: nowrap;
-  font-size: 10px;
-  padding: 0 5px;
-}
+
 .live-rail-empty {
   align-self: center;
   margin: 0;
@@ -924,74 +1007,33 @@ html.orient-portrait #stage .live-rail-list {
   flex-direction: column;
   overflow-x: hidden;
   overflow-y: auto;
+  align-items: center;
+  gap: 14px;
+  /* 名字胶囊是贴在圆环外侧的（右上角、探出 8px）：列内必须留出这点余量，
+     否则滚动容器会把探出去的那半截名字裁掉（实测右边缘的"啊啊""22"被切）。 */
+  padding: 18px 10px 6px;
 }
-/* 竖屏右侧是一列窄条（约画布 1/4 宽）：图标块改成"横排一行"（头像在左、
-   名字/状态在右、按钮压一行），否则三块竖卡片在列里放不下、还要滚动。 */
+/* 竖屏那一列有多宽，圆头像就多大：整列铺满，比固定 px 更适应缩放 */
 html.orient-portrait #stage-roster-list .live-tile {
-  width: 100%;
-  grid-template-rows: auto auto;
-  justify-items: stretch;
-  /* 左右各留 4px：竖屏名字列一共才 40px 出头，5px 时"主持人"会差 1px 被切成"主持…" */
-  padding: 5px 4px 4px;
+  /* 84px 是"四个人不滚动"的上限（列高 ≈ 画布 70%），再大就得滚动看第五个人 */
+  width: min(100%, 84px);
 }
-html.orient-portrait #stage-roster-list .tile-pin {
-  grid-template-columns: auto minmax(0, 1fr);
-  /* 头像在左、名字在右上、状态横跨整行压在下沿 —— 状态是长句，
-     挤在头像右边会被拆成一字一行。 */
-  grid-template-areas: "avatar name" "status status";
-  column-gap: 6px;
-  row-gap: 2px;
-  justify-items: start;
-  text-align: left;
-}
-html.orient-portrait #stage-roster-list .tile-status {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  width: 100%;
-}
-html.orient-portrait #stage-roster-list .tile-avatar { grid-area: avatar; }
-html.orient-portrait #stage-roster-list .tile-name { grid-area: name; }
-html.orient-portrait #stage-roster-list .tile-status { grid-area: status; }
-html.orient-portrait #stage-roster-list .tile-queue-no {
-  position: absolute;
-  top: 2px;
-  right: 3px;
-}
-html.orient-portrait #stage-roster-list .live-tile { position: relative; }
 
 /* ---- 横屏：图标在画布顶部一行，自左向右 ---- */
 html.orient-landscape #stage .live-rail-list {
   flex-direction: row;
+  align-items: center;
   overflow-x: auto;
   overflow-y: hidden;
+  gap: 14px;
+  /* 右边留 14px：最后一个人的名字胶囊会探出头，不留就被滚动容器裁掉 */
+  padding: 26px 14px 4px 62px;
 }
-/* 横屏顶部是一行矮条：图标块也改成"头像在左、名字/状态在右"的横排，
-   竖卡片在这个高度里放不下（会被裁成只剩头像）。 */
+/* 顶部这一行的高度决定圆头像的大小：固定 76px，一行放 6 个人也不挤。
+   名字胶囊按右上角溢出，所以纵向要留出空间（见上面的 padding）。 */
 html.orient-landscape #stage-roster-list .live-tile {
-  width: auto;
-  min-width: 112px;
-  max-width: 200px;
-  grid-template-rows: auto auto;
-  justify-items: stretch;
-  padding: 5px 8px 4px;
-}
-html.orient-landscape #stage-roster-list .tile-pin {
-  grid-template-columns: auto minmax(0, 1fr);
-  grid-template-areas: "avatar name" "status status";
-  column-gap: 7px;
-  row-gap: 1px;
-  justify-items: start;
-  text-align: left;
-}
-html.orient-landscape #stage-roster-list .tile-avatar { grid-area: avatar; }
-html.orient-landscape #stage-roster-list .tile-name { grid-area: name; }
-html.orient-landscape #stage-roster-list .tile-status {
-  grid-area: status;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  width: 100%;
+  width: 76px;
+  min-width: 76px;
 }
 
 /* 横屏 + 矮视口（笔记本 1366×768 的常见情况）：画布再收一档，
@@ -1474,8 +1516,8 @@ html.stage-free #stage .live-rail-list {
 }
 html.stage-free.orient-landscape #stage .live-rail-list {
   /* 横屏图标行占着画布顶部整条，画面层的「主持」徽标正好在左上角 ——
-     左边留出 62px 给它，卡片就不会压上去。 */
-  padding: 26px 4px 4px 62px;
+     左边留出 62px 给它；右边 14px 给最后一个名字胶囊。 */
+  padding: 26px 14px 4px 62px;
 }
 
 /* 图层抓手：只有编辑态出现。✥ 拖整块；✂ 拖取景；角上的斜纹是从那一侧缩放。 */
@@ -1565,57 +1607,25 @@ html.stage-free .stage-layer.is-dragging { cursor: grabbing; }
 #stage .stage-icons .live-tile {
   position: absolute;
   pointer-events: auto;
-  width: 26%;
-  min-width: 64px;
-  border-radius: 12px;
-  padding: 6px 4px 5px;
-  gap: 3px;
-  /* 深色半透明底 + 白字：这枚图标是"压在摄像头画面上"的，浅色面板在亮画面上
-     会糊成一团白（白底白字直接看不见）。深底任何画面下都立得住。 */
-  background: rgb(0 0 0 / 55%);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgb(255 255 255 / 16%);
-  box-shadow: 0 6px 20px rgb(0 0 0 / 38%);
-  color: #fff;
+  /* 默认宽度只是"拖出来那一刻"的落点参考，拖角缩放会写内联 width(%)。
+     新设计（圆形头像）没有卡片底了，所以这里只保留尺寸与交互，外观全部继承。 */
+  width: 20%;
+  min-width: 56px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
   cursor: grab;
   /* 拖着图标划过文字时别把名字选成蓝底（pointerdown 不 preventDefault，
      否则浏览器不会再补 click，点名就点不动了）。 */
   user-select: none;
-  /* 字号/头像按"图标自身宽度"缩放（cqw）：拖角放大时头像和字一起变大。 */
-  container-type: inline-size;
   touch-action: none;
 }
-#stage .stage-icons .live-tile .tile-pin { padding: 0; gap: 2px; }
-/* 字号用 max(px, cqw)：缩到最小时按 px 保底（6px 的字没法看），放大时跟着变大。 */
-#stage .stage-icons .live-tile .tile-avatar {
-  width: 54cqw;
-  height: 54cqw;
-  min-width: 34px;
-  min-height: 34px;
-  font-size: max(15px, 22cqw);
-  box-shadow: 0 2px 10px rgb(0 0 0 / 32%);
-}
-#stage .stage-icons .live-tile .tile-name {
-  max-width: 100%;
-  font-size: max(10px, 9cqw);
-  color: #fff;
-  text-shadow: 0 1px 3px rgb(0 0 0 / 55%);
-}
-#stage .stage-icons .live-tile .tile-status {
-  max-width: 100%;
-  font-size: max(9px, 8cqw);
-  color: rgb(255 255 255 / 82%);
-  text-shadow: 0 1px 3px rgb(0 0 0 / 55%);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+/* 散落图标的名字胶囊比栏里的一档小，缩到 4% 也不至于糊住整个头像 */
+#stage .stage-icons .live-tile .tile-name { font-size: max(9px, 8.5cqw); }
+#stage .stage-icons .live-tile .tile-state { font-size: max(8px, 8cqw); }
 #stage .stage-icons .live-tile .tile-queue-no { font-size: max(9px, 8cqw); padding: 0 2cqw; }
-#stage .stage-icons .live-tile .tile-actions { gap: 2px; }
-#stage .stage-icons .live-tile .tile-mute,
-#stage .stage-icons .live-tile .tile-focus { font-size: max(9px, 7.5cqw); padding: 0 4px; }
 .stage-icons .live-tile .layer-resize {
-  /* 手柄挪到卡片**外面**的右下角：压在卡片里会盖住「↗ 主位」按钮点不到 */
+  /* 手柄放在头像外侧的右下角：压在头像上会挡住点名点击 */
   right: -9px;
   bottom: -9px;
   border-radius: 6px;

@@ -75,6 +75,22 @@ ROOM_SPEAK_TIMEOUT_SEC = int(os.environ.get("PILOTV_ROOM_SPEAK_TIMEOUT_SEC", "24
 # 单个「停」也算：真实口令是「停一下 / 停停 / 先停」，写死"停止"会漏掉最口语的那句。
 _INTERRUPT_RE = re.compile(r"(打断|停|打住|interrupt)", re.IGNORECASE)
 
+# 主持人插话后，被打断的成员隔多久自动接着说下去。
+# 为什么需要它：主持人一开口就让正在说的 agent 静默（见 _handle_rollcall），
+# 但"静默"不等于"这一轮作废" —— 他得等主持人把这句话说完再接着说完。
+# 主持人这条消息落库即代表他说完了（话筒是按下说话、松手才提交），
+# 所以这里只需要一点余量，别让 agent 抢在主持人最后一个字上开口。
+ROOM_RESUME_DELAY_SEC = float(os.environ.get("PILOTV_ROOM_RESUME_DELAY_SEC", "1.5"))
+
+# 「接着说完」的续说指令：要点只有一个 —— 别从头再念一遍。
+# 用户报过"同一句被反复念"，所以这里把"不要重复"写成硬约束。
+_RESUME_HINT = (
+    "[你上一条回复被主持人插话打断了]\n"
+    "你现在被重新叫起来：先简短回应主持人上面插的那句话（如果他在问你），"
+    "然后接着你被打断的地方**继续说下去**。\n"
+    "严禁从头重复你被打断前已经说过的内容，也不要重新介绍一遍自己。"
+)
+
 # 连接节奏。gateway 未必比 console 先起来，所以「连一次就行」的做法不成立：
 # 连不上要退避重试，掉线要重连。数字都做成可配的，测试里可以调快。
 RECONNECT_INITIAL = float(os.environ.get("PILOTV_ROOM_RECONNECT_INITIAL", "1.0"))
@@ -426,6 +442,8 @@ class RoomOrchestrator:
         self._inflight = set()
         # 每个正在 awaiting 的成员配一个超时任务：(room_id, member_id) -> Task
         self._speak_timeout_tasks = {}
+        # 主持人插话后「让被打断的人接着说」的定时任务：room_id -> Task
+        self._resume_tasks = {}
         self.reconnect_initial = (RECONNECT_INITIAL if reconnect_initial is None
                                   else float(reconnect_initial))
         self.reconnect_max = (RECONNECT_MAX if reconnect_max is None
@@ -466,6 +484,13 @@ class RoomOrchestrator:
             except (asyncio.CancelledError, Exception):
                 pass
         self._speak_timeout_tasks.clear()
+        for task in list(self._resume_tasks.values()):
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._resume_tasks.clear()
         for name in ("_conn_task", "_task"):
             task = getattr(self, name)
             if task is None:
@@ -761,28 +786,66 @@ class RoomOrchestrator:
 
         if is_host:
             text = (msg.get("text") or "").strip()
-            # ★ 打断优先于一切：正在有人发言时，主持人的「打断/停」必须生效。
-            #   v1 在这里直接 return（"已有成员在发言：不打断"），等于把主持人的
-            #   刹车键拆了 —— 这是第二轮要修的核心缺口。
-            if _INTERRUPT_RE.search(text):
-                if room.get("speak_state") == "awaiting":
-                    res = await self.speak_interrupt(
-                        rid, reason=f"主持人指令：{text[:40]}")
-                    if not res.get("ok"):
-                        self._log(f"打断失败: {res.get('error')}")
-                    return
+            mentioned = msg.get("mentions") or []
+            wants_next = bool(re.search(r"(下一位|下一个人|下一个|继续|next)",
+                                        text, re.IGNORECASE))
+            said_stop = bool(_INTERRUPT_RE.search(text))
+            interrupted_mid = ""
+            # ★ 主持人**一开口**就打断，不再要求他说「停/打断」。
+            #   用户实测的场景：agent 正在念稿，主持人插一句"等一下"完全没人理；
+            #   多个人一起念起来之后更收不了场。规则改成"谁在主导"：
+            #   只要有人在发言，主持人的任何一句发言都先让当前发言人静默。
+            #   静默之后谁接着说，由下面三选一决定（换人 / 刹车 / 续说）。
+            if room.get("speak_state") == "awaiting":
+                interrupted_mid = room.get("speak_awaiting_member_id") or ""
+                res = await self.speak_interrupt(
+                    rid, reason=(f"主持人插话：{text[:30]}" if text else "主持人插话"))
+                if not res.get("ok") and not res.get("already_finished"):
+                    self._log(f"打断失败: {res.get('error')}")
+                # 打断会改 rooms 行：后面读游标必须用新快照。
+                room = self.store.get_room(rid) or room
+            elif said_stop:
                 # 没人在发言时收到「停」：不静默 —— 记一条 listening，
                 # 让前端能看出"指令收到了、只是没有对象"。
+                self._cancel_resume(rid)
                 self._record_listening(room, msg)
                 return
-            if room.get("speak_state") == "awaiting":
-                # 非打断类指令（点名/下一位）在有人发言时仍然不生效：
-                # 主持人要么先「打断」，要么点「跳过」，不能一边等一边换人。
+
+            # ① 点名了别人 → 换人，被打断的人就此收工（不再续说）。
+            if mentioned:
+                self._cancel_resume(rid)
+            # ② 说了「下一位/继续」→ 推进轮次；如果游标正好还停在刚被打断的人身上，
+            #    那"继续"就是"接着说"，走续说这条路（否则他会拿到一份"总结增量"的
+            #    指令，把已经说过的话重写一遍 —— 正是用户报的"重复念"）。
+            elif wants_next:
+                self._cancel_resume(rid)
+            # ③ 纯刹车（说「停」又没点别人）→ 就此结束，不自动恢复。
+            elif said_stop:
+                self._cancel_resume(rid)
+                if not interrupted_mid:
+                    self._record_listening(room, msg)
                 return
-            if re.search(r"(下一位|下一个人|下一个|继续|next)", text, re.IGNORECASE):
+            # ④ 只是插了一句 → 主持人这句话落库即代表他说完了，
+            #    稍等一点余量，让被打断的人接着说完。
+            elif interrupted_mid:
+                self._schedule_resume(rid, interrupted_mid, msg)
+                self._record_listening(room, msg)
+                return
+            else:
+                self._record_listening(room, msg)
+                return
+
+            if wants_next and not mentioned:
+                order = room.get("speak_order") or []
+                cursor = int(room.get("speak_cursor") or 0)
+                cursor_mid = order[cursor] if 0 <= cursor < len(order) else ""
+                if interrupted_mid and cursor_mid == interrupted_mid:
+                    # 「继续」= 接着说：立刻续说，不再等一轮增量总结。
+                    await self._resume_member(rid, interrupted_mid, msg)
+                    self._record_listening(room, msg)
+                    return
                 await self.speak_next(rid, source="host", trigger_msg=msg)
                 return
-            mentioned = msg.get("mentions") or []
             if mentioned:
                 target = self._member_by_name(room, mentioned[0])
                 # 点名没落到本房成员：不能静默。主持人看不到任何反应会以为
@@ -909,6 +972,8 @@ class RoomOrchestrator:
         round_done 时 manual 不允许推进（要显式 /speak/restart），host 文字允许隐式重开。
         """
         store = self.store
+        # 明确的推进/换人指令一律作废"等会儿接着说"：两件事同时挂着会互相抢发言位。
+        self._cancel_resume(room_id)
         room = store.get_room(room_id)
         if not room:
             return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
@@ -1049,6 +1114,7 @@ class RoomOrchestrator:
     async def speak_skip(self, room_id, reason=""):
         """主持人跳过当前成员：游标前移，不动 last_input_seq。"""
         store = self.store
+        self._cancel_resume(room_id)
         room = store.get_room(room_id)
         if not room:
             return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
@@ -1085,6 +1151,7 @@ class RoomOrchestrator:
         下次被点名时 _incremental_window 自然补齐未读内容。
         """
         store = self.store
+        self._cancel_resume(room_id)
         room = store.get_room(room_id)
         if not room:
             return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
@@ -1192,6 +1259,7 @@ class RoomOrchestrator:
 
     async def speak_restart(self, room_id):
         """主持人显式「再来一轮」：只重置轮次，不自动投递。"""
+        self._cancel_resume(room_id)
         if not self.store.get_room(room_id):
             return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
         return {"ok": True, "room": self.store.reset_speak_round(room_id)}
@@ -1232,7 +1300,8 @@ class RoomOrchestrator:
                        "autoAvailable": bool(router.get("autoAvailable"))},
         }
 
-    async def _deliver(self, room, member, msg, trigger_seq, focus_current=False):
+    async def _deliver(self, room, member, msg, trigger_seq, focus_current=False,
+                       resume=False):
         room_id = room.get("id")
         seq = trigger_seq
         mid = member.get("member_id")
@@ -1277,7 +1346,9 @@ class RoomOrchestrator:
         # 指令里不带此前其他 agent 已回复的内容、也不带该成员自己的历史发言，
         # 避免模型被旧内容带着重复作答。consumed 仍按完整增量窗口推进，
         # 这样这些旧内容成功回写后不会在下一轮又被捞回来。
-        instruction_window = [] if focus_current else window
+        # 续说也一样：不把整段积压内容塞回去（那会让模型从头复述一遍），
+        # 只给上面那条主持人插话 + 一段"接着说完"的硬约束。
+        instruction_window = [] if (focus_current or resume) else window
 
         # rollcall 下先原子占用发言位（并发点名 fail closed）。
         if policy == "rollcall" and not self.store.begin_speak_turn(
@@ -1288,7 +1359,7 @@ class RoomOrchestrator:
             return
 
         text = self._instruction(room, member, msg, instruction_window,
-                                focus_current=focus_current)
+                                focus_current=focus_current, resume=resume)
         override = self._model_override(member)
 
         # gateway 不在线：明确记 failed，不排队、不重放。
@@ -1381,7 +1452,7 @@ class RoomOrchestrator:
     _HISTORY_LIMIT = 6
 
     def _instruction(self, room, member, msg, window=None,
-                     focus_current=False) -> str:
+                     focus_current=False, resume=False) -> str:
         """把房间消息变成给成员的指令：原文保留，来源标清。
 
         window 是 `_incremental_window()` 算出的增量明文行（署名+正文）。
@@ -1432,7 +1503,12 @@ class RoomOrchestrator:
         lines.append(msg.get("text") or "")
         lines.append("")
 
-        if focus_current:
+        if resume:
+            # 被打断后接着说完：这条指令的全部意义就是"别从头再念一遍"。
+            lines.append(_RESUME_HINT)
+            lines.append("回写仍要用 post_room_message（room_id / member_id / author 见下行），"
+                         "kind=text、source=agent、role=bot。")
+        elif focus_current:
             # 点名发言：主持人当前这条输入就是唯一依据。
             lines.append("[本次发言依据：仅主持人当前这条输入]")
             lines.append("请只针对上面这条主持人输入作答，不要引用、复述或总结房间里"
@@ -1575,6 +1651,70 @@ class RoomOrchestrator:
         if task is not None and not task.done():
             task.cancel()
             _consume(task)
+
+    # ------------------------------------------------ 插话后的「接着说」
+
+    def _cancel_resume(self, room_id):
+        """取消"让被打断的人接着说"的定时任务（主持人换了主意 / 点了别人 / 喊停）。"""
+        task = self._resume_tasks.pop(room_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+            _consume(task)
+
+    def _schedule_resume(self, room_id, member_id, msg):
+        """主持人插话后，等他说完再说：延迟 ROOM_RESUME_DELAY_SEC 让被打断者续说。
+
+        为什么用定时器而不是"主持人说完时由前端回调"：主持人可能是话筒、
+        也可能是模型（模型主持人自己也有 TTS），前端无法可靠知道"说完"。
+        他的消息落库本身就是"这句说完了"的信号（话筒按下说话、松手才提交），
+        所以这里只要一小段余量；期间主持人再开口会重排/取消这个任务。
+        """
+        if not member_id:
+            return
+        self._cancel_resume(room_id)
+        task = asyncio.create_task(
+            self._resume_after(room_id, member_id, dict(msg or {})))
+        self._resume_tasks[room_id] = task
+
+        def _forget(done):
+            if self._resume_tasks.get(room_id) is done:
+                self._resume_tasks.pop(room_id, None)
+            _consume(done)
+
+        task.add_done_callback(_forget)
+
+    async def _resume_after(self, room_id, member_id, msg):
+        try:
+            await asyncio.sleep(ROOM_RESUME_DELAY_SEC)
+        except asyncio.CancelledError:
+            return
+        await self._resume_member(room_id, member_id, msg)
+
+    async def _resume_member(self, room_id, member_id, msg):
+        """让被打断的成员接着说完。条件不满足就安静放弃（不报错、不记失败）。
+
+        三道闸门，缺一不可：
+          1) 现在没人在发言（主持人可能又点了别人，或被点的人已经开始）；
+          2) 游标仍停在这个人身上（主持人没换人 / 没推进轮次）；
+          3) 他还在、没被禁言、仍是模型输入。
+        """
+        room = self.store.get_room(room_id)
+        if not room:
+            return
+        if (room.get("respond_policy") or "mentions") != "rollcall":
+            return
+        if room.get("speak_state") == "awaiting":
+            return
+        order = room.get("speak_order") or []
+        cursor = int(room.get("speak_cursor") or 0)
+        if not (0 <= cursor < len(order)) or order[cursor] != member_id:
+            return
+        member = next((m for m in room.get("members", [])
+                       if m.get("member_id") == member_id), None)
+        if not member or _is_muted(member) or _input_mode(member) != "model":
+            return
+        self._log(f"主持人插话后继续：@{member.get('display_name')} 接着说完")
+        await self._deliver(room, member, msg, msg.get("seq") or 0, resume=True)
 
     async def _speak_timeout(self, room_id, mid):
         """超时未回写 → 自动跳过并推进下一位；不动该成员 last_input_seq。"""

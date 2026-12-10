@@ -833,5 +833,123 @@ class InterruptOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("人格设定", text)
 
 
+class HostInterjectionTests(unittest.IsolatedAsyncioTestCase):
+    """主持人插话：一开口就让当前发言人静默，说完再让被打断的人接着说。
+
+    旧行为是"非打断类指令在有人发言时直接丢掉"，等于主持人插话没人理；
+    新行为见 _handle_rollcall 的 ①②③④ 四选一。
+    """
+
+    def setUp(self):
+        self.store = make_store()
+        self.rid, self.host, self.b, self.c = make_room(self.store)
+        self.store.set_speak_order(self.rid, [self.b["member_id"], self.c["member_id"]])
+
+    def tearDown(self):
+        self.store.close()
+
+    def _host_says(self, text):
+        return self.store.post_room_message(
+            self.rid, {"text": text, "author": "小明",
+                       "role": "user", "source": "human"})[0]
+
+    async def _awaiting_b(self, gw):
+        o = make_orch(self.store, gw)
+        first = self._host_says("@阿工程 说说")
+        await o._handle({"room_id": self.rid, "message": first})
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.store.get_room(self.rid)["speak_state"], "awaiting")
+        return o, first
+
+    async def test_plain_interjection_interrupts_without_stop_word(self):
+        """主持人只插一句「等一下」也要让 agent 立刻闭嘴（不再要求刹车词）。"""
+        gw = FakeGateway()
+        o, first = await self._awaiting_b(gw)
+        # agent 正在生成（网关侧 turn 还活着）—— 这才是"需要 abort"的真实状态
+        gw.busy = True
+        interject = self._host_says("等一下，我先说两句")
+        await o._handle({"room_id": self.rid, "message": interject})
+        self.assertEqual(len(gw.aborts), 1, "应调用 abort_turn 掐掉正在飞的 turn")
+        room = self.store.get_room(self.rid)
+        self.assertEqual(room["speak_state"], "idle")
+        self.assertEqual(room["speak_cursor"], 0, "游标要停在他身上，才能接着说完")
+        d = self.store.delivery_state(self.rid, first["seq"], self.b["member_id"])
+        self.assertEqual(d["state"], "interrupted")
+        # 插话后挂起了"接着说"的任务
+        self.assertIn(self.rid, o._resume_tasks)
+
+    async def test_interjection_then_resume_redelivers_same_member(self):
+        """主持人插一句、没点别人 → 落那 1.5s 后被打断的人接着说（带续说指令）。"""
+        gw = FakeGateway()
+        o, _first = await self._awaiting_b(gw)
+        before = len(gw.submits)
+        interject = self._host_says("等一下")
+        with mock.patch.object(orch, "ROOM_RESUME_DELAY_SEC", 0.02):
+            await o._handle({"room_id": self.rid, "message": interject})
+            await asyncio.sleep(0.08)
+        self.assertEqual(len(gw.submits), before + 1, "被打断者要自己接着说")
+        self.assertEqual(gw.submits[-1]["sessionKey"], "sk-b")
+        self.assertIn("接着你被打断的地方", gw.submits[-1]["message"])
+        self.assertEqual(self.store.get_room(self.rid)["speak_state"], "awaiting")
+
+    async def test_interjection_with_mention_switches_and_never_resumes(self):
+        """主持人插话时点了别人 → 换人，被打断者不再自动续说。"""
+        gw = FakeGateway()
+        o, _first = await self._awaiting_b(gw)
+        before = len(gw.submits)
+        interject = self._host_says("@阿评审 你来说")
+        with mock.patch.object(orch, "ROOM_RESUME_DELAY_SEC", 0.02):
+            await o._handle({"room_id": self.rid, "message": interject})
+            await asyncio.sleep(0.08)
+        self.assertEqual(len(gw.submits), before + 1)
+        self.assertEqual(gw.submits[-1]["sessionKey"], "sk-c", "该换阿评审说")
+        self.assertNotIn(self.rid, o._resume_tasks, "点了别人就不能再自动续说")
+
+    async def test_stop_word_does_not_resume(self):
+        """主持人明确喊「停」且没点别人 → 就此结束，不自动恢复。"""
+        gw = FakeGateway()
+        o, _first = await self._awaiting_b(gw)
+        before = len(gw.submits)
+        stop = self._host_says("停一下")
+        with mock.patch.object(orch, "ROOM_RESUME_DELAY_SEC", 0.02):
+            await o._handle({"room_id": self.rid, "message": stop})
+            await asyncio.sleep(0.08)
+        self.assertEqual(len(gw.submits), before, "喊停后不该有人自动接着说")
+        self.assertNotIn(self.rid, o._resume_tasks)
+
+    async def test_resume_cancelled_by_manual_next(self):
+        """挂了"接着说"之后主持人点了「下一位」：续说任务必须被撤掉。"""
+        gw = FakeGateway()
+        o, _first = await self._awaiting_b(gw)
+        with mock.patch.object(orch, "ROOM_RESUME_DELAY_SEC", 5.0):
+            interject = self._host_says("等一下")
+            await o._handle({"room_id": self.rid, "message": interject})
+            self.assertIn(self.rid, o._resume_tasks)
+            await o.speak_next(self.rid, source="manual")
+            self.assertNotIn(self.rid, o._resume_tasks)
+
+    async def test_resume_noop_when_cursor_moved_on(self):
+        """游标已经不在他身上（主持人换人了）：_resume_member 静默放弃。"""
+        gw = FakeGateway()
+        o, _first = await self._awaiting_b(gw)
+        interject = self._host_says("等一下")
+        await o._handle({"room_id": self.rid, "message": interject})
+        before = len(gw.submits)
+        self.store.set_speak_cursor(self.rid, 1)
+        await o._resume_member(self.rid, self.b["member_id"], interject)
+        self.assertEqual(len(gw.submits), before)
+
+    async def test_resume_instruction_forbids_repeating(self):
+        room = self.store.get_room(self.rid)
+        member = next(m for m in room["members"]
+                      if m["member_id"] == self.b["member_id"])
+        text = o_instruction = make_orch(self.store, FakeGateway())._instruction(
+            room, member, {"seq": 9, "author": "小明", "text": "等一下"}, [],
+            resume=True)
+        self.assertIn("接着你被打断的地方", text)
+        self.assertIn("严禁从头重复", text)
+        self.assertNotIn("请只针对上面的本次增量写一段总结", o_instruction)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -270,6 +270,27 @@ def main():
 
     # 安全约定：不得引入 innerHTML / javascript: 链接。
     # 只查真正的代码行 —— 文件头注释里本来就会写「绝不 innerHTML」「javascript: 一律拒绝」。
+    # 第六轮：图标只留"圆头像 + 右上角名字 + 环色/短词状态"；
+    # 语音改成一个播放器串行播（不叠音、不重播）；主持人插话即静音并在说完后续说。
+    check("rooms.js", text["js"], [
+        "function statusWord", "tile-state",
+        "function enqueueVoice", "function pumpVoice", "function syncVoiceQueue",
+        "function stopVoice", "function resetVoice", "voiceBaseline",
+    ])
+    check("rooms.css", text["css"], [
+        "#stage .live-tile .tile-state",
+        '#stage .live-tile[data-status="speaking"]',
+        "#stage .live-tile .tile-name",
+    ])
+    check("orchestrator", orch_text, [
+        "def _schedule_resume", "async def _resume_after", "def _resume_member",
+        "_RESUME_HINT", "resume=True",
+    ])
+    # 回归闸门：逐条消息各挂一个 <audio> 会自动播，多 agent 时必然叠音/循环念
+    if "function renderAudio" in text["js"]:
+        failures.append(
+            "rooms.js: 又出现逐条消息播放器（会导致多 agent 叠音 + 转录刷新即重播）")
+
     code_lines = [line for line in text["js"].splitlines()
                   if not line.lstrip().startswith(("*", "//"))]
     code = "\n".join(code_lines)
