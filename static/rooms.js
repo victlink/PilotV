@@ -336,35 +336,169 @@ function shouldShowMainVideo() {
 }
 
 /** 主位头像占位：首字母大圆 + 名字 + 状态 + 身份徽标。 */
+
+/* ---- 话筒输入 → 「正在发言」提示 ----
+ * 主持人说话时画面上要能看出来，像直播那样：右上角绿点 +「正在发言」+ 电平条，
+ * 同时画面内描一圈绿边。判据是前端 VAD（真有人声进来），不是"录音按钮开着"
+ * —— 开了麦但没人说话不该亮。控制页与独立输出窗口共用同一份状态（postMessage）。
+ */
+let micLiveOn = false;    // 话筒当前有输入
+let micLiveLevel = 0;     // 0–1 电平
+let micLivePushed = 0;    // 上次推给输出窗口的时间（节流）
+
+function applyMicLive(on, level) {
+  const next = !!on;
+  micLiveOn = next;
+  micLiveLevel = next ? Math.max(0, Math.min(1, Number(level) || 0)) : 0;
+  const box = $('live-mic-live');
+  const bar = box ? box.querySelector('b') : null;
+  if (box) box.hidden = !next;
+  if (bar) bar.style.width = Math.round(Math.max(0.08, micLiveLevel) * 100) + '%';
+  document.documentElement.classList.toggle('mic-live', next);
+  // 主位是主持人时状态行跟着改成「正在发言」；主位切到别人时角标照样亮
+  // （话筒在说话与画面里是谁无关），但不去改别人的状态行。
+  const main = mainMember();
+  const st = $('live-main-status');
+  const video = $('stage-video');
+  const image = $('live-main-image');
+  if (st && main) {
+    const showVideo = !!video && !video.hidden;
+    const showImage = !!image && !image.hidden;
+    st.textContent = next && main.is_host
+      ? '正在发言'
+      : mainStatusText(main, showVideo, showImage);
+  }
+}
+
+/** 控制页侧：应用 + 节流推给输出窗口（电平 200ms 一次，开关变化立刻推）。 */
+function setMicLive(on, level) {
+  const changed = !!on !== micLiveOn;
+  applyMicLive(on, level);
+  const t = performance.now();
+  if (changed || t - micLivePushed > 200) {
+    micLivePushed = t;
+    notifyOutput({ micLive: !!on, micLevel: micLiveLevel });
+  }
+}
+
+/* ---- 主持人画面图（没有摄像头时的全屏底图） ----
+ * 存 localStorage：控制页与独立输出窗口同源共享，换房间各存各的一张。
+ * 只存浏览器里压缩过的 JPEG dataURL（最大边 1600），别把原图塞进去 ——
+ * localStorage 只有几 MB，一张手机原图就能把它写满。
+ */
+const HOST_IMAGE_KEY = 'pilotv-host-stage-image-v1';
+
+function readHostImageMap() {
+  try {
+    const obj = JSON.parse(localStorage.getItem(HOST_IMAGE_KEY) || '{}');
+    return (obj && typeof obj === 'object') ? obj : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+/** 当前房间的主持人画面图（没有就是空串）。 */
+function hostStageImage() {
+  return room ? (readHostImageMap()[room] || '') : '';
+}
+
+function setHostStageImage(url) {
+  if (!room) return;
+  const map = readHostImageMap();
+  if (url) map[room] = url; else delete map[room];
+  try {
+    localStorage.setItem(HOST_IMAGE_KEY, JSON.stringify(map));
+  } catch (e) {
+    showError(new Error('浏览器存不下这张图：换一张小一点的（或清掉别的房间的画面图）'));
+    return;
+  }
+  renderLiveMain();
+  renderLiveControls();
+}
+
+/** 把用户选的图片压到最大边 1600 的 JPEG：原始 4K 图直接存会写爆 localStorage。 */
+function readStageImageFile(file) {
+  if (!file || !/^image\//.test(file.type || '')) {
+    return Promise.reject(new Error('请选图片文件（jpg / png / webp）'));
+  }
+  const url = URL.createObjectURL(file);
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const max = 1600;
+        const scale = Math.min(1, max / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+        const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.8));
+      } catch (err) {
+        reject(err);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('这张图打不开')); };
+    img.src = url;
+  });
+}
+
+/** 主位一行状态文字（视频 / 图片 / 都没有三种情况分开说，别让人以为是坏了）。
+ *  主持人不说「监听中（未排入顺序）」这类角色术语 —— 他本来就不在发言顺序里，
+ *  对观众来说这句话只会像故障；这里只说画面来源。 */
+function mainStatusText(main, showVideo, showImage) {
+  if (main.is_host) {
+    if (showVideo) return '摄像头画面';
+    if (showImage) return '自定义画面';
+    return '未开视频 · 可设一张画面图';
+  }
+  const st = memberStatus(main);
+  if (showVideo) return st.label;
+  if (showImage) return st.label + '（自定义画面）';
+  return st.label + '（未开视频）';
+}
+
 function renderLiveMain() {
   const main = mainMember();
   const video = $('stage-video');
+  const image = $('live-main-image');
   const ph = $('live-main-ph');
-  const avatar = $('live-main-avatar');
   const name = $('live-main-name');
   const status = $('live-main-status');
   const badges = $('live-main-badges');
   const pinBtn = $('live-main-pin');
   const box = $('live-main');
   if (badges) badges.replaceChildren();
+  const hostImage = hostStageImage();
   if (!main) {
     if (video) video.hidden = true;
+    if (image) { image.hidden = true; image.removeAttribute('src'); }
     syncVideoWrap();
     if (ph) ph.hidden = false;
-    if (avatar) { avatar.textContent = '?'; avatar.style.background = 'var(--panel-2)'; }
     if (name) name.textContent = '这个房间还没有角色';
     if (status) status.textContent = '在「房间设置 → 添加角色」里加一个主持人';
     if (pinBtn) pinBtn.hidden = true;
+    if (box) delete box.dataset.status;
     return;
   }
   const showVideo = shouldShowMainVideo();
+  // 画面图只属于主持人：pin 到别的成员时不该把主持人的图当别人的脸。
+  const showImage = !showVideo && !!main.is_host && !!hostImage;
   if (video) video.hidden = !showVideo;
   syncVideoWrap();
-  if (ph) ph.hidden = showVideo;
-  if (avatar) {
-    avatar.textContent = avatarInitials(main.display_name);
-    avatar.style.background = avatarColor(main.member_id);
+  if (image) {
+    if (showImage) {
+      if (image.getAttribute('src') !== hostImage) image.src = hostImage;
+      image.hidden = false;
+    } else {
+      image.hidden = true;
+    }
   }
+  if (ph) ph.hidden = showVideo || showImage;
   if (name) {
     name.textContent = main.display_name;
     name.title = main.display_name
@@ -372,12 +506,9 @@ function renderLiveMain() {
       + (main.background ? `\n知识背景：${main.background}` : '');
   }
   if (status) {
-    const st = memberStatus(main);
     // 视频是本机的摄像头/采集卡，跟主位是谁无关；没开就是没开，如实说明。
-    let text = st.label;
-    if (!showVideo) text += '（未开视频）';
-    status.textContent = text;
-    status.dataset.status = st.key;
+    status.textContent = micLiveOn && main.is_host ? '正在发言' : mainStatusText(main, showVideo, showImage);
+    status.dataset.status = memberStatus(main).key;
   }
   if (badges) {
     badges.appendChild(el('span', 'live-badge live-badge-host',
@@ -386,13 +517,18 @@ function renderLiveMain() {
     if (pinnedMemberId) badges.appendChild(el('span', 'live-badge', '已切主位'));
   }
   if (pinBtn) pinBtn.hidden = !pinnedMemberId;
-  if (box) box.dataset.status = memberStatus(main).key;
+  if (box) {
+    box.dataset.status = memberStatus(main).key;
+    if (main.is_host) box.dataset.host = '1'; else delete box.dataset.host;
+  }
 }
 
-/** 图标栏：房间里的**每一个**成员都有一块（头像圆 + 名字 + 状态）。
+/** 图标栏：房间里的**每一个 agent / 话筒成员**有一块（头像圆 + 名字 + 状态）。
+ *  主持人**不在这里**：主持人是画面主体（摄像头 or 自定义画面图），再给一个圆头像
+ *  就是重复，也把"谁在画面里"搅乱。主持人自身的发言状态由画面上的「正在发言」提示和
+ *  主位状态行表达。
  *  主页面和独立输出窗口渲染同一份列表，观众在任何一边都能看到「谁在说、
- *  谁被禁言、谁在等」。点头像 = 点名发言（可连点多个按顺序排队）；
- *  「切主位」降级成小按钮，禁言按钮保持独立，两者都不会顺手触发点名。 */
+ *  谁被禁言、谁在等」。点头像 = 点名发言（可连点多个按顺序排队）。 */
 function renderLiveRail() {
   // 内容渲染进 #stage-roster-list，图层框（#stage-roster）上还要长期挂拖拽/缩放手柄。
   const box = $('stage-roster-list') || $('stage-roster');
@@ -406,9 +542,15 @@ function renderLiveRail() {
     box.appendChild(el('p', 'live-rail-empty muted', '还没有成员：在「房间设置 → 添加角色」里加几个'));
     return;
   }
+  const railMembers = members.filter((m) => !m.is_host);
+  if (!railMembers.length) {
+    box.appendChild(el('p', 'live-rail-empty muted',
+      '主持人已在这块画面上（不占图标）：用「添加角色」再加几位模型或话筒成员'));
+    return;
+  }
   const main = mainMember();
   const mainId = main ? main.member_id : '';
-  for (const m of members) {
+  for (const m of railMembers) {
     const st = memberStatus(m);
     const tile = el('div', 'live-tile');
     tile.dataset.status = st.key;
@@ -501,6 +643,19 @@ function renderLiveControls() {
   applyComposerLocks();
   applyMemberFormLocks();
   renderVoiceSources();
+  // 主持人画面图按钮：只在有主持人、且不在输出窗口时出现；
+  // 已经设过图就变成「换画面图」，并亮出清除键。
+  const imgBtn = $('host-image-btn');
+  const imgClear = $('host-image-clear');
+  const hasImage = !!hostStageImage();
+  if (imgBtn) {
+    imgBtn.hidden = !host || !!outputMode;
+    imgBtn.textContent = hasImage ? '🖼 换画面图' : '🖼 主持人画面';
+    imgBtn.title = hasImage
+      ? '主持人画面正在用自定义图片（开着摄像头时优先显示摄像头）'
+      : '给主持人设一张全屏画面图：没开摄像头时铺满画面（也可以把图片直接拖到画面上）';
+  }
+  if (imgClear) imgClear.hidden = !host || !hasImage || !!outputMode;
 }
 
 /** 人数上限（后端已归一成 1..9，这里再兜一次底）。 */
@@ -1682,6 +1837,8 @@ window.addEventListener('message', (event) => {
       autoplayAgent = data.voice;
       if (!voiceEnabled) { voiceQueue = []; stopVoice(); }
     }
+    // 话筒输入提示：VAD 只在控制页跑，输出窗口靠这条消息点亮「正在发言」。
+    if (typeof data.micLive === 'boolean') applyMicLive(data.micLive, data.micLevel);
     // 舞台布局：三块图层的位置/大小/层号 + 画面取景（控制页拖完立刻推过来）。
     if (data.stageLayout || data.stageFree) syncStageFromStorage();
   }
@@ -1695,6 +1852,8 @@ window.addEventListener('storage', (event) => {
     syncStageFromStorage();
     return;
   }
+  // 主持人画面图：另一个窗口换了图，这边立刻跟着换（输出窗口尤其重要）。
+  if (event.key === HOST_IMAGE_KEY) { renderLiveMain(); return; }
   if (!outputMode) return;
   if (event.key === SPEECH_QUEUE_KEY) { syncSpeechFromStorage(); return; }
   if (event.key === 'pilotv-room-pin' && room) {
@@ -3136,6 +3295,7 @@ function setAsrUi(on) {
 function finishAsr(keepLast) {
   asrRunning = false;
   setAsrUi(false);
+  setMicLive(false, 0);
   if (asrText) renderLiveCaption(asrText, { final: true });
   else if (!keepLast) clearLiveCaption();
 }
@@ -3179,6 +3339,9 @@ function newSpeechRec() {
   rec.maxAlternatives = 1;
   rec.onresult = onSpeechResult;
   rec.onerror = onSpeechError;
+  // 浏览器识别这条路没有 VAD 采样，用它自己的"开口/停口"事件驱动画面提示。
+  rec.onspeechstart = () => setMicLive(true, 0.6);
+  rec.onspeechend = () => setMicLive(false, 0);
   rec.onend = () => {
     if (speechRec === rec) speechRec = null;
     // end 之前可能还有已定稿的尾巴：先并入跨实例累积，再决定要不要续一棒。
@@ -3373,6 +3536,11 @@ function onVadFrame(event) {
   if (!vadSpeaking) vadNoise = vadNoise * 0.95 + rms * 0.05;
   const threshold = Math.max(0.008, vadNoise * 3);
   const loud = rms > threshold;
+
+  // 话筒输入 → 画面提示：onset 还差一帧时就先亮（比 VAD 判定快 128ms，
+  // 观众不会觉得"人都开口了画面还没反应"）；`vadSpeaking` 覆盖整句（含换气停顿）。
+  setMicLive(vadSpeaking || (loud && vadLoud + 1 >= VAD_ONSET_FRAMES),
+    Math.min(1, rms / 0.18));
 
   if (!vadSpeaking) {
     if (loud) {
@@ -3925,6 +4093,54 @@ $('video-device').onchange = () => {
   // 换设备要重开流：getUserMedia 不能在已开的流上切设备。
   if (videoStream) startVideo().catch(showError);
 };
+
+/* ---- 主持人画面图：按钮选图 / 直接把图拖到画面上 ----
+ * 摄像头优先：开着视频时这张图不显示（画面上是实时画面），关掉视频立刻换上它。
+ * 只在控制页绑；输出窗口只显示画面，不接受操作。 */
+async function useHostImageFile(file) {
+  try {
+    const url = await readStageImageFile(file);
+    setHostStageImage(url);
+    setNotice('主持人画面图已更新：开着摄像头时显示摄像头，关掉摄像头就显示这张图。');
+  } catch (err) {
+    showError(err);
+  }
+}
+
+if ($('host-image-btn')) {
+  $('host-image-btn').onclick = () => { const f = $('host-image-file'); if (f) f.click(); };
+}
+if ($('host-image-file')) {
+  $('host-image-file').onchange = (event) => {
+    const f = event.target.files && event.target.files[0];
+    if (f) useHostImageFile(f);
+    event.target.value = '';   // 同一张图再选一次也要触发 change
+  };
+}
+if ($('host-image-clear')) {
+  $('host-image-clear').onclick = () => {
+    setHostStageImage('');
+    setNotice('已清除主持人画面图：现在显示名字占位。');
+  };
+}
+if (!outputMode && $('live-main')) {
+  const mainBox = $('live-main');
+  const hasFiles = (event) => !!(event.dataTransfer
+    && Array.from(event.dataTransfer.types || []).includes('Files'));
+  mainBox.addEventListener('dragover', (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    mainBox.classList.add('is-drop');
+  });
+  mainBox.addEventListener('dragleave', () => mainBox.classList.remove('is-drop'));
+  mainBox.addEventListener('drop', (event) => {
+    mainBox.classList.remove('is-drop');
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    const f = event.dataTransfer.files && event.dataTransfer.files[0];
+    if (f) useHostImageFile(f);
+  });
+}
 
 // 插拔采集卡/摄像头/虚拟声卡后设备名会变，列表跟着刷新。
 if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {

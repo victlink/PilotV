@@ -587,10 +587,30 @@ html.orient-landscape #stage {
 }
 #stage-video[hidden] { display: none !important; }
 
+/* 主持人画面图：没开摄像头时的全屏底图。与视频一样 cover 铺满，
+   不参与 .live-main 的 grid 排版（绝对定位），所以不会把名字占位挤偏。 */
+.live-main-image {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 50%;
+}
+.live-main-image[hidden] { display: none !important; }
+
+/* 把图片拖到画面上：整块画面给一个可见的接收态，松手即换上。 */
+.live-main.is-drop {
+  outline: 3px dashed color-mix(in srgb, var(--brand) 70%, #fff);
+  outline-offset: -6px;
+}
+
 /* 点名队列提示：浮在舞台右上角，两个窗口都显示；不吃鼠标事件。 */
 .speak-queue-hint {
   position: absolute;
-  top: 8px;
+  /* 右上角留给「正在发言」提示（z8）；队列提示往下让一行，两者不会压在一起。 */
+  top: 42px;
   right: 8px;
   z-index: 7;
   display: grid;
@@ -607,37 +627,27 @@ html.orient-landscape #stage {
 .speak-queue-hint[hidden] { display: none !important; }
 .queue-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* 头像占位：不是主持人本人有画面时，如实显示"谁在主位 + 现在什么状态"。 */
+/* 占位：不是圆形头像 —— 主持人就是画面主体，一个圆头像既不像直播、也把
+   "画面里到底是谁"搅乱。这里只放名字（大字）+ 状态，缺摄像头/画面图时也读得懂。 */
 .live-main-ph {
   display: grid;
   justify-items: center;
-  gap: 6px;
+  gap: 8px;
   padding: 16px;
   text-align: center;
   color: #fff;
 }
-.live-main-avatar {
-  display: grid;
-  place-items: center;
-  width: 84px;
-  height: 84px;
-  border-radius: 50%;
-  background: var(--panel-2);
-  color: #fff;
-  font-size: 34px;
-  font-weight: 700;
-  user-select: none;
-}
 .live-main-name {
   margin: 0;
-  font-size: 16px;
-  font-weight: 600;
+  font-size: clamp(22px, 5.2cqw, 44px);
+  font-weight: 700;
+  letter-spacing: .02em;
   max-width: 100%;
   overflow-wrap: anywhere;
 }
 .live-main-status {
   margin: 0;
-  font-size: 12px;
+  font-size: clamp(12px, 1.7cqw, 16px);
   color: rgba(255, 255, 255, .78);
   max-width: 100%;
   overflow-wrap: anywhere;
@@ -652,6 +662,80 @@ html.orient-landscape #stage {
   color: #fff;
   background: color-mix(in srgb, var(--brand) 72%, #000);
   pointer-events: none;
+}
+
+/* 话筒有输入时的「正在发言」提示：绿点 + 文字 + 电平条。
+   位置在画布左下、字幕层上沿 —— 竖屏图标列在右、横屏图标行在顶部、字幕在底部，
+   左下这一块是唯一同时避开三者又不蒙住人脸的角落。挂在 #stage 上，z9 压过所有图层，
+   否则横屏时会被图标行盖住。绿色沿用环色语义（绿 = 发言中）；开了麦不说话不亮。 */
+.live-mic-live {
+  position: absolute;
+  left: 10px;
+  bottom: 27%;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 4px 8px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 62%);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.4;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+}
+.live-mic-live[hidden] { display: none !important; }
+.mic-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #2ee06f;
+  animation: mic-live-pulse 1.15s ease-out infinite;
+}
+.mic-live-text { white-space: nowrap; }
+.mic-live-level {
+  width: 36px;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: rgb(255 255 255 / 22%);
+}
+.mic-live-level b {
+  display: block;
+  height: 100%;
+  width: 8%;
+  border-radius: 2px;
+  background: #2ee06f;
+  transition: width .12s linear;
+}
+@keyframes mic-live-pulse {
+  0% { box-shadow: 0 0 0 0 rgb(46 224 111 / 55%); }
+  70% { box-shadow: 0 0 0 7px rgb(46 224 111 / 0%); }
+  100% { box-shadow: 0 0 0 0 rgb(46 224 111 / 0%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mic-live-dot { animation: none; }
+  .mic-live-level b { transition: none; }
+}
+
+/* 发言时画面描一圈绿边：摄像头/图片都在动，观众一眼看出"这是人在说话"。
+   必须画在伪元素上 —— 直接给 .live-main 加 inset box-shadow 会被里面的
+   <video>/<img>（绝对定位铺满整层）整个盖住，开了视频就一点边都看不见。 */
+#stage .live-main::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 3px rgb(46 224 111 / 90%);
+  opacity: 0;
+  transition: opacity .18s ease;
+}
+html.mic-live #stage .live-main::after { opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  #stage .live-main::after { transition: none; }
 }
 
 /* 身份徽标 +「回主持」：压在画面上，别让它们撑高主位。
@@ -1257,7 +1341,6 @@ body.embed main {
   padding: 10px 14px 16px;
 }
 body.embed #stage { --stage-h: min(52vh, calc(100vh - 240px)); }
-body.embed .live-main-avatar { width: 64px; height: 64px; font-size: 26px; }
 body.embed #room-empty { margin-top: 12px; }
 
 /* ---- 跟随背景 ----
@@ -1453,7 +1536,7 @@ body.output .live-main {
 }
 body.output #stage-video { width: 100%; height: 100%; object-fit: cover; }
 body.output .live-main-ph { gap: 12px; }
-body.output .live-main-avatar { width: 96px; height: 96px; font-size: 38px; }
+body.output .live-main-name { font-size: clamp(26px, 6cqw, 56px); }
 
 /* 工具条：整窗默认只有画面；鼠标移到窗口顶部才显现，不干扰采集。 */
 #output-bar {

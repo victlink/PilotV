@@ -319,6 +319,33 @@ def main():
         failures.append(
             "rooms.js: 又出现逐条消息播放器（会导致多 agent 叠音 + 转录刷新即重播）")
 
+    # 第八轮：主持人 = 画面主体（摄像头 / 全屏自定义图片），不占圆形图标；
+    # 话筒有输入时画面亮「正在发言」提示（控制页与输出窗口同步）。
+    check("rooms.html", text["html"], [
+        'id="live-main-image"', 'id="live-mic-live"',
+        'id="host-image-btn"', 'id="host-image-file"', 'id="host-image-clear"',
+    ])
+    check("rooms.js", text["js"], [
+        "const HOST_IMAGE_KEY", "function hostStageImage", "function setHostStageImage",
+        "function readStageImageFile", "function applyMicLive", "function setMicLive",
+        "members.filter((m) => !m.is_host)",
+        "setMicLive(vadSpeaking",
+        "if (event.key === HOST_IMAGE_KEY)",
+    ])
+    check("rooms.css", text["css"], [
+        ".live-main-image", ".live-mic-live",
+        "html.mic-live #stage .live-main",
+    ])
+    # 回归闸门：主持人不能又长回圆形头像（主位是画面，不是图标）。
+    if "live-main-avatar" in text["html"]:
+        failures.append(
+            "rooms.html: 主持人主位又出现圆形头像占位（应当用名字 + 画面图）")
+    # 回归闸门：主持人不能被放回图标栏 —— 否则画面上的人和图标里的人重复。
+    # （别处渲染成员列表当然还要遍历 members，所以只认图标栏那一个循环。）
+    if "for (const m of railMembers) {" not in text["js"]:
+        failures.append(
+            "rooms.js: 图标栏没有用 railMembers 遍历（主持人会重复出现）")
+
     code_lines = [line for line in text["js"].splitlines()
                   if not line.lstrip().startswith(("*", "//"))]
     code = "\n".join(code_lines)

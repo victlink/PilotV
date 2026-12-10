@@ -133,13 +133,16 @@
              常用布局：摄像头铺满作底图（最底层）→ 对话窗压在画布下方（第二层）
              → 发言人图标在右侧一列（竖屏）或顶部一行（横屏，最上层）。 -->
         <div class="live-main stage-layer" id="live-main" data-layer="main">
-          <!-- 摄像头/采集卡画面：铺满整个画面图层，多余的画面自动裁掉（cover）。
-               没有开视频时整层 hidden，露出下面的占位头像。 -->
+          <!-- 主持人画面三层，按优先级只显示一层：
+               ① 摄像头 / 采集卡（本机开了视频）→ <video>；
+               ② 自定义画面图（房间里设过一张图）→ <img>，铺满并 cover 裁切；
+               ③ 都没有 → 名字占位（**不用圆形头像**：主持人是画面主体，不是图标）。
+               视频/图片都在这里铺满整个画面图层，多余的画面自动裁掉。 -->
           <div id="live-video-wrap" class="live-video-wrap" hidden>
             <video id="stage-video" autoplay muted playsinline hidden></video>
           </div>
+          <img id="live-main-image" class="live-main-image" alt="" hidden>
           <div class="live-main-ph" id="live-main-ph">
-            <span class="live-main-avatar" id="live-main-avatar">?</span>
             <p class="live-main-name" id="live-main-name"></p>
             <p class="live-main-status" id="live-main-status"></p>
             <span class="live-main-tag">主视频</span>
@@ -185,6 +188,15 @@
           <span class="layer-resize is-sw" data-layer-resize="caption:sw" aria-hidden="true"></span>
         </div>
 
+        <!-- 话筒有输入时的「正在发言」提示：挂在画布（#stage）上而不是画面层里 ——
+             画面层 z1 会被图标层 z3 压住，横屏时提示就会藏在图标下面。
+             这里固定在字幕层上沿，控制页与独立输出窗口同步显示，不吃鼠标事件。 -->
+        <div id="live-mic-live" class="live-mic-live" hidden>
+          <span class="mic-live-dot" aria-hidden="true"></span>
+          <span class="mic-live-text">正在发言</span>
+          <span class="mic-live-level" aria-hidden="true"><b></b></span>
+        </div>
+
         <!-- 单个发言人图标脱离图标栏后的落点：拖任一图标就能放到画布任意位置，
              放在这里的图标按自己的坐标与大小显示（z 高于三块图层）。 -->
         <div id="stage-icons" class="stage-icons"></div>
@@ -199,6 +211,13 @@
       <div class="live-controls">
         <span id="capacity-badge" class="capacity-badge">成员 0/6</span>
         <select id="video-device" aria-label="视频设备"></select>
+        <!-- 主持人画面图：没有摄像头时用一张图铺满画面（也可直接把图片拖到画面上）。
+             只在控制页出现，输出窗口里不显示任何控件。 -->
+        <button id="host-image-btn" type="button" class="switch" hidden
+                title="给主持人设一张全屏画面图：没开摄像头时铺满画面（也可以把图片直接拖到画面上）">🖼 主持人画面</button>
+        <button id="host-image-clear" type="button" class="switch" hidden
+                title="清除主持人画面图，回到名字占位">✕ 清除画面图</button>
+        <input id="host-image-file" type="file" accept="image/*" hidden>
         <span id="stage-media-state" class="muted" role="status" aria-live="polite"></span>
       </div>
 
