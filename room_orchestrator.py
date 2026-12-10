@@ -64,7 +64,11 @@ ROOM_DELIVERY_BUDGET = int(os.environ.get("PILOTV_ROOM_DELIVERY_BUDGET", "20"))
 
 # 顺序/点名制下，被叫成员必须在这个秒数内回写总结，否则自动跳过并推进下一位。
 # 超时不推进该成员的 last_input_seq —— 内容留给下一位或下一轮补，不丢。
-ROOM_SPEAK_TIMEOUT_SEC = int(os.environ.get("PILOTV_ROOM_SPEAK_TIMEOUT_SEC", "60"))
+# 一轮发言的等待上限。为什么不是 60s：远端模型（oMlx/Qwen4 这类跑在另一台
+# 机器上的）单轮实测能跑到 170s 左右 —— 60s 就把"正在认真回答"判成"超时"，
+# 房间里的表现就是"点了头像，没人回"，而它的回复其实随后就落库了。
+# 宁可多等一会儿，也不要制造这种自相矛盾的状态。
+ROOM_SPEAK_TIMEOUT_SEC = int(os.environ.get("PILOTV_ROOM_SPEAK_TIMEOUT_SEC", "240"))
 
 # 主持人的"刹车词"。命中即打断当前发言人（优先于点名/下一位等一切指令）。
 # 只匹配主持人自己的发言：别人说"停"不该停掉别人的话。
@@ -729,6 +733,32 @@ class RoomOrchestrator:
         # 主持人是**身份**（is_host），不是 role 里那个"职能"字符串。
         is_host = _is_host(author_member)
 
+        # 主持人的两种"认不出来"都在这条分支里兜住 —— 两种都会让整间房
+        # 静默失聪（发了消息、没人回，界面上还看不出任何异常）：
+        #   a) 房间根本没有主持人成员（历史版本允许删掉）；
+        #   b) 设置里改过「主持人名称」：只改 message.author 这个署名，
+        #      成员行没变，作者名对不上任何成员。
+        # 判据：作者对不上任何成员，且这条不是 agent 回写（role=bot / source=agent）。
+        # agent 的产出永远带 member_id 或 role=bot，不会被误判成主持人。
+        unattributed_host = (author_member is None
+                             and (msg.get("role") or "") != "bot"
+                             and (msg.get("source") or "") != "agent")
+        if unattributed_host:
+            if not self._has_host_member(room):
+                try:
+                    restored = self.store.ensure_host_member(rid, author or "主持人")
+                except Exception as exc:  # 修不了也不能把消息链路打断
+                    restored = False
+                    self._log(f"房间 {rid} 没有主持人，自动补建失败: {exc}")
+                if restored:
+                    self._log(f"房间 {rid} 原本没有主持人：已按署名 "
+                              f"{author or '主持人'} 自动补建（话筒输入）")
+            room = self.store.get_room(rid) or room
+            # 补建/升格之后再找一次：找到就按成员走，找不到就按匿名主持人走
+            # （_deliver 只认模型成员，主持人本身不会被投递，安全）。
+            author_member = self._member_by_name(room, author)
+            is_host = True
+
         if is_host:
             text = (msg.get("text") or "").strip()
             # ★ 打断优先于一切：正在有人发言时，主持人的「打断/停」必须生效。
@@ -1166,6 +1196,42 @@ class RoomOrchestrator:
             return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
         return {"ok": True, "room": self.store.reset_speak_round(room_id)}
 
+    async def list_models(self, include_auto=True):
+        """把 gateway 的 model_catalog_list 翻成房间设置用的下拉数据。
+
+        为什么走 gateway 而不是自己读 pilotdeck.yaml：模型目录的真相在
+        gateway 进程里（它按同一份配置解析 provider/model、判断可用性）。
+        房间页自己读 yaml 就等于再造一个解析器，迟早和 gateway 说的不一致。
+        """
+        if not self._gateway_ready():
+            raise GatewayError("gateway 未连接：暂时读不到模型目录")
+        res = await self.gateway.request(
+            "model_catalog_list", {"includeAuto": bool(include_auto)})
+        res = res if isinstance(res, dict) else {}
+        items = []
+        for raw in (res.get("items") or []):
+            if not isinstance(raw, dict):
+                continue
+            mid = str(raw.get("id") or "").strip()
+            if not mid:
+                continue
+            items.append({
+                "id": mid,
+                "label": raw.get("displayName") or mid,
+                "provider": raw.get("provider") or "",
+                "model": raw.get("model") or "",
+                "available": raw.get("available") is not False,
+            })
+        default = res.get("defaultSelection") or {}
+        router = res.get("router") or {}
+        return {
+            "items": items,
+            "default": (f"{default.get('provider')}/{default.get('model')}"
+                        if default.get("provider") and default.get("model") else ""),
+            "router": {"enabled": bool(router.get("enabled")),
+                       "autoAvailable": bool(router.get("autoAvailable"))},
+        }
+
     async def _deliver(self, room, member, msg, trigger_seq, focus_current=False):
         room_id = room.get("id")
         seq = trigger_seq
@@ -1372,6 +1438,10 @@ class RoomOrchestrator:
             lines.append("请只针对上面这条主持人输入作答，不要引用、复述或总结房间里"
                          "此前的其它发言（包括其他成员已经回复过的内容），也不要重复"
                          "你自己以前说过的话；直接给出你这一轮的回复。")
+            # 必须点名工具：只写"回写要带哪些字段"时，模型会自己发挥（实测有直接
+            # 用 curl 打 REST 的）。明确给出 post_room_message，路径最短、最不容易错。
+            lines.append("回复请调用 post_room_message 工具回写到这个房间"
+                         "（room_id / text / member_id / author 见下行）。")
             lines.append("回写必须带：member_id=（见下行）、author=你的显示名、kind=text、"
                          "source=agent、role=bot。未回写则房间里的人看不到你的产出，"
                          "本轮也不会推进。")
@@ -1413,6 +1483,15 @@ class RoomOrchestrator:
             if (member.get("display_name") or "") == want:
                 return member
         return None
+
+    def _has_host_member(self, room) -> bool:
+        """房间里有没有主持人成员。
+
+        主持人是**身份**（is_host），不是名字。整间房没有这个身份时，
+        主持人说的话会被当成普通成员发言（见 _handle_rollcall 的分支），
+        所有指令静默作废 —— 这是"点了没人回"的一种真实成因。
+        """
+        return any(_is_host(m) for m in (room.get("members") or []))
 
     def _own_history(self, room, member) -> list:
         """这个成员自己在这个房间说过的话（新的在前，最多 _HISTORY_LIMIT 条）。

@@ -374,18 +374,30 @@ class IdentityValidationTests(unittest.TestCase):
         self.assertEqual(len(s.list_room_members(rid)), 1)
         s.close()
 
-    def test_update_member_to_second_host_rejected(self):
+    def test_update_member_to_second_host_swaps(self):
+        """升另一位当主持人 = 换位，不是报错。
+
+        旧语义是 raise（"主持人至多 1 个"）。自从"唯一主持人不能删"这条闸门
+        落地后，raise 会造成死锁：删不掉旧主持，也升不了新主持，主持人永远换
+        不了。现在改成在同一个事务里把原主持人降级 —— 不变量("任何时刻至多
+        1 个主持人")仍然成立，用户也有了一条换人的正常路径。
+        """
         s = make_store()
         rid = s.create_room({"name": "r"})["id"]
         s.add_room_member(rid, {"display_name": "主持", "is_host": 1,
                                 "session_key": "sk-a"})
         b = s.add_room_member(rid, {"display_name": "b", "session_key": "sk-b"})
-        with self.assertRaises(ValueError):
-            s.update_room_member(rid, b["member_id"], {"is_host": 1})
+        promoted = s.update_room_member(rid, b["member_id"], {"is_host": 1})
+        self.assertEqual(promoted["is_host"], 1)
+        members = s.list_room_members(rid)
+        hosts = [m for m in members if m["is_host"]]
+        self.assertEqual([m["member_id"] for m in hosts], [b["member_id"]])
+        old_host = next(m for m in members if m["display_name"] == "主持")
+        self.assertEqual(old_host["is_host"], 0, "原主持人必须被降级")
         # 把主持人自己再改一次不该撞自己
-        host = next(m for m in s.list_room_members(rid) if m["is_host"])
-        again = s.update_room_member(rid, host["member_id"], {"is_host": 1})
+        again = s.update_room_member(rid, b["member_id"], {"is_host": 1})
         self.assertEqual(again["is_host"], 1)
+        self.assertEqual(len([m for m in s.list_room_members(rid) if m["is_host"]]), 1)
         s.close()
 
     def test_character_background_roundtrip(self):

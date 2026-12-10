@@ -1549,15 +1549,25 @@ class ArtifactStore:
                 raise ValueError(
                     f"session_key 已被成员「{other['display_name']}」占用，"
                     "每个成员要用自己的会话")
-            # 改成主持人时也要查撞车：房内已经有别人是主持人就拒。
+            # 改成主持人时**换位**而不是拒绝：房内已经有别人是主持人，就把那位
+            # 降成普通成员。为什么不是 raise：自从"唯一主持人不能删"这条闸门落地，
+            # 拒绝就成了死锁 —— 用户既删不掉旧主持，也升不了新主持，主持人永远
+            # 换不了。换位在同一个事务里完成，任何时刻房内主持人都只有 1 个。
+            demote_host = None
             if is_host and not cur_host:
                 host_row = self._db.execute(
-                    "SELECT display_name FROM room_members"
+                    "SELECT member_id, display_name, input_mode FROM room_members"
                     " WHERE room_id=? AND is_host=1 AND member_id<>?",
                     (room_id, member_id)).fetchone()
                 if host_row:
-                    raise ValueError(
-                        f"房间里已经有主持人「{host_row['display_name']}」：主持人至多 1 个")
+                    demote_host = host_row
+                    # 降级只动身份，不动它自己的输入方式/会话：
+                    # 把一个原本是 model 的主持人顺手改成话筒，等于悄悄改了它的配置。
+                    keep_mode = (host_row["input_mode"] or "microphone")
+                    self._db.execute(
+                        "UPDATE room_members SET is_host=0, role=?"
+                        " WHERE room_id=? AND member_id=?",
+                        (_role_mirror(0, keep_mode), room_id, host_row["member_id"]))
             dup = self._db.execute(
                 "SELECT member_id FROM room_members"
                 " WHERE room_id=? AND display_name=? AND member_id<>?",
@@ -1594,25 +1604,110 @@ class ArtifactStore:
         self._audit("room.member_updated", artifact_id=room_id, actor=name,
                     payload={"member_id": member_id, "role": role_mirror,
                              "input_mode": input_mode, "is_host": is_host,
-                             "muted": muted})
+                             "muted": muted,
+                             "demoted_host": (demote_host["member_id"]
+                                              if demote_host is not None else None)})
         return self._row_to_member(out)
 
     def remove_room_member(self, room_id: str, member_id: str) -> bool:
-        """移除成员。已发的消息留在转录里（append-only，不追溯）。"""
+        """移除成员。已发的消息留在转录里（append-only，不追溯）。
+
+        **不允许移除房间里唯一的主持人**：主持人是编排器识别「谁在发指令」
+        的唯一依据（room_orchestrator._handle_rollcall 按 is_host 判定）。
+        删掉之后主持人接着说的一切都会被当成普通成员发言而静默丢弃 ——
+        整间房永久失聪，界面上又看不出任何异常。这条闸门放在存储层，
+        前端按钮、REST、MCP 三条入口一起被拦住。
+        """
         if not self.get_room(room_id):
             raise KeyError(room_id)
         with self._lock:
             row = self._db.execute(
-                "SELECT display_name FROM room_members WHERE room_id=? AND member_id=?",
+                "SELECT display_name, is_host FROM room_members"
+                " WHERE room_id=? AND member_id=?",
                 (room_id, member_id)).fetchone()
             if not row:
                 return False
+            if int(row["is_host"] or 0):
+                hosts = int(self._db.execute(
+                    "SELECT COUNT(*) AS c FROM room_members"
+                    " WHERE room_id=? AND is_host=1", (room_id,)).fetchone()["c"] or 0)
+                if hosts <= 1:
+                    raise ValueError(
+                        "房间里唯一的主持人不能移除：没有主持人，"
+                        "房间里的发言就没人能驱动了。请先把另一位成员设为主持人。")
             self._db.execute(
                 "DELETE FROM room_members WHERE room_id=? AND member_id=?",
                 (room_id, member_id))
             self._db.commit()
         self._audit("room.member_removed", artifact_id=room_id,
                     actor=row["display_name"], payload={"member_id": member_id})
+        return True
+
+    def ensure_host_member(self, room_id: str, display_name: str = "主持人") -> bool:
+        """房间没有主持人时补一个（自愈）。已经有主持人则什么都不做。
+
+        为什么需要它：历史版本允许移除主持人成员，删完之后房间里就再也没有
+        is_host=1 的人 —— 主持人说的每一句都被编排器当成普通成员发言丢掉，
+        整间房永久失聪。新版本已经在 remove_room_member 里拦住了这条路，
+        但**已经坏掉的房间**还得能自愈，否则只能手动改库。
+
+        自愈策略（按顺序）：
+          1. 房间里已有 is_host=1 → 不需要动，返回 False；
+          2. 有同名成员 → 就地升格成主持人（话筒输入、清掉会话键）；
+          3. 什么也没有 → 建一个话筒主持人成员。
+
+        与 add_room_member 刻意不同：**绕过人数上限**。这是修复而不是加人，
+        被上限卡住就等于修不了（上限本来就只是前端体验约束，不是安全边界）。
+        """
+        if not self.get_room(room_id):
+            raise KeyError(room_id)
+        name = (display_name or "").strip() or "主持人"
+        with self._lock:
+            host = self._db.execute(
+                "SELECT member_id, display_name FROM room_members"
+                " WHERE room_id=? AND is_host=1 LIMIT 1", (room_id,)).fetchone()
+            if host is not None:
+                return False
+            same = self._db.execute(
+                "SELECT member_id FROM room_members"
+                " WHERE room_id=? AND display_name=? LIMIT 1",
+                (room_id, name)).fetchone()
+            if same is not None:
+                # 同名成员升格：主持人是"人说话"，会话键与模型都清掉，
+                # 否则编排器会拿一个 agent 的会话去跑主持人的指令。
+                self._db.execute(
+                    "UPDATE room_members SET is_host=1, role=?, input_mode=?,"
+                    " session_key=NULL, model=NULL, muted=0"
+                    " WHERE room_id=? AND member_id=?",
+                    (_role_mirror(1, "microphone"), "microphone",
+                     room_id, same["member_id"]))
+                self._db.commit()
+                self._audit("room.host_promoted", artifact_id=room_id,
+                            actor=name, payload={"member_id": same["member_id"]})
+                return True
+            member_id = f"m_{uuid.uuid4().hex[:10]}"
+            self._db.execute(
+                "INSERT INTO room_members (member_id, room_id, display_name, role,"
+                " session_key, model, created_at, input_mode, is_host, muted)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (member_id, room_id, name, _role_mirror(1, "microphone"),
+                 None, None, now_iso(), "microphone", 1, 0))
+            # 人数上限是软约束：修复时补的人若把容量顶破，同步把上限抬到
+            # 「现有成员数」，否则后续添加成员会莫名其妙撞上限。
+            count = int(self._db.execute(
+                "SELECT COUNT(*) AS c FROM room_members WHERE room_id=?",
+                (room_id,)).fetchone()["c"] or 0)
+            room_row = self._db.execute(
+                "SELECT capacity FROM rooms WHERE id=?", (room_id,)).fetchone()
+            cap = _coerce_capacity(
+                room_row["capacity"]
+                if room_row is not None and "capacity" in room_row.keys() else None)
+            if count > cap:
+                self._db.execute("UPDATE rooms SET capacity=? WHERE id=?",
+                                 (count, room_id))
+            self._db.commit()
+        self._audit("room.host_restored", artifact_id=room_id, actor=name,
+                    payload={"member_id": member_id})
         return True
 
     def delete_room(self, room_id: str) -> bool:

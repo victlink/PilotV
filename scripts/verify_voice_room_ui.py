@@ -129,11 +129,39 @@ def main():
         'name="background"', 'id="member-input-mode"', 'id="session-field"',
         # 第三轮（直播形态）：主视频位 + 图标栏 + 主持控制条
         'id="live-main"', 'id="live-main-ph"', 'id="live-main-pin"',
-        'class="live-rail"', 'id="mic-toggle"', 'id="toggle-orientation"',
+        'class="live-rail stage-layer"', 'id="mic-toggle"', 'id="toggle-orientation"',
         'id="open-output"', 'id="output-bar"',  # 独立直播输出窗口（给 OBS 采集）
         'id="output-fullscreen"', 'id="output-close"',
         'id="capacity-badge"', 'id="mic-hint"', 'id="members-full"',
         'name="capacity"',
+    ])
+    # 第三轮修复：模型必须能从模型库下拉选；舞台三块图层可拖/可缩放/可调层；
+    # 房间不允许删掉最后一个主持人（删了整间房就永久失聪）。
+    check("rooms.html", text["html"], [
+        'id="member-model"', 'id="model-custom-field"',
+        'id="toggle-free-layout"', 'id="stage-layerbar"',
+        'id="caption-lines"', 'id="stage-roster-list"',
+        'data-layer="main"', 'data-layer="caption"', 'data-layer="roster"',
+        'data-layer-grip="main"', 'data-layer-resize="caption"',
+        'data-layer-z="roster"', 'id="layer-reset"',
+    ])
+    check("rooms.js", text["js"], [
+        "function applyStageFree", "function applyStageLayout",
+        "function initLayerEditing", "function syncStageFromStorage",
+        "function captionLineNode", "function ensureModelOption",
+        "function setLayerZ", "STAGE_LAYOUT_KEY", "STAGE_FREE_KEY",
+        "stage-free", "layer-grip", "is-resizing",
+    ])
+    check("rooms.css", text["css"], [
+        "html.stage-free", ".stage-layerbar", ".layer-grip", ".layer-resize",
+        ".caption-lines", ".caption-line", "html.stage-free body.output #stage",
+    ])
+    check("store", text["store"], [
+        "def ensure_host_member", "唯一的主持人不能移除",
+    ])
+    check("orchestrator", orch_text, [
+        "def _has_host_member", "unattributed_host", "ensure_host_member",
+        "async def list_models", "model_catalog_list",
     ])
     if 'name="role"' in text["html"]:
         failures.append("rooms.html: 成员表单仍有 role 下拉（应改为输入方式 + 主持勾选）")
@@ -146,7 +174,7 @@ def main():
         "postSpeak('restart')", "postSpeak('skip')", "postSpeak('interrupt')",
         "suppressedAutoplay", "stopMemberAudio",
         "input_mode", "is_host", "interrupted",
-        "/api/models?includeAuto=true",
+        "/api/artifacts/models?includeAuto=true",  # 成果台自己的模型目录（原 /api/models 在 webui 上）
         "textContent",  # 安全约定：外部文本仍走 textContent
         # 第三轮（直播形态）：主视频位 / 图标栏 / 横竖屏 / 话筒 / 禁言 / 人数
         "function renderLiveMain", "function renderLiveRail",

@@ -94,6 +94,8 @@
           <div id="layout-menu" class="stage-menu-panel" role="menu" hidden>
             <button id="toggle-orientation" type="button" class="switch" aria-pressed="false"
                     title="横屏 / 竖屏：切换会默认打开独立输出窗口，方便拖进 OBS">⇋ 横屏</button>
+            <button id="toggle-free-layout" type="button" class="switch" aria-pressed="false"
+                    title="自由布局：画面 / 字幕 / 图标栏都能拖动、缩放，并调整显示的前后层（位置按房间记住）">🧩 自由布局</button>
             <button id="open-output" type="button" class="switch" aria-pressed="false"
                     title="弹出独立的直播画面窗口（无聊天与控制条），拖进 OBS 当窗口源；已打开时显示勾选">📺 独立窗口</button>
           </div>
@@ -117,7 +119,7 @@
                样式全在 CSS，JS 只切类 + 记住选择。
            保留 id=stage-roster 挂在图标栏上：旧样式/校验仍引用它。 -->
       <div id="stage" class="stage-live">
-        <div class="live-main" id="live-main">
+        <div class="live-main stage-layer" id="live-main" data-layer="main">
           <!-- 摄像头/采集卡画面：包一层可拖动的浮层，位置由 rooms.js 记住并
                同步到独立输出窗口；没有开视频时整层 hidden（连拖动柄一起隐藏）。 -->
           <div id="live-video-wrap" class="live-video-wrap" hidden>
@@ -130,16 +132,33 @@
             <p class="live-main-status" id="live-main-status"></p>
             <span class="live-main-tag">主视频</span>
           </div>
-          <!-- 直播字幕：对话文字直接叠在画面上，输出窗口（OBS 采集）里也可见 -->
-          <div id="stage-caption" class="stage-caption" hidden></div>
           <div class="live-main-bar">
             <span class="live-main-badges" id="live-main-badges"></span>
             <button id="live-main-pin" type="button" class="switch" hidden
                     title="取消主位选择，把主持人放回主视频位">↩ 回主持</button>
           </div>
+          <!-- 自由布局的手柄：只在 html.stage-free 下显示（拖动 / 缩放 / 调层）。 -->
+          <span class="layer-grip" data-layer-grip="main" aria-hidden="true">✥ 画面</span>
+          <span class="layer-resize" data-layer-resize="main" aria-hidden="true"></span>
         </div>
 
-        <div id="stage-roster" class="live-rail" aria-label="参与角色（点头像点名发言）"></div>
+        <!-- 图标栏：外面这层是"图层框"，里面 #stage-roster-list 才是内容 ——
+             图层框要长期挂着手柄，而 renderLiveRail 每次都会 replaceChildren，
+             手柄放在被清空的容器里会一起消失。 -->
+        <div id="stage-roster" class="live-rail stage-layer" data-layer="roster"
+             aria-label="参与角色（点头像点名发言）">
+          <div id="stage-roster-list" class="live-rail-list"></div>
+          <span class="layer-grip" data-layer-grip="roster" aria-hidden="true">✥ 图标</span>
+          <span class="layer-resize" data-layer-resize="roster" aria-hidden="true"></span>
+        </div>
+
+        <!-- 对话文字框：自由布局下可以拖成任意大小的区域，文字在框里滚动，
+             实时显示最新内容。非自由布局时由 JS 移回主视频位里当字幕条。 -->
+        <div id="stage-caption" class="stage-caption stage-layer" data-layer="caption" hidden>
+          <div id="caption-lines" class="caption-lines"></div>
+          <span class="layer-grip" data-layer-grip="caption" aria-hidden="true">✥ 字幕</span>
+          <span class="layer-resize" data-layer-resize="caption" aria-hidden="true"></span>
+        </div>
 
         <!-- 点名队列：连点多个头像时按点击顺序排队，这里显示"下一个是谁、
              还排了几位"。主页面与独立输出窗口都渲染同一份队列状态。 -->
@@ -149,6 +168,34 @@
           <span id="capacity-badge" class="capacity-badge">成员 0/6</span>
           <select id="video-device" aria-label="视频设备"></select>
           <span id="stage-media-state" class="muted" role="status" aria-live="polite"></span>
+        </div>
+      </div>
+
+      <!-- 图层条：自由布局下给三块区域调「显示的前后层」。
+           层号越大越靠前；输出窗口（OBS 采集）里不显示。 -->
+      <div id="stage-layerbar" class="stage-layerbar" hidden>
+        <span class="muted">图层（层号越大越靠前）</span>
+        <div class="layerbar-rows">
+          <div class="layerbar-row" data-layer-row="roster">
+            <span class="layerbar-name">图标</span>
+            <span class="layerbar-z">层 1</span>
+            <button type="button" data-layer-z="roster" data-dir="1" title="图标栏往上移一层">↑</button>
+            <button type="button" data-layer-z="roster" data-dir="-1" title="图标栏往下移一层">↓</button>
+          </div>
+          <div class="layerbar-row" data-layer-row="main">
+            <span class="layerbar-name">画面</span>
+            <span class="layerbar-z">层 2</span>
+            <button type="button" data-layer-z="main" data-dir="1" title="画面往上移一层">↑</button>
+            <button type="button" data-layer-z="main" data-dir="-1" title="画面往下移一层">↓</button>
+          </div>
+          <div class="layerbar-row" data-layer-row="caption">
+            <span class="layerbar-name">字幕</span>
+            <span class="layerbar-z">层 3</span>
+            <button type="button" data-layer-z="caption" data-dir="1" title="字幕往上移一层">↑</button>
+            <button type="button" data-layer-z="caption" data-dir="-1" title="字幕往下移一层">↓</button>
+          </div>
+          <button type="button" id="layer-reset" class="link"
+                  title="把画面 / 字幕 / 图标的位置、大小、层号恢复成默认">复位布局</button>
         </div>
       </div>
 
@@ -290,7 +337,19 @@
             <label id="session-field">会话 session key（<span id="session-hint">model 必填</span>，且不能和别人共用）
               <input name="session_key" maxlength="200" autocomplete="off">
             </label>
-            <label>模型（可选，格式 provider/model）<input name="model" list="model-options" maxlength="120" autocomplete="off"></label>
+            <!-- 模型：从 PilotV 已配置的模型库（pilotdeck.yaml 的 model.providers）
+                 下拉选择，id 原样透传给 submit_turn 的 modelOverride。
+                 选项由 /api/artifacts/models 填（gateway 的 model_catalog_list）。
+                 选「自定义…」时才露出文本框，兼容库里还没有的模型。 -->
+            <label>模型（从 PilotV 已配置的模型库选）
+              <select name="model" id="member-model">
+                <option value="">（不指定：用该会话自己的默认模型）</option>
+              </select>
+              <span id="member-model-hint" class="muted"></span>
+            </label>
+            <label id="model-custom-field" hidden>自定义模型（provider/model）
+              <input name="model_custom" list="model-options" maxlength="120" autocomplete="off">
+            </label>
             <datalist id="model-options"></datalist>
             <div class="member-form-actions">
               <button type="submit" id="member-submit">添加角色</button>

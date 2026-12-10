@@ -2775,6 +2775,10 @@ async def api_room_delete_member(request):
         removed = store.remove_room_member(rid, mid)
     except KeyError:
         return _err("房间不存在", 404)
+    except ValueError as exc:
+        # 唯一主持人不能移除：删掉之后主持人说的话全被当成员发言丢掉，
+        # 界面上完全看不出异常（房间只是"沉默"）。这条闸门在存储层。
+        return _err(str(exc), 409, code="last-host-protected")
     if not removed:
         return _err("成员不存在", 404)
     return _json({"ok": True, "member_id": mid})
@@ -2991,6 +2995,28 @@ async def api_room_events(request):
     finally:
         store.bus.unsubscribe(q)
     return resp
+
+
+@_guard
+async def api_artifacts_models(request):
+    """房间设置下拉用：把 gateway 的模型目录暴露成 {items:[{id,label,...}]}。
+
+    为什么必须有这条：房间成员要"从 PilotV 已配置的模型库里选"，而那份库
+    的唯一真相在 gateway（pilotdeck.yaml 解析后的 model.providers）。
+    前端原来连的是 `/api/models`（webui 3001 的接口），成果台 8799 上根本
+    没有这条路由 —— 结果 datalist 永远是空的，只能手打 provider/model。
+    """
+    orch = request.app.get("artifacts_room_orchestrator")
+    if orch is None:
+        return _err("房间编排器未启用，读不到模型目录", 409,
+                    code="orchestrator-disabled")
+    include_auto = (request.query.get("includeAuto") or "").lower() in (
+        "1", "true", "yes")
+    try:
+        data = await orch.list_models(include_auto=include_auto)
+    except Exception as exc:
+        return _err(f"读取模型目录失败：{exc}", 503, code="models-unavailable")
+    return _json(data)
 
 
 @_guard
@@ -3883,6 +3909,8 @@ def mount(app, console_root=None):
     # 房间路由必须排在 /api/artifacts/{aid} 前面：aiohttp 按注册顺序
     # 匹配，"/api/artifacts/rooms" 会被 {aid} 吃掉。
     r.add_post("/api/artifacts/rooms", api_room_create)
+    # 模型目录必须排在 /api/artifacts/{aid} 之前（同上：{aid} 会吃掉它）。
+    r.add_get("/api/artifacts/models", api_artifacts_models)
     r.add_get("/api/artifacts/rooms", api_room_list)
     r.add_get("/api/artifacts/rooms/{rid}", api_room_get)
     r.add_patch("/api/artifacts/rooms/{rid}", api_room_update)

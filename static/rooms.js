@@ -124,6 +124,7 @@ function syncStageMenuChecks() {
     'toggle-transparent': !!transparentMode,
     'toggle-follow-bg': !!followBgMode,
     'toggle-orientation': orientationMode === 'landscape',
+    'toggle-free-layout': stageFree,
     'open-output': outOpen,
   };
   for (const [id, on] of Object.entries(states)) {
@@ -393,7 +394,8 @@ function renderLiveMain() {
  *  谁被禁言、谁在等」。点头像 = 点名发言（可连点多个按顺序排队）；
  *  「切主位」降级成小按钮，禁言按钮保持独立，两者都不会顺手触发点名。 */
 function renderLiveRail() {
-  const box = $('stage-roster');
+  // 内容渲染进 #stage-roster-list，图层框（#stage-roster）上还要长期挂拖拽/缩放手柄。
+  const box = $('stage-roster-list') || $('stage-roster');
   if (!box) return;
   box.replaceChildren();
   if (!members.length) {
@@ -948,6 +950,279 @@ function initVideoDrag() {
   wrap.addEventListener('pointercancel', endDrag);
 }
 
+/* ================= 自由布局：画面 / 字幕 / 图标栏可拖可缩放可调层 =================
+ * 为什么要有这一层：舞台原来是一套固定网格（主视频 + 图标栏 + 控制条），
+ * 直播场景千差万别 —— 有人要把摄像头放右下角、字幕框拖宽成两行、图标栏压到
+ * 角落还得让文字盖在画面上。所以这三块改成独立的"图层"：
+ *
+ *   · 位置/大小：百分比存（横竖屏、窗口大小变了比例都不塌），拖动/缩放写回；
+ *   · 层号：z-index，越大越靠前，图层条上用 ↑↓ 调；
+ *   · 跨窗口：控制页与独立输出窗口读同一份 localStorage（OBS 采集一致）；
+ *   · 关闭自由布局 = 完全回到原来的网格布局（内联样式全部清掉）。
+ *
+ * 只动内联样式和 html 上的 stage-free 类，默认布局一行 CSS 都不改。
+ */
+const STAGE_FREE_KEY = 'pilotv-stage-free';
+const STAGE_LAYOUT_KEY = 'pilotv-stage-layout';
+const STAGE_LAYERS = ['main', 'caption', 'roster'];
+const STAGE_LAYER_LABEL = { main: '画面', caption: '字幕', roster: '图标' };
+// 默认：画面在左上占 64%，字幕压在下半部（宽），图标栏靠右。
+const STAGE_LAYOUT_DEFAULT = {
+  main: { x: 2, y: 2, w: 64, h: 64, z: 2 },
+  caption: { x: 2, y: 68, w: 96, h: 30, z: 3 },
+  roster: { x: 70, y: 2, w: 28, h: 64, z: 1 },
+};
+
+function readStageFree() {
+  try { return localStorage.getItem(STAGE_FREE_KEY) === '1'; } catch (e) { return false; }
+}
+
+function readStageLayout(roomId) {
+  const out = {};
+  for (const name of STAGE_LAYERS) out[name] = { ...STAGE_LAYOUT_DEFAULT[name] };
+  if (!roomId) return out;
+  try {
+    const raw = localStorage.getItem(STAGE_LAYOUT_KEY);
+    const all = raw ? JSON.parse(raw) : null;
+    const saved = all && all[roomId];
+    if (saved && typeof saved === 'object') {
+      for (const name of STAGE_LAYERS) {
+        const v = saved[name];
+        if (!v || typeof v !== 'object') continue;
+        for (const k of ['x', 'y', 'w', 'h', 'z']) {
+          const n = Number(v[k]);
+          if (Number.isFinite(n)) out[name][k] = n;
+        }
+        // 夹进合法范围：坏数据（手改 localStorage / 旧版本）不该把图层送到屏幕外。
+        out[name].x = clampPct(out[name].x, 0, 96);
+        out[name].y = clampPct(out[name].y, 0, 96);
+        out[name].w = clampPct(out[name].w, 4, 100);
+        out[name].h = clampPct(out[name].h, 4, 100);
+        out[name].z = Math.max(0, Math.min(9, Math.round(out[name].z)));
+      }
+    }
+  } catch (e) { /* 坏数据用默认布局 */ }
+  return out;
+}
+
+function clampPct(n, lo, hi) {
+  return Math.max(lo, Math.min(hi, Number(n)));
+}
+
+function saveStageLayout() {
+  if (!room) return;
+  try {
+    const raw = localStorage.getItem(STAGE_LAYOUT_KEY);
+    const all = raw ? JSON.parse(raw) : null;
+    const map = (all && typeof all === 'object') ? all : {};
+    map[room] = stageLayout;
+    localStorage.setItem(STAGE_LAYOUT_KEY, JSON.stringify(map));
+  } catch (e) { /* 存不下不影响当前这轮显示 */ }
+  notifyOutput({ stageLayout: true });
+}
+
+function layerEl(name) {
+  return Array.from(document.querySelectorAll('#stage .stage-layer'))
+    .find((n) => n.dataset.layer === name) || null;
+}
+
+/** 把当前 stageLayout 写到三块图层的内联样式上（只保留自由布局时才写）。 */
+function applyStageLayout() {
+  const locked = !stageFree;
+  for (const name of STAGE_LAYERS) {
+    const node = layerEl(name);
+    if (!node) continue;
+    if (locked) {
+      // 关掉自由布局：把内联样式全部清掉，交回网格布局。
+      node.style.left = '';
+      node.style.top = '';
+      node.style.width = '';
+      node.style.height = '';
+      node.style.zIndex = '';
+      node.style.right = '';
+      node.style.bottom = '';
+      continue;
+    }
+    const v = (stageLayout && stageLayout[name]) || STAGE_LAYOUT_DEFAULT[name];
+    node.style.left = v.x + '%';
+    node.style.top = v.y + '%';
+    node.style.width = v.w + '%';
+    node.style.height = v.h + '%';
+    node.style.zIndex = String(v.z);
+    // 绝对定位后 right/bottom 会和 left/top 打架（两个都给会把宽度算成 0）。
+    node.style.right = 'auto';
+    node.style.bottom = 'auto';
+  }
+  renderLayerBar();
+}
+
+/** 图层条上的层号实时刷新。 */
+function renderLayerBar() {
+  const bar = $('stage-layerbar');
+  if (!bar) return;
+  for (const name of STAGE_LAYERS) {
+    const row = bar.querySelector('[data-layer-row="' + name + '"] .layerbar-z');
+    if (!row || !stageLayout) continue;
+    const z = (stageLayout[name] || STAGE_LAYOUT_DEFAULT[name]).z;
+    row.textContent = '层 ' + z;
+  }
+}
+
+function setLayerZ(name, dir) {
+  if (!stageFree || !stageLayout) return;
+  const cur = stageLayout[name] || STAGE_LAYOUT_DEFAULT[name];
+  const target = Math.max(0, Math.min(9, cur.z + dir));
+  if (target === cur.z) return;
+  // 两个图层撞到同一个层号时把对方让开一格，否则"往上移"看起来毫无变化。
+  for (const other of STAGE_LAYERS) {
+    if (other === name) continue;
+    const o = stageLayout[other];
+    if (o && o.z === target) o.z = cur.z;
+  }
+  cur.z = target;
+  applyStageLayout();
+  saveStageLayout();
+}
+
+function resetStageLayout() {
+  if (!room) return;
+  stageLayout = readStageLayout(null);
+  applyStageLayout();
+  saveStageLayout();
+  setNotice('布局已复位成默认。');
+}
+
+/** 开 / 关自由布局。注意字幕框的父节点会跟着变：
+ *  默认布局它必须在主视频位里（相对主视频位定位），自由布局它必须直接挂在
+ *  #stage 下（否则"拖字幕"实际是在拖主视频位里的一个子块）。 */
+function applyStageFree(on, options) {
+  const opt = options || {};
+  stageFree = !!on;
+  const html = document.documentElement;
+  html.classList.toggle('stage-free', stageFree);
+  try { localStorage.setItem(STAGE_FREE_KEY, stageFree ? '1' : '0'); } catch (e) { /* 忽略 */ }
+  const btn = $('toggle-free-layout');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(stageFree));
+    btn.title = stageFree
+      ? '自由布局已开启（勾选）：拖动图层上的 ✥ 手柄移动，拖右下角缩放'
+      : '自由布局：画面 / 字幕 / 图标栏都能拖动、缩放，并调整显示的前后层';
+  }
+  if (!stageLayout) stageLayout = readStageLayout(room);
+  const stage = $('stage');
+  const cap = $('stage-caption');
+  const main = $('live-main');
+  if (cap && stage && main) {
+    if (stageFree && cap.parentNode !== stage) stage.appendChild(cap);
+    if (!stageFree && cap.parentNode !== main) main.appendChild(cap);
+  }
+  applyStageLayout();
+  const bar = $('stage-layerbar');
+  if (bar) bar.hidden = !stageFree;
+  // 字幕框的空态显示规则跟着布局走（自由布局下空框也要看得见、能拖）。
+  const box = captionBox();
+  setCaptionVisible(box ? box.children.length > 0 : false);
+  notifyOutput({ stageFree: true });
+  if (!opt.silent && stageFree) {
+    setNotice('自由布局已开启：拖 ✥ 手柄移动、拖右下角缩放、用「图层」调前后层。');
+  }
+}
+
+/** 拖动 / 缩放三块图层。只在自由布局下生效。 */
+function initLayerEditing() {
+  const stage = $('stage');
+  if (!stage) return;
+  let drag = null; // {mode:'move'|'size', name, startX, startY, origin}
+
+  const rectOf = () => stage.getBoundingClientRect();
+
+  const begin = (event, name, mode) => {
+    if (!stageFree) return;
+    if (event.button !== undefined && event.button !== 0) return;
+    const v = stageLayout && stageLayout[name];
+    if (!v) return;
+    drag = {
+      mode, name,
+      startX: event.clientX, startY: event.clientY,
+      origin: { ...v },
+      rect: rectOf(),
+    };
+    const node = layerEl(name);
+    if (node) node.classList.add(mode === 'size' ? 'is-resizing' : 'is-dragging');
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch (e) { /* 忽略 */ }
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  stage.addEventListener('pointerdown', (event) => {
+    const grip = event.target.closest('[data-layer-grip]');
+    if (grip) { begin(event, grip.dataset.layerGrip, 'move'); return; }
+    const handle = event.target.closest('[data-layer-resize]');
+    if (handle) begin(event, handle.dataset.layerResize, 'size');
+  });
+
+  stage.addEventListener('pointermove', (event) => {
+    if (!drag || !drag.rect.width || !drag.rect.height) return;
+    const v = stageLayout[drag.name];
+    if (!v) return;
+    const dxPct = (event.clientX - drag.startX) / drag.rect.width * 100;
+    const dyPct = (event.clientY - drag.startY) / drag.rect.height * 100;
+    if (drag.mode === 'move') {
+      v.x = clampPct(drag.origin.x + dxPct, 0, 100 - v.w);
+      v.y = clampPct(drag.origin.y + dyPct, 0, 100 - v.h);
+    } else {
+      v.w = clampPct(drag.origin.w + dxPct, 8, 100 - v.x);
+      v.h = clampPct(drag.origin.h + dyPct, 6, 100 - v.y);
+    }
+    applyStageLayout();
+  });
+
+  const end = (event) => {
+    if (!drag) return;
+    const node = layerEl(drag.name);
+    if (node) node.classList.remove('is-dragging', 'is-resizing');
+    try { event.currentTarget.releasePointerCapture(event.pointerId); } catch (e) { /* 忽略 */ }
+    drag = null;
+    saveStageLayout();
+  };
+  stage.addEventListener('pointerup', end);
+  stage.addEventListener('pointercancel', end);
+
+  const bar = $('stage-layerbar');
+  if (bar) {
+    bar.addEventListener('click', (event) => {
+      const zBtn = event.target.closest('[data-layer-z]');
+      if (zBtn) {
+        setLayerZ(zBtn.dataset.layerZ, Number(zBtn.dataset.dir) || 0);
+        return;
+      }
+      if (event.target.closest('#layer-reset')) resetStageLayout();
+    });
+  }
+}
+
+/** 输出窗口 / 另一个页签改了布局：storage 与 postMessage 两条路都收。 */
+function syncStageFromStorage() {
+  const wasFree = stageFree;
+  stageFree = readStageFree();
+  stageLayout = readStageLayout(room);
+  const html = document.documentElement;
+  const cap = $('stage-caption');
+  const stage = $('stage');
+  const main = $('live-main');
+  if (cap && stage && main) {
+    if (stageFree && cap.parentNode !== stage) stage.appendChild(cap);
+    if (!stageFree && cap.parentNode !== main) main.appendChild(cap);
+  }
+  html.classList.toggle('stage-free', stageFree);
+  const btn = $('toggle-free-layout');
+  if (btn) btn.setAttribute('aria-pressed', String(stageFree));
+  applyStageLayout();
+  const bar = $('stage-layerbar');
+  if (bar) bar.hidden = !stageFree || outputMode;
+  if (wasFree !== stageFree) setCaptionVisible(captionBox() ? captionBox().children.length > 0 : false);
+}
+
 /** 输出窗口里的全屏：顶层窗口，可以稳稳地请求整窗全屏。 */
 function toggleOutputFullscreen() {
   if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
@@ -1112,6 +1387,8 @@ window.addEventListener('message', (event) => {
     // 队列/画面位置是控制页刚改的：storage 事件可能晚一拍，这里主动读一次。
     if (data.speech) syncSpeechFromStorage();
     if (data.videoPos) syncVideoPosFromStorage();
+    // 自由布局：三块图层的位置/大小/层号（控制页拖完立刻推过来）。
+    if (data.stageLayout || data.stageFree) syncStageFromStorage();
   }
 });
 
@@ -1121,6 +1398,11 @@ window.addEventListener('storage', (event) => {
   // 摄像头画面位置：控制页和输出窗口都能拖，任何一方改了另一方立刻跟上。
   if (event.key === VIDEO_POS_KEY && event.newValue) {
     syncVideoPosFromStorage();
+    return;
+  }
+  // 自由布局：开关与三块图层的几何信息。
+  if (event.key === STAGE_FREE_KEY || event.key === STAGE_LAYOUT_KEY) {
+    syncStageFromStorage();
     return;
   }
   if (!outputMode) return;
@@ -1187,6 +1469,11 @@ let speechActiveSince = 0;
 let speechSending = false;     // pump 防重入
 let lastSpeechText = '';       // 连点多个头像时复用同一段当前输入
 let videoPos = { x: 19, y: 18 }; // 摄像头浮层左上角，占主视频位宽/高的百分比
+
+// 自由布局：画面 / 文字框 / 图标栏三块各自的位置、大小、层号（百分比 + z）。
+// 按房间存 localStorage，控制页与独立输出窗口同源共享（storage + postMessage）。
+let stageFree = false;
+let stageLayout = null;         // { main:{x,y,w,h,z}, caption:{...}, roster:{...} }
 
 function showError(err) {
   const box = $('error');
@@ -1550,6 +1837,25 @@ function memberAudioDevice(m) {
   } catch (e) { return m.audio_device || ''; }
 }
 
+/** 编辑已有角色时，保证模型下拉里有它的当前值。
+ *  库里找不到就补一个 option —— 绝不把已有配置悄悄清成"空"。
+ */
+function ensureModelOption(value) {
+  const sel = $('member-model');
+  if (!sel || !value) return;
+  if (Array.from(sel.options).some((o) => o.value === value)) {
+    sel.value = value;
+    return;
+  }
+  let customOpt = null;
+  for (const o of sel.options) if (o.value === MODEL_CUSTOM) customOpt = o;
+  const o = el('option');
+  o.value = value;
+  o.textContent = `${value}（当前设置，模型库里没找到）`;
+  sel.insertBefore(o, customOpt);
+  sel.value = value;
+}
+
 /** 编辑已有角色：载回表单，标题/按钮切成「保存修改」，提交改走 PATCH。 */
 function startEditMember(m) {
   const form = $('member');
@@ -1567,7 +1873,9 @@ function startEditMember(m) {
   set('character', m.character);
   set('background', m.background);
   set('session_key', m.session_key);
-  set('model', m.model);
+  // 模型可能是链接里的旧值，也可能是库里没有的自定义值：先补 option 再选，
+  // 否则这次编辑会把 model 悄悄写成空（下拉里没有那个 value）。
+  ensureModelOption(m.model);
   set('tts_engine', m.tts_engine);
   set('tts_voice', m.tts_voice);
   // 下拉里可能没有当前值（音色列表按"第一个可用引擎"填、不可用引擎被禁用、
@@ -1590,6 +1898,7 @@ function startEditMember(m) {
   const audioSel = $('audio-device-select');
   if (audioSel && audioInputDeviceId) audioSel.value = audioInputDeviceId;
   syncSessionField();
+  syncModelField();
   const title = $('member-form-title');
   if (title) title.textContent = `编辑角色 @${m.display_name || ''}`;
   const submit = $('member-submit');
@@ -1614,6 +1923,7 @@ function cancelEditMember() {
   if (cancel) cancel.hidden = true;
   audioInputDeviceId = '';
   syncSessionField();
+  syncModelField();
   applyMemberFormLocks();
 }
 
@@ -1757,28 +2067,91 @@ async function postSpeak(action) {
   }
 }
 
-/** 拉 /api/models 填 datalist（保留自由输入；拉不到就静默跳过）。 */
+/** 填模型下拉：从成果台自己的 /api/artifacts/models 取 PilotV 已配置的模型库。
+ *
+ * 为什么不再用 /api/models：那条路由在 webui（3001）上，成果台（8799）没有，
+ * 于是 datalist 永远是空的，用户只能手打 provider/model。现在走 gateway 的
+ * model_catalog_list，下拉里就是 pilotdeck.yaml 里真实存在、且可用的模型。
+ * 仍然保留 datalist 供「自定义」兜底：拉不到也不至于没法输入。
+ */
+const MODEL_CUSTOM = '__custom__';
+
 async function loadModels() {
+  const sel = $('member-model');
+  const dl = $('model-options');
+  const hint = $('member-model-hint');
   try {
-    const resp = await fetch('/api/models?includeAuto=true', {
+    const resp = await fetch('/api/artifacts/models?includeAuto=true', {
       credentials: 'same-origin', cache: 'no-store',
     });
-    if (!resp.ok) return;
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
-    const dl = $('model-options');
-    dl.replaceChildren();
-    for (const item of (data.items || [])) {
-      if (item.available === false) continue;
-      const id = String(item.id || '').trim();
-      if (!id) continue;
-      const opt = el('option');
-      opt.value = id;
-      opt.textContent = item.label || id;
-      dl.appendChild(opt);
+    const items = (data.items || []).filter((item) => item && item.id);
+    if (sel) {
+      const keep = sel.value;
+      sel.replaceChildren();
+      const none = el('option');
+      none.value = '';
+      none.textContent = data.default
+        ? `（不指定：用会话默认模型 ${data.default}）`
+        : '（不指定：用该会话自己的默认模型）';
+      sel.appendChild(none);
+      let usable = 0;
+      for (const item of items) {
+        const o = el('option');
+        o.value = String(item.id);
+        // 文案给出 displayName + id：id 才是真正写进配置的值，两个都要看见。
+        const label = item.label && item.label !== item.id
+          ? `${item.label} · ${item.id}` : String(item.id);
+        o.textContent = item.available === false ? `${label}（不可用）` : label;
+        if (item.available === false) o.disabled = true;
+        else usable += 1;
+        sel.appendChild(o);
+      }
+      const custom = el('option');
+      custom.value = MODEL_CUSTOM;
+      custom.textContent = '✎ 自定义（库里没有的模型，手动输入）';
+      sel.appendChild(custom);
+      // 重填后必须保住原来的选择：加载是异步的，用户可能已经在编辑某个角色，
+      // 也可能是"库里没有的自定义模型"——那种值会被 replaceChildren 抹掉，
+      // 不补回来的话下一次保存就把已配的模型悄悄清空了。
+      if (keep === MODEL_CUSTOM) sel.value = MODEL_CUSTOM;
+      else if (keep) ensureModelOption(keep);
+      if (hint) {
+        hint.textContent = usable
+          ? `已从模型库读到 ${usable} 个可用模型`
+          : '模型库是空的：检查 pilotdeck.yaml 的 model.providers';
+      }
+    }
+    if (dl) {
+      dl.replaceChildren();
+      for (const item of items) {
+        if (item.available === false) continue;
+        const id = String(item.id || '').trim();
+        if (!id) continue;
+        const opt = el('option');
+        opt.value = id;
+        opt.textContent = item.label || id;
+        dl.appendChild(opt);
+      }
     }
   } catch (e) {
-    // 模型目录是增强信息，失败不该挡住成员表单自由输入。
+    // 模型目录是增强信息，失败不该挡住成员表单的自由输入。
+    if (hint) hint.textContent = '读不到模型库（gateway 未连接）：可选「自定义」手输';
   }
+  syncModelField();
+}
+
+/** 选了「自定义…」才露出文本框；其它情况把下拉值镜像进隐藏输入。 */
+function syncModelField() {
+  const sel = $('member-model');
+  const field = $('model-custom-field');
+  const input = field ? field.querySelector('input[name=model_custom]') : null;
+  if (!sel) return;
+  const custom = sel.value === MODEL_CUSTOM;
+  if (field) field.hidden = !custom;
+  if (input && custom && !input.value) input.value = '';
+  if (input) input.required = false;
 }
 
 /** SSE 事件到来时只重拉数据，不重连 SSE（select 会关闭连接）。 */
@@ -1852,24 +2225,60 @@ function captionAuthorOf(m) {
   return '发言';
 }
 
-/** 直播字幕：把最新一条发言叠到直播舞台上。转录区已隐藏，这是观众（含 OBS
- *  输出窗口）唯一看文字的地方。文字一律 textContent，不碰 innerHTML。 */
-function renderCaption(all) {
+/** 直播文字框：把最近的对话按行铺进 #caption-lines，框内自动滚到最新一条。
+ *
+ * 为什么不再是"只显示最后一句"：自由布局里这是一个可以拖大拖小的**文字框**，
+ * 用户要的是"设定好区域，文字在里面滚动、实时看到最新内容"。只留一句的话，
+ * 把这个框拖大也只是白底一片，等于没做。
+ * 仍然只用 textContent —— 外部文本不进 innerHTML。
+ */
+const CAPTION_MAX_LINES = 16;
+
+function captionBox() {
+  return $('caption-lines');
+}
+
+function captionScrollToBottom() {
+  const box = captionBox();
+  if (box) box.scrollTop = box.scrollHeight;
+}
+
+/** 一行字幕：署名 + 正文（live 行额外带打字光标）。 */
+function captionLineNode(author, text, opts) {
+  const opt = opts || {};
+  const line = el('div', 'caption-line');
+  if (opt.live) line.classList.add('is-live');
+  if (opt.final) line.classList.add('is-final');
+  if (author) line.appendChild(el('span', 'caption-author', author + '：'));
+  line.appendChild(el('span', 'caption-text', text));
+  if (opt.live && !opt.final) line.appendChild(el('span', 'caption-caret', ''));
+  return line;
+}
+
+/** 字幕框的显隐：自由布局下永远显示（空框也要能选中、拖大小）。 */
+function setCaptionVisible(hasLines) {
   const cap = $('stage-caption');
   if (!cap) return;
+  cap.classList.toggle('is-empty', !hasLines);
+  cap.hidden = !hasLines && !stageFree;
+}
+
+function renderCaption(all) {
+  const cap = $('stage-caption');
+  const box = captionBox();
+  if (!cap || !box) return;
   // 实时识别/输入预览正占据舞台时不要覆盖它：用户正看到的就是"正在说的话"，
   // 被一条落库消息顶掉会显得话没说完就消失。发送成功后会显式 clearLiveCaption()。
   if (liveCaptionOn) return;
-  const last = all && all.length ? all[all.length - 1] : null;
-  if (!last || !(last.text || '').trim()) {
-    cap.hidden = true;
-    cap.replaceChildren();
-    return;
+  const recent = (all || []).filter((m) => (m.text || '').trim())
+    .slice(-CAPTION_MAX_LINES);
+  box.replaceChildren();
+  for (const m of recent) {
+    box.appendChild(captionLineNode(captionAuthorOf(m), m.text));
   }
-  const author = el('span', 'caption-author', captionAuthorOf(last) + '：');
-  const text = el('span', 'caption-text', last.text);
-  cap.replaceChildren(author, text);
-  cap.hidden = false;
+  cap.classList.remove('is-live', 'is-final');
+  setCaptionVisible(recent.length > 0);
+  captionScrollToBottom();
 }
 
 function renderMessage(m) {
@@ -1950,6 +2359,9 @@ async function select(id) {
   members = data.members || [];
   roomData = data.room || null;
   recentDeliveries = data.deliveries || [];
+  // 自由布局按房间独立记忆：换房间就把这一间自己的几何信息读出来。
+  stageLayout = readStageLayout(id);
+  applyStageLayout();
   $('title').textContent = data.room.name;
   $('room-id').textContent = data.room.id;
   $('bulletin').textContent = data.room.bulletin || '';
@@ -2185,40 +2597,41 @@ function syncAsrEngineUi() {
 
 /* ---- 直播舞台上的实时字幕 ---- */
 
-/** 实时字幕：和落库消息共用 #stage-caption，但加 .is-live 标记。
- *  进行中带跳动光标；结束时转 .is-final，留最后一句话在屏上给观众看。 */
+/** 实时字幕：和落库消息共用文字框，但那一行加 .is-live 标记。
+ *  进行中带跳动光标；结束时转 .is-final 留在框里给观众看。
+ *  历史行不因为来了实时行就消失 —— 框里的内容是"滚动的最新几条"。 */
 function renderLiveCaption(text, opts) {
   const cap = $('stage-caption');
-  if (!cap) return;
+  const box = captionBox();
   const body = String(text == null ? '' : text);
   if (!body.trim()) { clearLiveCaption(); return; }
   liveCaptionOn = true;
+  if (!cap || !box) return;
+  for (const old of Array.from(box.querySelectorAll('.caption-line.is-live'))) old.remove();
   const who = (opts && opts.author) || hostAuthorName();
   const final = !!(opts && opts.final);
-  cap.replaceChildren(
-    el('span', 'caption-author', who + '：'),
-    el('span', 'caption-text', body),
-  );
-  // 光标只在「还没定稿」时出现：定稿后再闪就是在骗人。
-  if (!final) cap.appendChild(el('span', 'caption-caret', ''));
+  box.appendChild(captionLineNode(who, body, { live: true, final }));
   cap.classList.add('is-live');
   cap.classList.toggle('is-final', final);
-  cap.hidden = false;
+  setCaptionVisible(true);
+  captionScrollToBottom();
 }
 
 function clearLiveCaption() {
   const cap = $('stage-caption');
+  const box = captionBox();
   liveCaptionOn = false;
-  if (!cap) return;
-  cap.classList.remove('is-live', 'is-final');
-  cap.hidden = true;
-  cap.replaceChildren();
+  if (cap) cap.classList.remove('is-live', 'is-final');
+  if (box) {
+    for (const old of Array.from(box.querySelectorAll('.caption-line.is-live'))) old.remove();
+  }
+  setCaptionVisible(box ? box.children.length > 0 : false);
 }
 
 /** 字幕的当前文字（给"停止时是否要清空"判断用）。 */
 function liveCaptionText() {
-  const cap = $('stage-caption');
-  const span = cap && cap.querySelector('.caption-text');
+  const box = captionBox();
+  const span = box && box.querySelector('.caption-line.is-live .caption-text');
   return span ? (span.textContent || '') : '';
 }
 
@@ -2813,10 +3226,20 @@ if ($('member-input-mode')) {
   $('member-input-mode').onchange = syncSessionField;
   syncSessionField();
 }
+if ($('member-model')) {
+  $('member-model').onchange = syncModelField;
+  syncModelField();
+}
 
 onForm('member', async (data) => {
   if (!room) throw new Error('请先选一个房间');
   const editing = editingMemberId;
+  // 模型取值：下拉选的是库里的 id；选「自定义」才读文本框。
+  // 空值 = 不指定（用会话默认模型），由下面的"空值删除"循环剔掉。
+  const pickedModel = (data.model || '').trim();
+  const model = pickedModel === MODEL_CUSTOM
+    ? (data.model_custom || '').trim()
+    : pickedModel;
   const body = {
     display_name: data.display_name,
     input_mode: data.input_mode || 'model',
@@ -2826,7 +3249,7 @@ onForm('member', async (data) => {
     character: (data.character || '').trim(),
     background: (data.background || '').trim(),
     session_key: (data.session_key || '').trim(),
-    model: (data.model || '').trim(),
+    model,
     tts_engine: (data.tts_engine || '').trim(),
     tts_voice: (data.tts_voice || '').trim(),
   };
@@ -2995,6 +3418,14 @@ $('toggle-orientation').onclick = () => {
 
 /** 输出窗口：控制页弹出它；窗口内按钮是全屏和关闭。 */
 $('open-output').onclick = openOutputWindow;
+
+// 自由布局开关：三块图层可拖可缩放可调前后层（位置按房间记住）。
+if ($('toggle-free-layout')) {
+  $('toggle-free-layout').onclick = () => {
+    applyStageFree(!stageFree);
+    closeStageMenus(null);
+  };
+}
 $('output-fullscreen').onclick = toggleOutputFullscreen;
 $('output-close').onclick = () => window.close();
 
@@ -3113,6 +3544,13 @@ videoPos = readVideoPos();
 applyVideoPos();
 initVideoDrag();
 syncVideoWrap();
+
+// 自由布局：先按上次的选择恢复（输出窗口也走这一条，所以两边看到的完全一致），
+// 再挂图层拖动/缩放手柄。房间还没选时 stageLayout 用默认值，选完房间再按房间读。
+stageFree = readStageFree();
+stageLayout = readStageLayout(room);
+applyStageFree(stageFree, { silent: true });
+initLayerEditing();
 
 /** 启动：URL 指定的房间 > 上次打开的房间 > 列表第一个。
  *  嵌入模式下 URL 一定有 room（左侧栏点哪间就是哪间）；没有就停在空态，
