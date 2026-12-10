@@ -939,6 +939,54 @@ class HostInterjectionTests(unittest.IsolatedAsyncioTestCase):
         await o._resume_member(self.rid, self.b["member_id"], interject)
         self.assertEqual(len(gw.submits), before)
 
+    async def test_casual_ack_does_not_interrupt(self):
+        """主持人只是"嗯 / 对 / 好的 / 有道理"→ 谁都不打断，agent 继续念完。"""
+        for text in ("嗯", "嗯嗯", "对", "好的", "有道理", "我觉得这个可以", "哈哈", "OK"):
+            with self.subTest(text=text):
+                self.tearDown(); self.setUp()
+                gw = FakeGateway(busy=True)
+                o, first = await self._awaiting_b(gw)
+                before = len(gw.submits)
+                before_state = self.store.delivery_state(
+                    self.rid, first["seq"], self.b["member_id"])["state"]
+                ack = self._host_says(text)
+                await o._handle({"room_id": self.rid, "message": ack})
+                self.assertEqual(len(gw.aborts), 0, f"{text!r} 不该 abort 正在飞的 turn")
+                self.assertEqual(len(gw.submits), before, f"{text!r} 不该重新投递")
+                room = self.store.get_room(self.rid)
+                self.assertEqual(room["speak_state"], "awaiting", f"{text!r} 后应继续等回写")
+                self.assertNotIn(self.rid, o._resume_tasks, f"{text!r} 不该挂续说任务")
+                d = self.store.delivery_state(self.rid, first["seq"], self.b["member_id"])
+                self.assertEqual(d["state"], before_state, "被打断者的投递状态不该变")
+
+    async def test_ack_message_still_reaches_transcript(self):
+        """附和也要落库、也要记 listening（前端要看得见"这句收到了"）。"""
+        gw = FakeGateway()
+        o, _first = await self._awaiting_b(gw)
+        ack = self._host_says("嗯")
+        await o._handle({"room_id": self.rid, "message": ack})
+        room = self.store.get_room(self.rid)
+        # 除正在发言的那位，其他成员都该有一条 listening
+        others = [m["member_id"] for m in room["members"]
+                  if m["member_id"] != self.b["member_id"]]
+        states = [self.store.delivery_state(self.rid, ack["seq"], mid) for mid in others]
+        self.assertTrue(any(d and d["state"] == "listening" for d in states),
+                        "附和消息至少要记一条 listening")
+
+    async def test_directive_that_looks_like_ack_still_interrupts(self):
+        """带导播字眼的一律不算附和：'好的，我们继续' 仍然打断并推进轮次。"""
+        for text in ("好的，那我们继续", "好，下一个", "嗯，你接着讲"):
+            with self.subTest(text=text):
+                self.tearDown(); self.setUp()
+                gw = FakeGateway(busy=True)
+                o, first = await self._awaiting_b(gw)
+                said = self._host_says(text)
+                await o._handle({"room_id": self.rid, "message": said})
+                self.assertEqual(len(gw.aborts), 1, f"{text!r} 应该打断")
+                d = self.store.delivery_state(self.rid, first["seq"],
+                                              self.b["member_id"])
+                self.assertEqual(d["state"], "interrupted")
+
     async def test_resume_instruction_forbids_repeating(self):
         room = self.store.get_room(self.rid)
         member = next(m for m in room["members"]

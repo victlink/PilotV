@@ -286,6 +286,18 @@ def main():
         "def _schedule_resume", "async def _resume_after", "def _resume_member",
         "_RESUME_HINT", "resume=True",
     ])
+    # 第七轮：随口附和（嗯/对/好的…）不打断；声音只在输出窗口放。
+    check("rooms.js", text["js"], [
+        "return voiceEnabled && autoplayAgent && outputMode",
+        "function markVoiceBlocked", "function unblockVoice",
+    ])
+    check("orchestrator", orch_text, [
+        "def _is_casual_ack", "_ACK_WORDS",
+    ])
+    # 回归闸门：语音只在输出窗口放 —— 控制页一旦也播，两边就是双份声音。
+    if "voiceEnabled && autoplayAgent && !outputMode" in text["js"]:
+        failures.append(
+            "rooms.js: 控制页又在自己放语音（会和输出窗口叠成双份声音）")
     # 回归闸门：逐条消息各挂一个 <audio> 会自动播，多 agent 时必然叠音/循环念
     if "function renderAudio" in text["js"]:
         failures.append(

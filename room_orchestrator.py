@@ -75,6 +75,24 @@ ROOM_SPEAK_TIMEOUT_SEC = int(os.environ.get("PILOTV_ROOM_SPEAK_TIMEOUT_SEC", "24
 # 单个「停」也算：真实口令是「停一下 / 停停 / 先停」，写死"停止"会漏掉最口语的那句。
 _INTERRUPT_RE = re.compile(r"(打断|停|打住|interrupt)", re.IGNORECASE)
 
+# 主持人的「随口附和」：嗯/对/好的/有道理/哈哈… 这类只是点头，不是导播指令。
+# 为什么必须单独识别：现在"主持人一开口就打断"是很强的行为，主持人每"嗯"一声
+# 都会让正在念稿的 agent 静默、1.5s 后再被叫起来"接着说不重复"—— 观众看到的是
+# 画面和声音一起抖动，而主持人本意只是表示"我在听"。
+# 判据刻意保守（整句只由应和词 + 语气助词构成才算），宁可漏判也不能把真正的
+# "停 / 换人 / 你来说" 当成附和。
+_ACK_WORDS = (
+    "原来如此", "太棒了", "说得对", "有道理", "有意思", "好的", "好滴", "好啊",
+    "好吧", "行的", "行吧", "可以啊", "确实", "没错", "同意", "赞同", "收到",
+    "明白", "了解", "厉害", "漂亮", "不错", "真好", "挺好", "精彩", "嗯", "恩",
+    "对", "是", "好", "行", "可以", "哈哈", "哈", "呵", "赞", "牛", "棒",
+    "okay", "ok", "yes", "nice", "good",
+)
+# 剩下的只能是语气助词/口头填充字：这些不携带任何"谁来说/要不要停"的信息。
+_ACK_FILLERS = set("我也这那个句话真的很挺就太啊呀哦喔的了吧呢么嘛觉得都")
+# 出现这些字就说明主持人在导播（换人、刹车、让人开口），绝不是附和。
+_ACK_DIRECTIVE_RE = re.compile(r"(停|打断|下一位|下一个|继续|换|你|说|讲|先|等|来吧|接)", re.IGNORECASE)
+
 # 主持人插话后，被打断的成员隔多久自动接着说下去。
 # 为什么需要它：主持人一开口就让正在说的 agent 静默（见 _handle_rollcall），
 # 但"静默"不等于"这一轮作废" —— 他得等主持人把这句话说完再接着说完。
@@ -100,6 +118,34 @@ RECONNECT_MAX = float(os.environ.get("PILOTV_ROOM_RECONNECT_MAX", "30.0"))
 RECONNECT_HEALTH = float(os.environ.get("PILOTV_ROOM_RECONNECT_HEALTH", "1.0"))
 # 单次连接尝试的上限。连不上就别把启动卡住 —— 剩下的交给后台重试。
 CONNECT_GRACE = float(os.environ.get("PILOTV_ROOM_CONNECT_GRACE", "5.0"))
+
+
+def _is_casual_ack(text: str) -> bool:
+    """主持人是不是只是"随口附和"（嗯 / 对 / 好的 / 有道理 / 哈哈…）。
+
+    用途：语音室里"主持人一开口就打断当前发言人"是很强的行为，但主持人
+    一边听一边点头（"嗯""对""有道理"）也会触发它 —— agent 被打断、1.5s 后
+    再被叫起来"接着说，不要重复"，观众看到画面和声音一起抖。
+
+    判据刻意保守：
+      1. 去掉标点后不超过 16 个字；
+      2. 把整句里出现的应和词全部剔除，剩下的必须只是语气助词/口头填充字；
+      3. 剩下的部分一旦出现"停 / 打断 / 换 / 继续 / 你 / 说 / 讲 / 先 / 等"
+         这类导播字眼，一律判为**不是**附和。
+    宁可按"不是附和"处理（打断一次）也不能把"停""换人"当成点头。
+    """
+    norm = re.sub(r"[\s，。！？、,.!?~～…—\-\"'“”‘’（）()\[\]]+", "", (text or "")).lower()
+    if not norm or len(norm) > 16:
+        return False
+    rest = norm
+    for word in sorted(_ACK_WORDS, key=len, reverse=True):
+        if word and word in rest:
+            rest = rest.replace(word, "")
+    if not rest:
+        return True
+    if _ACK_DIRECTIVE_RE.search(rest):
+        return False
+    return all(ch in _ACK_FILLERS for ch in rest)
 
 
 class GatewayError(RuntimeError):
@@ -791,6 +837,13 @@ class RoomOrchestrator:
                                         text, re.IGNORECASE))
             said_stop = bool(_INTERRUPT_RE.search(text))
             interrupted_mid = ""
+            # ★ 随口附和（嗯 / 对 / 好的 / 有道理…）不是导播指令：不打断任何人。
+            #   这条分支必须在"一开口就打断"之前，否则主持人每点一次头，
+            #   正在念稿的 agent 都会被静默 + 之后续说一遍，画面声音一起抖。
+            #   落一条 listening 只是让前端看得出来"这句收到了"，不动发言状态。
+            if not mentioned and _is_casual_ack(text):
+                self._record_listening(room, msg)
+                return
             # ★ 主持人**一开口**就打断，不再要求他说「停/打断」。
             #   用户实测的场景：agent 正在念稿，主持人插一句"等一下"完全没人理；
             #   多个人一起念起来之后更收不了场。规则改成"谁在主导"：

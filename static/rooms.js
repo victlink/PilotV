@@ -1527,6 +1527,8 @@ async function setVoiceEnabled(on) {
     return;
   }
   await loadTranscript();
+  // 声音在输出窗口放：开关变化必须立刻告诉它（否则它还在按旧状态播/不播）。
+  notifyOutput({ voice: next });
 }
 
 /** 从 URL 读初始形态，返回 URL 指定的房间 id（没有就 null）。 */
@@ -1553,6 +1555,12 @@ window.addEventListener('message', (event) => {
     syncOutputVideo();
     // 队列是控制页刚改的：storage 事件可能晚一拍，这里主动读一次。
     if (data.speech) syncSpeechFromStorage();
+    // 语音开关也归控制页管（声音由本窗口放，但开/关是控制页的决定）。
+    if (typeof data.voice === 'boolean' && data.voice !== voiceEnabled) {
+      voiceEnabled = data.voice;
+      autoplayAgent = data.voice;
+      if (!voiceEnabled) { voiceQueue = []; stopVoice(); }
+    }
     // 舞台布局：三块图层的位置/大小/层号 + 画面取景（控制页拖完立刻推过来）。
     if (data.stageLayout || data.stageFree) syncStageFromStorage();
   }
@@ -1645,13 +1653,63 @@ function ensureVoiceAudio() {
   return voiceAudio;
 }
 
+/* ---- 主持人的「随口附和」----
+ * 后端 room_orchestrator._is_casual_ack 用同一套判据决定"这句不打断"。
+ * 前端必须同步一份：否则主持人"嗯"一声，后端没打断，这边却照样把
+ * 正在播的 agent 语音掐掉 —— 观众听到的就是话说到一半被切断。
+ * 判据（与后端一比一）：去标点后 ≤16 字；剔除应和词后只剩语气助词；
+ * 剩下部分一旦含"停/换/继续/你/说/讲/先/等"就一律不算附和。 */
+const ACK_WORDS = ['原来如此', '太棒了', '说得对', '有道理', '有意思', '好的', '好滴',
+  '好啊', '好吧', '行的', '行吧', '可以啊', '确实', '没错', '同意', '赞同', '收到',
+  '明白', '了解', '厉害', '漂亮', '不错', '真好', '挺好', '精彩', '嗯', '恩', '对',
+  '是', '好', '行', '可以', '哈哈', '哈', '呵', '赞', '牛', '棒',
+  'okay', 'ok', 'yes', 'nice', 'good'];
+const ACK_FILLERS = new Set('我也这那个句话真的很挺就太啊呀哦喔的了吧呢么嘛觉得都'.split(''));
+const ACK_DIRECTIVE = /(停|打断|下一位|下一个|继续|换|你|说|讲|先|等|来吧|接)/;
+
+function isCasualAck(text) {
+  const norm = String(text || '')
+    .replace(/[\s，。！？、,.!?~～…—\-"'“”‘’（）()\[\]]+/g, '')
+    .toLowerCase();
+  if (!norm || norm.length > 16) return false;
+  let rest = norm;
+  for (const w of ACK_WORDS.slice().sort((a, b) => b.length - a.length)) {
+    if (w && rest.includes(w)) rest = rest.split(w).join('');
+  }
+  if (!rest) return true;
+  if (ACK_DIRECTIVE.test(rest)) return false;
+  return Array.from(rest).every((ch) => ACK_FILLERS.has(ch));
+}
+
 function voicePlayable() {
-  // 输出窗口是给 OBS 采的：声音由控制页放，两个窗口都放就会叠音。
-  return voiceEnabled && autoplayAgent && !outputMode;
+  // ★ 声音只在「输出窗口」放（?output=1，那是拖进 OBS 的那个源）。
+  //   控制页不再发声：两边都放就是双份声音/回声，而且控制页里主持人自己
+  //   说话时会被自己的 agent 声音盖住，根本没法导播。
+  return voiceEnabled && autoplayAgent && outputMode;
+}
+
+/* 浏览器的自动播放策略可能拦住"没有用户手势就出声"。
+   OBS 的 CEF 默认放行（--autoplay-policy=no-user-gesture-required），
+   但用普通浏览器窗口预览时会被拦：把这条放回队头，等第一次点击/按键再放，
+   期间绝不空转重试（空转重试就会变成用户抱怨的"循环念"）。 */
+let voiceBlocked = false;
+
+function unblockVoice() {
+  voiceBlocked = false;
+  document.removeEventListener('pointerdown', unblockVoice, true);
+  document.removeEventListener('keydown', unblockVoice, true);
+  pumpVoice();
+}
+
+function markVoiceBlocked() {
+  if (voiceBlocked) return;
+  voiceBlocked = true;
+  document.addEventListener('pointerdown', unblockVoice, true);
+  document.addEventListener('keydown', unblockVoice, true);
 }
 
 function pumpVoice() {
-  if (voicePlaying) return;
+  if (voicePlaying || voiceBlocked) return;
   if (!voicePlayable()) { voiceQueue = []; return; }
   const item = voiceQueue.shift();
   if (!item) return;
@@ -1659,9 +1717,17 @@ function pumpVoice() {
   voicePlaying = item;
   voiceDone.add(item.seq);
   try { a.src = item.url; } catch (e) { voicePlaying = null; return; }
-  a.play().catch(() => {
-    // 浏览器 autoplay 策略可能拦（页面还没有用户手势）：跳过，不排队重试。
+  a.play().catch((err) => {
+    // 没播成：撤销"已播"标记（否则这条永远哑了）。
     voicePlaying = null;
+    voiceDone.delete(item.seq);
+    if (err && err.name === 'NotAllowedError') {
+      // 只有"自动播放被策略拦"才值得等用户手势：把这条放回队头，别空转重试。
+      if (!voiceQueue.some((q) => q.seq === item.seq)) voiceQueue.unshift(item);
+      markVoiceBlocked();
+      return;
+    }
+    // 其余（文件坏了 / 格式不支持 / 被 pause 打断）直接跳过，不重试 —— 重试就是"循环念"。
     pumpVoice();
   });
 }
@@ -1713,6 +1779,7 @@ function resetVoice() {
   voicePlaying = null;
   voiceDone.clear();
   voicePriming = true;
+  voiceBlocked = false;
   if (voiceAudio) {
     try { voiceAudio.pause(); voiceAudio.removeAttribute('src'); } catch (e) { /* 忽略 */ }
   }
@@ -2691,12 +2758,15 @@ function connectStream(id) {
   });
   stream.addEventListener('room.message', (event) => {
     clearMirrorDraft();
-    // 主持人一开口就让正在播的 agent 语音让路：后端也会打断（room.speak
+    // 主持人真的插话就让正在播的 agent 语音让路：后端也会打断（room.speak
     // interrupted），但那条事件要绕一圈；这里先静音，观众不会听到"两个人同时说"。
+    // 但"随口附和"（嗯 / 对 / 好的…）不算插话：后端没打断，这里更不能掐声音，
+    // 否则 agent 一句话说到一半就被切断，听起来正是"断断续续"。
     let payload = null;
     try { payload = JSON.parse((event && event.data) || '{}'); } catch (e) { payload = null; }
     const m = payload && payload.message;
-    if (m && voicePlaying && (m.source || '') !== 'agent' && (m.role || '') !== 'bot') {
+    if (m && voicePlaying && (m.source || '') !== 'agent' && (m.role || '') !== 'bot'
+        && !isCasualAck(m.text)) {
       stopVoice();
     }
     refreshRoom().catch(showError);
