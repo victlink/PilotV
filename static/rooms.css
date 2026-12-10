@@ -654,16 +654,20 @@ html.orient-landscape #stage {
   pointer-events: none;
 }
 
-/* 左下身份徽标 / 右下「回主持」：压在画面上，别让它们撑高主位。 */
+/* 身份徽标 +「回主持」：压在画面上，别让它们撑高主位。
+   注意位置是**左上角、竖着排**：画布改成单画布三层叠加后，对话窗（z2）默认
+   压在画布下方，画面层（z1）左下角那排徽标连「回主持」按钮都会被它盖住点不到。
+   左上角除了「主视频」小标签之外是空的（图层抓手在顶部居中）。 */
 .live-main-bar {
   position: absolute;
   left: 10px;
-  right: 10px;
-  bottom: 10px;
+  top: 40px;
+  right: auto;
+  bottom: auto;
   display: flex;
-  align-items: center;
-  gap: 8px;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
   pointer-events: none;
 }
 .live-main-bar .switch { pointer-events: auto; }
@@ -720,6 +724,16 @@ html.orient-landscape #stage {
 #stage .live-tile .tile-status { font-size: 10px; line-height: 1.35; }
 #stage .live-tile .tile-name { max-width: 100%; }
 #stage .live-tile .tile-status { max-width: 100%; white-space: normal; }
+/* 图标栏里的名字只占"头像右边那一小条"（竖屏实测只有 20–30px）：允许换行就会
+   被拆成一字一行、第二行还会被卡片裁掉。统一单行 + 省略号，完整名字看点名提示。 */
+#stage-roster-list .live-tile .tile-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 卡片里已经有「↗ 主位」按钮了，名字后面那截「· 主位」在窄列里纯属碍事
+   （竖屏名字列只有 30px 出头，"主持人 · 主位" 会被截成"主持…"）。 */
+#stage-roster-list .live-tile.is-main .tile-name::after { content: none; }
 /* 图标还在图标栏里时不需要它自己的抓手（那是"拖出图标栏"之后才用的），
    否则每个图标左上角都顶着一个 ✥，既挡头像又容易误拖。 */
 #stage-roster-list .live-tile .layer-grip,
@@ -917,7 +931,8 @@ html.orient-portrait #stage-roster-list .live-tile {
   width: 100%;
   grid-template-rows: auto auto;
   justify-items: stretch;
-  padding: 5px 5px 4px;
+  /* 左右各留 4px：竖屏名字列一共才 40px 出头，5px 时"主持人"会差 1px 被切成"主持…" */
+  padding: 5px 4px 4px;
 }
 html.orient-portrait #stage-roster-list .tile-pin {
   grid-template-columns: auto minmax(0, 1fr);
@@ -1445,7 +1460,10 @@ html.stage-free #stage .stage-layer:not(.is-dragging):not(.is-resizing) {
 }
 html.stage-free #stage .live-rail {
   padding: 0;
-  background: color-mix(in srgb, var(--panel) 10%, transparent);
+  /* 不要给图层框加底色：它是叠在摄像头画面上的（画面铺满整块画布），
+     10% 的灰底会把底下的画面整体压暗一块，还会把画面层左上角的「主持」徽标
+     染成蓝灰色。图层范围用虚线框表示就够了。 */
+  background: transparent;
   border-radius: 12px;
 }
 html.stage-free #stage .live-rail-list {
@@ -1455,7 +1473,9 @@ html.stage-free #stage .live-rail-list {
   padding: 26px 4px 4px;
 }
 html.stage-free.orient-landscape #stage .live-rail-list {
-  padding: 26px 4px 4px 4px;
+  /* 横屏图标行占着画布顶部整条，画面层的「主持」徽标正好在左上角 ——
+     左边留出 62px 给它，卡片就不会压上去。 */
+  padding: 26px 4px 4px 62px;
 }
 
 /* 图层抓手：只有编辑态出现。✥ 拖整块；✂ 拖取景；角上的斜纹是从那一侧缩放。 */
@@ -1535,53 +1555,70 @@ html.stage-free .stage-layer.is-dragging { cursor: grabbing; }
   z-index: 6;
   pointer-events: none;
 }
-.stage-icons .live-tile {
+/* 单个图标脱离图标栏后，外观跟栏里的卡片**完全一致**（同一套磨砂面板 + 深色文字），
+   只是布局回到竖排（头像在上、名字/状态在下）—— 它现在是画面上的一枚独立图标。
+   这里的每条规则都必须带 #stage 前缀：`#stage .live-tile` 是 id 选择器，
+   光写 `.stage-icons .live-tile` 压不过它，之前吃过的两个亏：
+   1) 背景被 86% 面板色盖回来，而文字是 #fff → 白字贴白底，几乎看不见；
+   2) 头像尺寸被 `#stage .live-tile .tile-avatar { width:40px }` 压死，
+      拖大图标只有框变大、头像和字不跟着变（cqw 全失效）。 */
+#stage .stage-icons .live-tile {
   position: absolute;
   pointer-events: auto;
-  width: 22%;
-  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  width: 26%;
+  min-width: 64px;
+  border-radius: 12px;
+  padding: 6px 4px 5px;
+  gap: 3px;
+  /* 深色半透明底 + 白字：这枚图标是"压在摄像头画面上"的，浅色面板在亮画面上
+     会糊成一团白（白底白字直接看不见）。深底任何画面下都立得住。 */
+  background: rgb(0 0 0 / 55%);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgb(255 255 255 / 16%);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 38%);
+  color: #fff;
+  cursor: grab;
   /* 拖着图标划过文字时别把名字选成蓝底（pointerdown 不 preventDefault，
      否则浏览器不会再补 click，点名就点不动了）。 */
   user-select: none;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: #fff;
-  cursor: grab;
-  /* 图标内部的字号/头像尺寸按"图标自身宽度"缩放（cqw），
-     所以拖角放大图标时，头像和名字一起变大，而不是只有框变大。 */
+  /* 字号/头像按"图标自身宽度"缩放（cqw）：拖角放大时头像和字一起变大。 */
   container-type: inline-size;
   touch-action: none;
 }
-.stage-icons .live-tile .tile-pin { padding: 4px; border-radius: 8px; }
-/* 字号用 max(px, cqw)：图标缩得很小时按 px 保底，否则 6px 的字根本看不清；
-   放大时跟着图标一起变大（cqw = 图标自身宽度的 1%）。 */
-.stage-icons .live-tile .tile-avatar {
-  width: 58cqw;
-  height: 58cqw;
-  min-width: 44px;
-  min-height: 44px;
-  font-size: max(18px, 24cqw);
-  box-shadow: 0 2px 10px rgb(0 0 0 / 45%);
+#stage .stage-icons .live-tile .tile-pin { padding: 0; gap: 2px; }
+/* 字号用 max(px, cqw)：缩到最小时按 px 保底（6px 的字没法看），放大时跟着变大。 */
+#stage .stage-icons .live-tile .tile-avatar {
+  width: 54cqw;
+  height: 54cqw;
+  min-width: 34px;
+  min-height: 34px;
+  font-size: max(15px, 22cqw);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 32%);
 }
-.stage-icons .live-tile .tile-name {
+#stage .stage-icons .live-tile .tile-name {
   max-width: 100%;
-  font-size: max(11px, 10cqw);
-  text-shadow: 0 1px 3px rgba(0, 0, 0, .85);
+  font-size: max(10px, 9cqw);
+  color: #fff;
+  text-shadow: 0 1px 3px rgb(0 0 0 / 55%);
 }
-.stage-icons .live-tile .tile-status {
+#stage .stage-icons .live-tile .tile-status {
   max-width: 100%;
-  font-size: max(9px, 8.5cqw);
-  color: rgba(255, 255, 255, .86);
-  text-shadow: 0 1px 3px rgba(0, 0, 0, .85);
+  font-size: max(9px, 8cqw);
+  color: rgb(255 255 255 / 82%);
+  text-shadow: 0 1px 3px rgb(0 0 0 / 55%);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.stage-icons .live-tile .tile-queue-no { font-size: max(9px, 9cqw); padding: 0 2cqw; }
-.stage-icons .live-tile .tile-mute,
-.stage-icons .live-tile .tile-focus { font-size: max(9px, 8cqw); padding: 0 4px; }
+#stage .stage-icons .live-tile .tile-queue-no { font-size: max(9px, 8cqw); padding: 0 2cqw; }
+#stage .stage-icons .live-tile .tile-actions { gap: 2px; }
+#stage .stage-icons .live-tile .tile-mute,
+#stage .stage-icons .live-tile .tile-focus { font-size: max(9px, 7.5cqw); padding: 0 4px; }
 .stage-icons .live-tile .layer-resize {
-  right: -2px;
-  bottom: -2px;
-  border-radius: 4px;
+  /* 手柄挪到卡片**外面**的右下角：压在卡片里会盖住「↗ 主位」按钮点不到 */
+  right: -9px;
+  bottom: -9px;
+  border-radius: 6px;
   background-color: rgb(0 0 0 / 45%);
 }
 .stage-icons .live-tile .layer-grip {

@@ -938,7 +938,9 @@ const ICON_FREE_Z = 7;
 const STAGE_LAYOUT_DEFAULT_PORTRAIT = {
   main: { x: 0, y: 0, w: 100, h: 100, z: 1, px: 50, py: 50 },
   caption: { x: 3, y: 74, w: 94, h: 22, z: 2, px: 50, py: 50 },
-  roster: { x: 69, y: 3, w: 29, h: 70, z: 3, px: 50, py: 50 },
+  // 图标列给到 31%：29% 时列宽只有 86px，名字列被挤到 20 多像素、
+  // 状态徽标（禁言/主持）也要折两行。31% 刚好让"头像 + 两三个字 + 两枚徽标"同排。
+  roster: { x: 66, y: 3, w: 32, h: 70, z: 3, px: 50, py: 50 },
 };
 /** 常用构图（横屏）：画面铺满 → 对话窗在下沿 → 图标横排占满顶部一行。 */
 const STAGE_LAYOUT_DEFAULT_LANDSCAPE = {
