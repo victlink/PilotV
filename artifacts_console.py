@@ -3145,6 +3145,51 @@ def voice_asr_status() -> dict:
 # 否则用户会以为自己麦克风坏了。
 _LOCAL_ASR_FORMATS = {".wav", ".mp3", ".flac"}
 
+# 语音上传目录保留多少个文件。
+# 句级流式转写（VAD 分句，一句一个请求）在场时，uploads 每分钟能进十几个文件：
+# 不设上限，一天就是几千个。这里只保留最近的若干个，够复现问题就行 ——
+# 这些是**程序自己产生的中间件**，不是用户上传的素材，删它们没有副作用。
+VOICE_UPLOAD_KEEP = int(os.environ.get("PILOTV_VOICE_UPLOAD_KEEP", "300"))
+
+
+def _prune_voice_uploads(out_dir: str, keep: int = 0) -> int:
+    """只留最近 keep 个音频上传，返回删掉的数量。
+
+    只认 `_read_voice_upload` 自己生成的名字（12 位 hex 前缀 + 音频扩展名），
+    目录里放了别的东西不会被误删。出错一律吞掉：清理失败不该让转写失败 ——
+    磁盘满了是运维问题，不是这条语音消息的问题。
+    """
+    keep = keep or VOICE_UPLOAD_KEEP
+    if keep <= 0:
+        return 0
+    try:
+        entries = []
+        with os.scandir(out_dir) as it:
+            for entry in it:
+                if not entry.is_file():
+                    continue
+                name = entry.name
+                stem, dot, ext = name.partition("-")
+                if not dot or ext.rsplit(".", 1)[-1].lower() not in (
+                        "wav", "mp3", "flac", "webm", "m4a", "ogg"):
+                    continue
+                if len(stem) != 12 or any(c not in "0123456789abcdef" for c in stem):
+                    continue
+                entries.append((entry.stat().st_mtime, entry.path))
+        if len(entries) <= keep:
+            return 0
+        entries.sort(reverse=True)
+        removed = 0
+        for _mtime, path in entries[keep:]:
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+        return removed
+    except OSError:
+        return 0
+
 
 def _voice_error(exc, fallback_status=502):
     """把 ASR/TTS 的 kind 翻成 HTTP 状态码。
@@ -3287,6 +3332,8 @@ async def _read_voice_upload(request):
                     fields[field.name] = ""
         if dest is None:
             return None
+        # 句级流式（一句话一次请求）会把这里喂成几千个文件：顺手清理老的。
+        _prune_voice_uploads(out_dir)
         return dest, safe, fields
     # JSON 分支：audio_path 必须是已存在的文件。
     # 刻意不接受 URL：让服务端去 fetch 任意 URL 是个 SSRF 入口，

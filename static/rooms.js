@@ -862,6 +862,7 @@ let recentDeliveries = [];// 当前房间投递记录（判断 skipped/failed �
 let stream = null;        // SSE
 let revision = 0;         // 切房间时自增，丢弃过期的异步结果
 let refreshing = false;
+let refreshQueued = false; // 刷新中又来了刷新请求：本轮结束后补跑一次，不丢消息
 let pendingSend = null;   // 同一条消息重试时复用同一个幂等键
 let recorder = null;      // MediaRecorder（录音中）
 let recorderChunks = [];  // 录音分片
@@ -1493,9 +1494,14 @@ async function refreshRoom() {
   await loadTranscript();
 }
 
-/** 拉全量转录。游标用 seq，不用条数：房间里可能正有人在发言。 */
+/** 拉全量转录。游标用 seq，不用条数：房间里可能正有人在发言。
+ *
+ *  正在刷新时**不丢请求**：发送成功、SSE 事件、10 秒轮询几乎会同时来，
+ *  老实现直接 return，于是"刚发出去的消息"要等下一次轮询才出现 ——
+ *  用户看到的是发了却没了。这里改成排队重跑一次。 */
 async function loadTranscript() {
-  if (!room || refreshing) return;
+  if (!room) return;
+  if (refreshing) { refreshQueued = true; return; }
   refreshing = true;
   const id = room;
   const rev = revision;
@@ -1520,6 +1526,10 @@ async function loadTranscript() {
     renderCaption(all);
   } finally {
     refreshing = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      loadTranscript().catch(() => { /* 下一轮轮询会补 */ });
+    }
   }
 }
 
@@ -1542,6 +1552,9 @@ function captionAuthorOf(m) {
 function renderCaption(all) {
   const cap = $('stage-caption');
   if (!cap) return;
+  // 实时识别/输入预览正占据舞台时不要覆盖它：用户正看到的就是"正在说的话"，
+  // 被一条落库消息顶掉会显得话没说完就消失。发送成功后会显式 clearLiveCaption()。
+  if (liveCaptionOn) return;
   const last = all && all.length ? all[all.length - 1] : null;
   if (!last || !(last.text || '').trim()) {
     cap.hidden = true;
@@ -1703,9 +1716,16 @@ function connectStream(id) {
     $('connection').textContent = '实时连接中断，正在自动重连（并有定时刷新保底）';
     $('connection').dataset.state = 'down';
   };
-  stream.addEventListener('room.speak', onSpeakEvent);
+  stream.addEventListener('room.speak', (event) => {
+    // 有人开始发言：输入框的草稿预览该让位了（识别中的字幕不动）。
+    clearMirrorDraft();
+    onSpeakEvent(event);
+  });
   for (const name of ['room.message', 'room.delivery']) {
-    stream.addEventListener(name, () => refreshRoom().catch(showError));
+    stream.addEventListener(name, () => {
+      clearMirrorDraft();
+      refreshRoom().catch(showError);
+    });
   }
 }
 
@@ -1787,71 +1807,494 @@ async function loadEngines() {
   }
 }
 
-/** 录音：按住说话 → 松手转写 → 文字填进输入框。 */
-async function toggleRecord() {
+/* ========================== 实时语音输入 ==========================
+ * 目标是「边说边出字」，不是「说完再等两三秒」。三条链路，设置里可切：
+ *
+ *   · browser      Edge/Chrome 的 SpeechRecognition（走微软/Google 语音云）。
+ *                  唯一真正逐字上屏的方案，实测延迟 0.3–1s，中文准确率高。
+ *                  默认档 —— 用户的痛点是延迟，先把延迟打下来。
+ *   · qwen3-remote leo-mac 上的 Qwen3-ASR（mlx-audio，OpenAI 兼容）。
+ *                  单句转写 0.2–0.3s，但跨公网往返 1–3s，所以按 VAD
+ *                  静音断句、逐句送，出来一句显示一句。数据只在自有机群间流转。
+ *   · local        本机 FunASR SenseVoice。纯离线，但批式 + CPU 要 2–4s，
+ *                  只作「断网也要有字」的兜底。
+ *
+ * 三条链路共用同一个出口：文字先写**直播舞台字幕**（#stage-caption 的实时预览，
+ * 不落库），定稿部分再追加进对话框 textarea。点「发送」才真正进房间记录 ——
+ * 预览是预览、消息是消息，两者不混。
+ *
+ * 另外对话框本身也做了「实时上屏」：任何输入法（含豆包输入法这类系统 IME）
+ * 往 textarea 里打字/语音上屏时，字幕跟着走。豆包是 TSF 输入法，只能往焦点
+ * 输入框上屏，网页拿不到它的语音流 —— 能做的就是把输入框内容实时镜像过去。
+ */
+
+const ASR_ENGINE_KEY = 'pilotv-asr-engine';
+const ASR_MIRROR_KEY = 'pilotv-asr-mirror';
+const ASR_ENGINES = {
+  browser: { label: '浏览器实时识别', hint: '逐字上屏 · 走系统语音服务' },
+  'qwen3-remote': { label: 'Qwen3-ASR（leo-mac）', hint: '整句出字 · 数据只在自有机器间' },
+  local: { label: '本机 SenseVoice', hint: '完全离线 · 较慢' },
+};
+let asrEngine = 'browser';   // 当前引擎
+let asrRunning = false;      // 是否正在采集/识别
+let asrText = '';            // 本次会话已定稿的文字（不含输入框原有内容）
+let asrBase = '';            // 开始识别时输入框里已有的内容
+let liveCaptionOn = false;   // 实时字幕是否占据舞台（renderCaption 据此让位）
+let mirrorOn = true;         // 输入框实时上屏（豆包等系统输入法）
+
+function loadAsrPrefs() {
+  try {
+    const e = localStorage.getItem(ASR_ENGINE_KEY);
+    if (e && ASR_ENGINES[e]) asrEngine = e;
+    const m = localStorage.getItem(ASR_MIRROR_KEY);
+    if (m === '0') mirrorOn = false;
+  } catch (e) { /* 隐私模式：用默认值 */ }
+}
+
+function saveAsrEngine(value) {
+  if (!ASR_ENGINES[value]) return;
+  asrEngine = value;
+  try { localStorage.setItem(ASR_ENGINE_KEY, value); } catch (e) { /* 忽略 */ }
+  syncAsrEngineUi();
+}
+
+function syncAsrEngineUi() {
+  const sel = $('asr-engine');
+  if (sel && sel.value !== asrEngine) sel.value = asrEngine;
+  const hint = $('asr-engine-hint');
+  const info = ASR_ENGINES[asrEngine] || ASR_ENGINES.browser;
+  if (hint) hint.textContent = info.hint;
+  const mirror = $('asr-mirror');
+  if (mirror) mirror.checked = mirrorOn;
+}
+
+/* ---- 直播舞台上的实时字幕 ---- */
+
+/** 实时字幕：和落库消息共用 #stage-caption，但加 .is-live 标记。
+ *  进行中带跳动光标；结束时转 .is-final，留最后一句话在屏上给观众看。 */
+function renderLiveCaption(text, opts) {
+  const cap = $('stage-caption');
+  if (!cap) return;
+  const body = String(text == null ? '' : text);
+  if (!body.trim()) { clearLiveCaption(); return; }
+  liveCaptionOn = true;
+  const who = (opts && opts.author) || hostAuthorName();
+  const final = !!(opts && opts.final);
+  cap.replaceChildren(
+    el('span', 'caption-author', who + '：'),
+    el('span', 'caption-text', body),
+  );
+  // 光标只在「还没定稿」时出现：定稿后再闪就是在骗人。
+  if (!final) cap.appendChild(el('span', 'caption-caret', ''));
+  cap.classList.add('is-live');
+  cap.classList.toggle('is-final', final);
+  cap.hidden = false;
+}
+
+function clearLiveCaption() {
+  const cap = $('stage-caption');
+  liveCaptionOn = false;
+  if (!cap) return;
+  cap.classList.remove('is-live', 'is-final');
+  cap.hidden = true;
+  cap.replaceChildren();
+}
+
+/** 字幕的当前文字（给"停止时是否要清空"判断用）。 */
+function liveCaptionText() {
+  const cap = $('stage-caption');
+  const span = cap && cap.querySelector('.caption-text');
+  return span ? (span.textContent || '') : '';
+}
+
+/* ---- 输出出口：字幕 + 输入框 ---- */
+
+/** 把一句**已定稿**的文字并进会话累积，并同步到字幕与输入框。
+ *  输入框只写定稿部分 —— 未定稿的猜测文字浮在字幕上，不往 textarea 里塞，
+ *  否则每来一个 interim 就要改写用户正在看的内容，光标会跳。 */
+function commitAsrText(text) {
+  const piece = String(text || '').trim();
+  if (!piece) return;
+  asrText = asrText ? `${asrText} ${piece}` : piece;
+  const ta = $('send').elements.text;
+  if (ta) ta.value = asrBase ? `${asrBase} ${asrText}` : asrText;
+  renderLiveCaption(asrText);
+}
+
+/** 字幕上显示「已定稿 + 正在猜」的合并结果，但不写输入框。（保留给外部调用） */
+function previewAsrText(pending) {
+  const tail = String(pending || '').trim();
+  const shown = [asrText, tail].filter(Boolean).join(' ');
+  if (!shown) { renderLiveCaption('', { final: false }); return; }
+  renderLiveCaption(shown, { final: false });
+}
+
+/* ---- 共同的状态与停止 ---- */
+
+function setAsrUi(on) {
   const btn = $('record');
   const state = $('record-state');
-  if (recorder && recorder.state === 'recording') {
-    recorder.stop();
+  const info = ASR_ENGINES[asrEngine] || ASR_ENGINES.browser;
+  if (btn) {
+    btn.classList.toggle('recording', on);
+    btn.setAttribute('aria-pressed', String(on));
+    btn.title = on ? '停止实时语音输入' : '语音输入：实时转写到直播字幕';
+  }
+  if (state) {
+    state.textContent = on
+      ? `● 实时识别中 · ${info.label}${asrEngine === 'browser' ? '（说完直接落字）' : '（整句出字）'}`
+      : (asrText ? `已转写 ${asrText.length} 字` : '');
+  }
+  document.body.classList.toggle('asr-live', on);
+}
+
+/** 所有链路共用的收尾：停采集 → 留最后一句字幕在屏上。 */
+function finishAsr(keepLast) {
+  asrRunning = false;
+  setAsrUi(false);
+  if (asrText) renderLiveCaption(asrText, { final: true });
+  else if (!keepLast) clearLiveCaption();
+}
+
+/* ---- 链路一：浏览器内置识别（逐字） ---- */
+
+let speechRec = null;
+let speechWanted = false;
+let speechFinalText = '';
+let speechInterimText = '';
+let speechRestartTimer = null;
+
+function speechSupported() {
+  return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+}
+
+function startBrowserAsr() {
+  if (!speechSupported()) {
+    showError(new Error('这个浏览器不支持实时识别（Edge/Chrome 才行）'));
+    return false;
+  }
+  asrBase = ($('send').elements.text.value || '').trim();
+  asrText = '';
+  speechFinalText = '';
+  speechInterimText = '';
+  speechWanted = true;
+  asrRunning = true;
+  setAsrUi(true);
+  newSpeechRec();
+  return true;
+}
+
+function newSpeechRec() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return;
+  const rec = new SR();
+  rec.lang = 'zh-CN';
+  rec.continuous = true;
+  // interimResults：拿「还没定稿」的猜测字，这是能逐字上屏的前提。
+  rec.interimResults = true;
+  rec.maxAlternatives = 1;
+  rec.onresult = onSpeechResult;
+  rec.onerror = onSpeechError;
+  rec.onend = () => {
+    if (speechRec === rec) speechRec = null;
+    // end 之前可能还有已定稿的尾巴：先并入跨实例累积，再决定要不要续一棒。
+    // 不做这一步，每次自动重启都会把前面说的话从字幕里抹掉。
+    flushSpeechInstance();
+    if (!speechWanted) { finishAsr(true); return; }
+    // continuous 模式在静音一两分钟后也会 end：自动续一棒，用户不用再点。
+    if (speechRestartTimer) clearTimeout(speechRestartTimer);
+    speechRestartTimer = setTimeout(() => {
+      speechRestartTimer = null;
+      if (speechWanted && !speechRec) {
+        newSpeechRec();
+        try { speechRec.start(); } catch (e) { /* 极端情况下已在运行 */ }
+      }
+    }, 250);
+  };
+  speechRec = rec;
+  try { rec.start(); } catch (e) { /* 重复 start 会抛，忽略 */ }
+}
+
+/** "甲 + 乙" 两段文字拼接：任一侧为空就只留另一侧，不留前导空格。 */
+function joinText(a, b) {
+  const left = String(a || '').trim();
+  const right = String(b || '').trim();
+  if (!left) return right;
+  if (!right) return left;
+  return `${left} ${right}`;
+}
+
+/** 把当前识别实例的定稿文字并入跨实例累积，然后清空实例状态。
+ *  浏览器会在静音后结束一次识别（我们随即重启），不 merge 就会丢话。 */
+function flushSpeechInstance() {
+  const piece = String(speechFinalText || '').trim();
+  if (piece) asrText = joinText(asrText, piece);
+  speechFinalText = '';
+  speechInterimText = '';
+}
+
+function onSpeechResult(event) {
+  let settled = '';
+  let pending = '';
+  // continuous 模式下 results 是「本次会话全量」，从 0 累加最省心；
+  // 只认最新那段（resultIndex 起）在部分实现上会丢前半句。
+  for (let i = 0; i < event.results.length; i += 1) {
+    const r = event.results[i];
+    const txt = (r[0] && r[0].transcript) || '';
+    if (r.isFinal) settled += txt;
+    else pending += txt;
+  }
+  speechFinalText = settled;
+  speechInterimText = pending;
+  // 输入框只放**已定稿**：asrText 是之前几轮实例的，settled 是本轮的。
+  const full = joinText(asrText, settled);
+  const ta = $('send').elements.text;
+  if (ta) ta.value = joinText(asrBase, full);
+  const shown = joinText(full, pending);
+  if (shown) renderLiveCaption(shown, { final: false });
+  else clearLiveCaption();
+}
+
+function onSpeechError(event) {
+  const kind = (event && event.error) || '';
+  // 静音/被打断是常态，不是错误 —— 让 onend 去续下一棒。
+  if (kind === 'no-speech' || kind === 'aborted') return;
+  speechWanted = false;
+  if (kind === 'not-allowed' || kind === 'service-not-allowed') {
+    showError(new Error('浏览器拒绝了麦克风或语音服务权限：检查地址栏的麦克风授权'));
+    finishAsr(false);
     return;
   }
-  clearError();
+  // network / audio-capture / language-not-supported：换能用的链路，别让用户干等。
+  if (kind === 'audio-capture') {
+    showError(new Error('拿不到麦克风：设备被别的程序占用，或没有默认输入设备'));
+    finishAsr(false);
+    return;
+  }
+  const fallback = asrEngine === 'browser' ? 'qwen3-remote' : 'local';
+  console.warn('[asr] 浏览器识别失败，降级到', fallback, kind);
+  showError(new Error(`浏览器语音服务不可用（${kind}），已切到 ${ASR_ENGINES[fallback].label} 重试`));
+  asrEngine = fallback;
+  syncAsrEngineUi();
+  startVadAsr();
+}
+
+function stopBrowserAsr() {
+  speechWanted = false;
+  if (speechRestartTimer) { clearTimeout(speechRestartTimer); speechRestartTimer = null; }
+  const rec = speechRec;
+  speechRec = null;
+  if (rec) { try { rec.stop(); } catch (e) { /* 已停 */ } }
+  // 主动停止时 onend 可能不触发（部分实现），这里自己收尾，别等它。
+  flushSpeechInstance();
+  finishAsr(true);
+}
+
+/* ---- 链路二/三：VAD 分句 + 逐句转写（qwen3-remote / local） ---- */
+
+const VAD_FRAME = 2048;        // 16k 下 128ms 一帧
+const VAD_ONSET_FRAMES = 2;    // 连续有声 ~256ms 才算开口
+const VAD_SILENCE_FRAMES = 4;  // 连续静音 ~512ms 算一句说完
+const VAD_MAX_SECONDS = 12;    // 一直说不停时强制切句，别攒一条无穷长的
+
+let vadStream = null;
+let vadCtx = null;
+let vadSrc = null;
+let vadNode = null;
+let vadBuf = [];               // Float32Array[]
+let vadBufFrames = 0;
+let vadSpeaking = false;
+let vadLoud = 0;
+let vadSilence = 0;
+let vadNoise = 0.006;          // 噪声底（自适应）
+let vadQueue = Promise.resolve();
+let vadPending = 0;            // 排队中/在途的句子数
+
+async function startVadAsr() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     showError(new Error('这个浏览器不支持录音（需要 getUserMedia）'));
     return;
   }
-  let streamLocal;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) { showError(new Error('这个浏览器没有 WebAudio，无法分句')); return; }
   // 外部音源身份用绑定的设备（线路输入/虚拟声卡）；主持人用系统默认话筒。
   const isExternal = voiceSourceMode !== 'host';
   const audioConstraints = (isExternal && audioInputDeviceId)
     ? { audio: { deviceId: { exact: audioInputDeviceId } } }
     : { audio: true };
   try {
-    streamLocal = await navigator.mediaDevices.getUserMedia(audioConstraints);
+    vadStream = await navigator.mediaDevices.getUserMedia(audioConstraints);
   } catch (err) {
     showError(new Error((isExternal ? '拿不到所选音源设备' : '拿不到麦克风')
       + '：' + ((err && err.message) || err)));
     return;
   }
-  recorderChunks = [];
-  // 优先 webm/opus（浏览器原生支持、体积小）；不支持就用默认。
-  const types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
-  const mimeType = types.find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
-  recorder = mimeType ? new MediaRecorder(streamLocal, { mimeType }) : new MediaRecorder(streamLocal);
-  recorder.ondataavailable = (e) => { if (e.data && e.data.size) recorderChunks.push(e.data); };
-  recorder.onstop = async () => {
-    // 关掉麦克风，别让指示灯一直亮着。
-    streamLocal.getTracks().forEach((t) => t.stop());
-    const blob = new Blob(recorderChunks, { type: recorder.mimeType || 'audio/webm' });
-    recorder = null;
-    btn.textContent = '🎙 按住说话';
-    btn.classList.remove('recording');
-    if (!blob.size) { state.textContent = ''; return; }
-    state.textContent = '转写中…';
-    try {
-      // 先转成引擎能吃的格式再上传。失败就原样上传，让后端给出明确错误，
-      // 不要在这里假装"什么都没发生"。
-      let upload = blob;
-      let filename = 'room-voice.webm';
-      if (!/wav/i.test(blob.type || '')) {
-        const wav = await blobToWav16k(blob).catch(() => null);
-        if (wav && wav.size) { upload = wav; filename = 'room-voice.wav'; }
+  // 让浏览器直接给 16k：省掉自己重采样，模型也只吃这个采样率。
+  try {
+    vadCtx = new Ctx({ sampleRate: 16000 });
+  } catch (e) {
+    vadCtx = new Ctx();
+  }
+  asrBase = ($('send').elements.text.value || '').trim();
+  asrText = '';
+  vadBuf = [];
+  vadBufFrames = 0;
+  vadSpeaking = false;
+  vadLoud = 0;
+  vadSilence = 0;
+  vadPending = 0;
+  vadQueue = Promise.resolve();
+  asrRunning = true;
+  vadSrc = vadCtx.createMediaStreamSource(vadStream);
+  vadNode = vadCtx.createScriptProcessor(VAD_FRAME, 1, 1);
+  vadNode.onaudioprocess = onVadFrame;
+  // ScriptProcessor 必须接到 destination 才会被驱动；用一个静音增益
+  // 把它接出去，避免把麦克风原声回放成啸叫。
+  const mute = vadCtx.createGain();
+  mute.gain.value = 0;
+  vadSrc.connect(vadNode);
+  vadNode.connect(mute);
+  mute.connect(vadCtx.destination);
+  setAsrUi(true);
+}
+
+function stopVadAsr() {
+  const finish = () => {
+    if (vadBufFrames > 0) flushVadSentence();
+    if (vadStream) vadStream.getTracks().forEach((t) => t.stop());
+    if (vadNode) { try { vadNode.disconnect(); } catch (e) { /* 已断 */ } }
+    if (vadSrc) { try { vadSrc.disconnect(); } catch (e) { /* 已断 */ } }
+    if (vadCtx) { try { vadCtx.close(); } catch (e) { /* 已关 */ } }
+    vadStream = null; vadCtx = null; vadSrc = null; vadNode = null;
+    // 队列里最后几句还在转写：等它们回来再收尾，别把字吞掉。
+    vadQueue.finally(() => finishAsr(true));
+  };
+  finish();
+}
+
+function rmsOf(frame) {
+  let sum = 0;
+  for (let i = 0; i < frame.length; i += 1) sum += frame[i] * frame[i];
+  return Math.sqrt(sum / frame.length);
+}
+
+function onVadFrame(event) {
+  if (!asrRunning) return;
+  const input = event.inputBuffer.getChannelData(0);
+  const frame = new Float32Array(input.length);
+  frame.set(input);
+  const rms = rmsOf(frame);
+  // 噪声底慢速跟随（只在非说话时更新），阈值随环境自动抬高/降低：
+  // 安静房间能捕捉气声，嘈杂环境不会把底噪当说话。
+  if (!vadSpeaking) vadNoise = vadNoise * 0.95 + rms * 0.05;
+  const threshold = Math.max(0.008, vadNoise * 3);
+  const loud = rms > threshold;
+
+  if (!vadSpeaking) {
+    if (loud) {
+      vadLoud += 1;
+      if (vadLoud >= VAD_ONSET_FRAMES) {
+        vadSpeaking = true;
+        vadSilence = 0;
+        vadBuf = [frame];
+        vadBufFrames = 1;
       }
-      const text = await transcribeBlob(upload, filename);
-      const ta = $('send').elements.text;
-      // 转写结果**追加**而不是覆盖：用户可能已经打了一半字。
-      ta.value = ta.value ? `${ta.value} ${text}` : text;
-      ta.focus();
-      state.textContent = `已转写 ${text.length} 字`;
+    } else {
+      vadLoud = 0;
+    }
+    return;
+  }
+
+  vadBuf.push(frame);
+  vadBufFrames += 1;
+  if (loud) vadSilence = 0; else vadSilence += 1;
+  const seconds = (vadBufFrames * VAD_FRAME) / (vadCtx ? vadCtx.sampleRate : 16000);
+  if (vadSilence >= VAD_SILENCE_FRAMES || seconds >= VAD_MAX_SECONDS) {
+    vadSpeaking = false;
+    vadLoud = 0;
+    flushVadSentence();
+  }
+}
+
+/** 把当前缓冲切成一句送转写，然后清空缓冲准备下一句。 */
+function flushVadSentence() {
+  const chunks = vadBuf;
+  vadBuf = [];
+  vadBufFrames = 0;
+  if (!chunks.length) return;
+  const rate = vadCtx ? vadCtx.sampleRate : 16000;
+  const blob = pcmToWav(chunks, rate);
+  // 太短（<200ms）多半是咳嗽/键盘声，送给模型只会得到一句幻觉。
+  if (blob.size < 44 + rate * 0.2 * 2) return;
+  vadPending += 1;
+  const engine = asrEngine;
+  vadQueue = vadQueue.then(async () => {
+    try {
+      const text = await transcribeBlob(blob, 'chunk.wav', engine);
+      commitAsrText(text);
     } catch (err) {
       showError(err);
-      state.textContent = '转写失败';
+    } finally {
+      vadPending -= 1;
     }
+  }).catch(() => { vadPending -= 1; });
+}
+
+/** Float32 PCM 分片 → 16-bit 单声道 WAV。 */
+function pcmToWav(chunks, rate) {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const view = new DataView(new ArrayBuffer(44 + total * 2));
+  const tag = (at, text) => {
+    for (let i = 0; i < text.length; i += 1) view.setUint8(at + i, text.charCodeAt(i));
   };
-  recorder.start();
-  btn.textContent = '⏹ 点击停止';
-  btn.classList.add('recording');
-  state.textContent = '录音中…';
+  tag(0, 'RIFF');
+  view.setUint32(4, 36 + total * 2, true);
+  tag(8, 'WAVE');
+  tag(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);          // PCM
+  view.setUint16(22, 1, true);          // 单声道
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 2, true);   // 字节率
+  view.setUint16(32, 2, true);          // 块对齐
+  view.setUint16(34, 16, true);         // 位深
+  tag(36, 'data');
+  view.setUint32(40, total * 2, true);
+  let at = 44;
+  for (const c of chunks) {
+    for (let i = 0; i < c.length; i += 1) {
+      const s = Math.max(-1, Math.min(1, c[i]));
+      view.setInt16(at, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      at += 2;
+    }
+  }
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+/* ---- 统一开关 ---- */
+
+/** 语音输入开关：点一下开始实时转写，再点停止。 */
+async function toggleRecord() {
+  clearError();
+  if (asrRunning) {
+    if (asrEngine === 'browser') stopBrowserAsr();
+    else stopVadAsr();
+    return;
+  }
+  if (!hostMicOn()) {
+    showError(new Error('话筒已静音：先在设置里开启话筒'));
+    return;
+  }
+  if (!room) { showError(new Error('请先选一个房间')); return; }
+  // 录音前把输入框聚焦：豆包这类系统输入法要往焦点框里上屏，
+  // 聚焦之后它的语音输入才会落到我们这张表单里。
+  try { $('send').elements.text.focus(); } catch (e) { /* 忽略 */ }
+  if (asrEngine === 'browser') {
+    if (startBrowserAsr()) return;
+    asrEngine = 'qwen3-remote';
+    syncAsrEngineUi();
+  }
+  await startVadAsr();
 }
 
 /** 浏览器录音（webm/opus、mp4/aac）→ 16kHz 单声道 WAV。
@@ -1916,11 +2359,12 @@ async function blobToWav16k(blob) {
   return new Blob([view], { type: 'audio/wav' });
 }
 
-/** 把一个音频 blob 送去转写，返回文字。 */
-async function transcribeBlob(blob, filename) {
+/** 把一个音频 blob 送去转写，返回文字。engine 不给就交给后端挑（本地优先）。 */
+async function transcribeBlob(blob, filename, engine) {
   const form = new FormData();
   // 字段名必须是 audio —— 后端 _read_voice_upload 认的就是这个。
   form.append('audio', blob, filename || 'room-voice.webm');
+  if (engine) form.append('engine', engine);
   const resp = await fetch('/api/artifacts/voice/transcribe', {
     method: 'POST', credentials: 'same-origin', body: form,
   });
@@ -1934,6 +2378,42 @@ async function transcribeBlob(blob, filename) {
   const data = await resp.json();
   if (!data.text) throw new Error('转写没有返回文字');
   return data.text;
+}
+
+/* ---- 输入框实时上屏：任意输入法（含豆包输入法）----
+ * 豆包输入法是 TSF 输入法，只能把字上屏到**焦点输入框**，网页拿不到它的
+ * 语音流。所以"用豆包边说边出字"的落地方式就是：盯着 textarea 的变化，
+ * 实时镜像到直播字幕。任何输入法（微软拼音、搜狗、豆包）都因此受益。
+ *
+ * 这是**草稿**预览，不是消息：8 秒没有新输入就自动撤下，否则它会一直
+ * 霸着字幕位、把别人的新消息挡掉（renderCaption 见到 liveCaptionOn 会让位）。 */
+let mirrorTimer = null;
+let mirrorExpire = null;
+
+function clearMirrorDraft() {
+  if (mirrorTimer) { clearTimeout(mirrorTimer); mirrorTimer = null; }
+  if (mirrorExpire) { clearTimeout(mirrorExpire); mirrorExpire = null; }
+  if (!asrRunning) clearLiveCaption();
+}
+
+function onComposerInput() {
+  if (!mirrorOn) return;
+  const ta = $('send').elements.text;
+  if (!ta) return;
+  if (asrRunning) return;   // 识别中：以识别结果为准，别跟它抢字幕
+  if (mirrorTimer) clearTimeout(mirrorTimer);
+  mirrorTimer = setTimeout(() => {
+    mirrorTimer = null;
+    const text = (ta.value || '').trim();
+    if (!text) { clearLiveCaption(); return; }
+    renderLiveCaption(text, { final: true, author: hostAuthorName() });
+    if (mirrorExpire) clearTimeout(mirrorExpire);
+    mirrorExpire = setTimeout(() => {
+      mirrorExpire = null;
+      // 用户可能只是打了一半去干别的：撤下草稿，让位给真实消息。
+      if (!asrRunning) clearLiveCaption();
+    }, 8000);
+  }, 220);
 }
 
 $('record').onclick = () => toggleRecord().catch(showError);
@@ -2135,6 +2615,10 @@ onForm('send', async (data) => {
   });
   pendingSend = null;
   $('send').elements.text.value = '';
+  // 发送成功：预览让位给落库消息。不清这一下，renderCaption 会因为
+  // liveCaptionOn 一直早退，新消息永远上不了字幕。
+  clearLiveCaption();
+  asrText = '';
   await loadTranscript();
 });
 
@@ -2281,6 +2765,33 @@ onForm('room-settings', async (data) => {
 
 // 实时连接断了也要能继续读：定时拉一次。
 setInterval(() => loadTranscript().catch(showError), 10000);
+
+/* ---- 语音输入相关的设置与监听 ---- */
+loadAsrPrefs();
+syncAsrEngineUi();
+
+if ($('asr-engine')) {
+  $('asr-engine').onchange = (e) => {
+    const next = e.target.value;
+    // 正录着音还换引擎：先把当前链路收干净，否则两套采集会同时往字幕里写。
+    if (asrRunning) {
+      if (asrEngine === 'browser') stopBrowserAsr();
+      else stopVadAsr();
+    }
+    saveAsrEngine(next);
+    setNotice(`语音输入引擎已切到「${ASR_ENGINES[next].label}」`);
+  };
+}
+if ($('asr-mirror')) {
+  $('asr-mirror').onchange = (e) => {
+    mirrorOn = !!e.target.checked;
+    try { localStorage.setItem(ASR_MIRROR_KEY, mirrorOn ? '1' : '0'); } catch (err) { /* 忽略 */ }
+    if (!mirrorOn) clearMirrorDraft();
+  };
+}
+if ($('send') && $('send').elements.text) {
+  $('send').elements.text.addEventListener('input', onComposerInput);
+}
 
 /** 启动：URL 指定的房间 > 上次打开的房间 > 列表第一个。
  *  嵌入模式下 URL 一定有 room（左侧栏点哪间就是哪间）；没有就停在空态，

@@ -862,6 +862,33 @@ html.orient-portrait .live-main { margin: 0 auto; }
 .caption-author { color: #ffd479; font-weight: 600; }
 .caption-text { white-space: pre-wrap; }
 
+/* 实时字幕（识别中 / 输入框镜像）：
+ * 和落库消息用同一条字幕，但左侧加一道金色脉冲边 + 署名后闪烁圆点，
+ * 明确告诉观众「这句话还在成形」。定稿后边条消失，交回普通消息样式。 */
+.stage-caption.is-live {
+  background: rgb(0 0 0 / 74%);
+  box-shadow: inset 3px 0 0 var(--brand), 0 2px 14px rgb(0 0 0 / 38%);
+}
+.stage-caption.is-live .caption-author::after {
+  content: ' ●';
+  color: var(--danger);
+  animation: asr-blink 1.1s steps(2, start) infinite;
+}
+.stage-caption.is-final { box-shadow: none; }
+/* 定稿后不再闪"正在说话"的圆点：字已经定了，再闪就是骗人。 */
+.stage-caption.is-final .caption-author::after { content: ''; animation: none; }
+.caption-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -0.12em;
+  background: currentColor;
+  animation: asr-blink 1s steps(2, start) infinite;
+}
+@keyframes asr-blink { 50% { opacity: 0.15; } }
+.composer-icon.recording { animation: pulse 1.6s ease-in-out infinite; }
+
 /* ---- 对话框：对齐主项目 Composer 的形态 ----
  * 一个圆角输入框承载正文，底部一条工具行放语音输入/发送。
  * 对话框固定是主持人发言，不提供署名/发言身份切换。 */

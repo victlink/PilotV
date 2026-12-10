@@ -218,6 +218,23 @@
         </section>
 
         <section class="drawer-section">
+          <h4>语音输入</h4>
+          <label>识别引擎
+            <select id="asr-engine">
+              <option value="browser">浏览器实时识别（逐字上屏，默认）</option>
+              <option value="qwen3-remote">Qwen3-ASR · leo-mac（整句出字）</option>
+              <option value="local">本机 SenseVoice（完全离线，较慢）</option>
+            </select>
+            <span id="asr-engine-hint" class="muted"></span>
+          </label>
+          <label class="inline">
+            <input type="checkbox" id="asr-mirror" checked>
+            输入框实时上屏（任何输入法，含豆包输入法）
+          </label>
+          <p class="muted">点对话框的话筒开始：说的话实时叠在直播字幕上，定稿部分落进输入框，点「发送」才写进房间记录。用系统输入法（豆包 / 微软拼音）说话时，「实时上屏」会把上屏的文字同步到直播字幕 —— 系统输入法只能往焦点输入框写字，网页拿不到它的语音流。</p>
+        </section>
+
+        <section class="drawer-section">
           <h4>成员</h4>
           <ul id="members" class="members"></ul>
           <p id="members-empty" class="empty" hidden>这个房间还没有角色。模型角色要给一个独占的会话；话筒角色是人对着麦说话，不需要会话。</p>
