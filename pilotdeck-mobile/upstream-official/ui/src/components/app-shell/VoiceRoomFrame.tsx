@@ -105,7 +105,7 @@ export default function VoiceRoomFrame({ onNavigate, roomId = null, settingsNonc
         ref={iframeRef}
         key={roomId || 'no-room'}
         src={`/rooms?theme=${initialTheme}&embed=1${roomId ? `&room=${encodeURIComponent(roomId)}` : ''}`}
-        title={t('sidebar:explore.voiceRoom', { defaultValue: '语音室' }) as string}
+        title={t('sidebar:explore.voiceRoom', { defaultValue: '群聊' }) as string}
         data-testid="voice-room-iframe"
         allow="camera; microphone; autoplay"
         onLoad={handleLoad}

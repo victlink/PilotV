@@ -464,13 +464,48 @@ a { color: var(--link); }
 }
 .stage-menu-panel[hidden] { display: none; }
 .stage-menu-panel .switch {
+  position: relative;
   width: 100%;
   text-align: left;
   border-radius: 8px;
   border-color: transparent;
   background: transparent;
+  /* 左侧留勾选框位置：选中时显示 ✓，未选中显示空心框，
+     状态直接绑定 aria-pressed，由单一数据源 syncStageMenuChecks() 刷新。 */
+  padding-left: 30px;
+}
+.stage-menu-panel .switch::before {
+  content: '';
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 13px;
+  height: 13px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--muted);
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 10px;
+  text-align: center;
+  color: transparent;
+  background: transparent;
+}
+.stage-menu-panel .switch[aria-pressed="true"]::before {
+  content: '✓';
+  border-color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 18%, var(--panel));
+  color: var(--brand);
+  font-weight: 700;
 }
 .stage-menu-panel .switch:hover { background: var(--panel-2); }
+.stage-menu-panel .switch[aria-pressed="true"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* 成员表单的提交/取消编辑同一行，取消按钮低调一点。 */
+.member-form-actions { display: flex; align-items: center; gap: 10px; }
 
 /* ---- 直播舞台（v4） ----
  * 形态是"直播"不是"对话"：一个主视频位 + 一条成员图标栏 + 一条主持控制条。

@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="same-origin">
-<title>PilotV 语音聊天室</title>
+<title>PilotV 群聊</title>
 <link rel="stylesheet" href="/artifacts-static/rooms.css">
 <script defer src="/artifacts-static/rooms.js"></script>
 </head>
 <body>
 <header>
   <a href="/" class="brand">PilotV</a>
-  <h1>语音聊天室</h1>
+  <h1>群聊</h1>
   <span id="connection" role="status" aria-live="polite">连接中</span>
 </header>
 
@@ -94,8 +94,8 @@
           <div id="layout-menu" class="stage-menu-panel" role="menu" hidden>
             <button id="toggle-orientation" type="button" class="switch" aria-pressed="false"
                     title="横屏 / 竖屏：切换会默认打开独立输出窗口，方便拖进 OBS">⇋ 横屏</button>
-            <button id="open-output" type="button" class="switch"
-                    title="弹出独立的直播画面窗口（无聊天与控制条），拖进 OBS 当窗口源">📺 独立窗口</button>
+            <button id="open-output" type="button" class="switch" aria-pressed="false"
+                    title="弹出独立的直播画面窗口（无聊天与控制条），拖进 OBS 当窗口源；已打开时显示勾选">📺 独立窗口</button>
           </div>
         </div>
         <button id="open-settings" type="button" class="switch"
@@ -183,6 +183,9 @@
           <h4>房间信息</h4>
           <form id="room-settings">
             <label>名称<input name="name" maxlength="160" autocomplete="off"></label>
+            <label>主持人名称（你自己的名字，对话输入与直播字幕都用它署名）
+              <input name="host_name" maxlength="80" autocomplete="off" placeholder="例如：小明">
+            </label>
             <label>公告<textarea name="bulletin" rows="2" maxlength="2000"></textarea></label>
             <label>路由策略
               <select name="respond_policy">
@@ -221,7 +224,7 @@
           <p id="members-full" class="empty" hidden>房间人数已满：先在「房间信息」里调大上限，或移除成员。</p>
 
           <form id="member">
-            <h5>添加角色</h5>
+            <h5 id="member-form-title">添加角色</h5>
             <label>显示名（@ 它就能寻址）<input name="display_name" required maxlength="80" autocomplete="off"></label>
 
             <label>输入方式（这个角色怎么说话）
@@ -264,7 +267,10 @@
             </label>
             <label>模型（可选，格式 provider/model）<input name="model" list="model-options" maxlength="120" autocomplete="off"></label>
             <datalist id="model-options"></datalist>
-            <button type="submit">添加角色</button>
+            <div class="member-form-actions">
+              <button type="submit" id="member-submit">添加角色</button>
+              <button type="button" id="member-cancel-edit" class="link" hidden>取消编辑</button>
+            </div>
           </form>
         </section>
 

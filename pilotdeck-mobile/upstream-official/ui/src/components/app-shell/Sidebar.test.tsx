@@ -643,3 +643,72 @@ it('opens global search from the sidebar entry', () => {
   fireEvent.click(document.querySelector('.sidebar-global-search') as HTMLElement);
   expect(onOpenGlobalSearch).toHaveBeenCalledTimes(1);
 });
+
+// 群聊房间右键「删除房间」：确认后发 DELETE，且只有后端回 {"ok":true} 才通知上层。
+// 修的是"主界面侧栏根本没有删除项"（独立 /rooms 页的右键菜单在 embed 模式下被隐藏）。
+describe('Group chat room context menu', () => {
+  it('offers delete and calls the API then notifies the parent', async () => {
+    const onDeleteVoiceRoom = vi.fn();
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/artifacts/rooms') {
+        return { ok: true, json: async () => ({ rooms: [{ id: 'room-1', name: '测试群聊' }] }) } as Response;
+      }
+      if (url === '/api/artifacts/rooms/room-1' && init?.method === 'DELETE') {
+        return { ok: true, text: async () => JSON.stringify({ ok: true, room_id: 'room-1' }) } as Response;
+      }
+      return { ok: false, json: async () => ({}), text: async () => '' } as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      renderSidebar(null, { onDeleteVoiceRoom, activeTab: 'voice-room', voiceRoomId: 'room-1' });
+      const row = await waitFor(() => screen.getByTestId('voice-room-row-room-1'));
+      fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
+      const del = await screen.findByTestId('voice-room-menu-delete');
+      expect(del.textContent).toMatch(/Delete room|删除房间/);
+      fireEvent.click(del);
+      await waitFor(() => expect(onDeleteVoiceRoom).toHaveBeenCalledWith('room-1'));
+      expect(confirmSpy).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls.some(
+        (c) => String(c[0]) === '/api/artifacts/rooms/room-1'
+          && (c[1] as RequestInit | undefined)?.method === 'DELETE',
+      )).toBe(true);
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+      alertSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not report success when the gateway returns an HTML fallback', async () => {
+    const onDeleteVoiceRoom = vi.fn();
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/artifacts/rooms') {
+        return { ok: true, json: async () => ({ rooms: [{ id: 'room-1', name: '测试群聊' }] }) } as Response;
+      }
+      if (init?.method === 'DELETE') {
+        // 网关把 /api 回退成 SPA 首页：HTTP 200 但不是后端响应，不能当删除成功。
+        return { ok: true, text: async () => '<!doctype html><html></html>' } as Response;
+      }
+      return { ok: false, json: async () => ({}), text: async () => '' } as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      renderSidebar(null, { onDeleteVoiceRoom, activeTab: 'voice-room', voiceRoomId: 'room-1' });
+      const row = await waitFor(() => screen.getByTestId('voice-room-row-room-1'));
+      fireEvent.contextMenu(row, { clientX: 100, clientY: 100 });
+      fireEvent.click(await screen.findByTestId('voice-room-menu-delete'));
+      await waitFor(() => expect(alertSpy).toHaveBeenCalledOnce());
+      expect(onDeleteVoiceRoom).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+      alertSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+});

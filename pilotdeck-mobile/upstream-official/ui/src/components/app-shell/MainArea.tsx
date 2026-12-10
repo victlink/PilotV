@@ -387,7 +387,7 @@ function MainAreaContent(props: MainAreaProps) {
                 <button type="button" aria-pressed={!showArtifacts && displayActiveTab === 'voice-room'}
                   data-pane-state={!showArtifacts && displayActiveTab === 'voice-room' ? 'on' : 'off'}
                   onClick={() => { setShowArtifacts(false); setActiveTab('voice-room'); leaveReviewPanel(); }}
-                  className={!showArtifacts && displayActiveTab === 'voice-room' ? 'active' : ''}><span>{t('sidebar:explore.voiceRoom', { defaultValue: '语音室' })}</span></button>
+                  className={!showArtifacts && displayActiveTab === 'voice-room' ? 'active' : ''}><span>{t('sidebar:explore.voiceRoom', { defaultValue: '群聊' })}</span></button>
                 {!isEmbedded ? (
                   <button type="button" ref={multiWindowButtonRef} aria-haspopup="menu" aria-expanded={Boolean(multiWindowMenu)}
                     aria-label={t('sidebar:explore.multiWindow', { defaultValue: '窗口' }) as string}

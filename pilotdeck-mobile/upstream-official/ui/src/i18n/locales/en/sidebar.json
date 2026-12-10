@@ -43,7 +43,7 @@
     "scheduledTasks": "Scheduled Tasks",
     "approvalSession": "Review",
     "multiWindow": "Windows",
-    "voiceRoom": "Voice Room"
+    "voiceRoom": "Group Chat"
   },
   "quickActions": {
     "label": "Quick actions",
@@ -261,13 +261,14 @@
     "windows": "Windows"
   },
   "voiceRooms": {
-    "title": "Voice rooms",
-    "expand": "Expand voice rooms",
-    "collapse": "Collapse voice rooms",
+    "title": "Group Chats",
+    "expand": "Expand group chats",
+    "collapse": "Collapse group chats",
     "create": "New room",
     "empty": "No rooms yet — use + on the right",
     "settings": "Room settings",
     "refresh": "Refresh rooms",
+    "delete": "Delete room",
     "menuLabel": "Room menu",
     "namePlaceholder": "Room name"
   }

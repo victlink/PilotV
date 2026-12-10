@@ -205,6 +205,8 @@ export type SidebarProps = {
   voiceRoomId?: string | null;
   /** 点房间 / 右键「房间设置」：由上层切到语音室页并把房间传下去。 */
   onSelectVoiceRoom?: (roomId: string, options?: { openSettings?: boolean }) => void;
+  /** 右键「删除房间」成功后回调：上层据此清掉当前选中的房间。 */
+  onDeleteVoiceRoom?: (roomId: string) => void;
 };
 
 /** 侧栏房间列表用的最小房间模型（只取展示需要的字段）。 */
@@ -370,6 +372,7 @@ export default function Sidebar({
   loadingMoreProjectIds,
   voiceRoomId = null,
   onSelectVoiceRoom,
+  onDeleteVoiceRoom,
 }: SidebarProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -506,6 +509,38 @@ export default function Sidebar({
       setCreateRoomBusy(false);
     }
   }, [createRoomBusy, createRoomName, loadVoiceRooms, onSelectVoiceRoom]);
+
+  // 右键「删除房间」：二次确认 → DELETE → 刷新列表 → 通知上层清掉当前选中。
+  // 必须校验响应是后端那条 {"ok":true}：网关若把请求回退成 SPA 页面（HTML 200），
+  // 光看 resp.ok 会误判成功，房间其实还在 —— 那比报错危险得多。
+  const [deletingVoiceRoomId, setDeletingVoiceRoomId] = useState<string | null>(null);
+  const deleteVoiceRoom = useCallback(async (roomId: string, roomName: string) => {
+    if (!roomId || deletingVoiceRoomId) return;
+    const confirmed = window.confirm(
+      `确定删除群聊「${roomName}」吗？\n该房间的所有成员、聊天记录和投递记录都会被永久删除，无法恢复。`,
+    );
+    if (!confirmed) return;
+    setDeletingVoiceRoomId(roomId);
+    try {
+      const resp = await fetch(`/api/artifacts/rooms/${encodeURIComponent(roomId)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const raw = await resp.text();
+      let payload: { ok?: boolean } | null = null;
+      try { payload = JSON.parse(raw); } catch { payload = null; }
+      if (!resp.ok || !payload || payload.ok !== true) {
+        throw new Error(`HTTP ${resp.status}${raw ? `：${raw.slice(0, 120)}` : ''}`);
+      }
+      await loadVoiceRooms();
+      onDeleteVoiceRoom?.(roomId);
+    } catch (err) {
+      window.alert(`删除群聊失败：${(err as Error).message || '未知错误'}`);
+    } finally {
+      setDeletingVoiceRoomId(null);
+    }
+  }, [deletingVoiceRoomId, loadVoiceRooms, onDeleteVoiceRoom]);
 
   // Resizable sidebar width — clamped to a sensible range and persisted across
   // reloads. Drag-handle on the right edge mutates this on the fly.
@@ -1366,10 +1401,10 @@ export default function Sidebar({
   const renderVoiceRoomsSection = () => (
     <section className="tree-section voice-rooms-section">
       <SectionHeading
-        title={t('sidebar:voiceRooms.title', { defaultValue: '语音聊天室' })}
+        title={t('sidebar:voiceRooms.title', { defaultValue: '群聊' })}
         expanded={voiceRoomsExpanded}
-        expandLabel={t('sidebar:voiceRooms.expand', { defaultValue: '展开语音聊天室' }) as string}
-        collapseLabel={t('sidebar:voiceRooms.collapse', { defaultValue: '收起语音聊天室' }) as string}
+        expandLabel={t('sidebar:voiceRooms.expand', { defaultValue: '展开群聊' }) as string}
+        collapseLabel={t('sidebar:voiceRooms.collapse', { defaultValue: '收起群聊' }) as string}
         actionLabel={t('sidebar:voiceRooms.create', { defaultValue: '新建房间' }) as string}
         actionIcon={<Plus aria-hidden="true" className="icon" size={16} strokeWidth={1.8} />}
         onAction={() => {
@@ -1386,7 +1421,7 @@ export default function Sidebar({
               key={room.id}
               type="button"
               data-testid={`voice-room-row-${room.id}`}
-              title={`${room.name} · 右键打开房间设置`}
+              title={`${room.name} · 右键可打开设置或删除群聊`}
               aria-current={activeTab === 'voice-room' && voiceRoomId === room.id ? 'page' : undefined}
               className={cn(
                 'explore-row voice-room-row',
@@ -1719,8 +1754,8 @@ export default function Sidebar({
         </div>
       ) : null}
 
-      {/* 房间右键菜单：独立于项目/会话菜单 —— 房间没有 pin/删除语义，
-          只提供「打开房间设置」和「刷新列表」。 */}
+      {/* 房间右键菜单：独立于项目/会话菜单 —— 房间提供「打开房间设置」、
+          「刷新列表」和「删除房间」（破坏性操作，二次确认）。 */}
       {voiceRoomMenu ? (
         <div
           role="menu"
@@ -1768,6 +1803,24 @@ export default function Sidebar({
           >
             <RefreshCw className="h-3.5 w-3.5 shrink-0 text-neutral-500 dark:text-neutral-400" strokeWidth={1.75} />
             <span>{t('sidebar:voiceRooms.refresh', { defaultValue: '刷新房间列表' })}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="voice-room-menu-delete"
+            disabled={deletingVoiceRoomId === voiceRoomMenu.id}
+            onClick={() => {
+              const { id, name } = voiceRoomMenu;
+              setVoiceRoomMenu(null);
+              void deleteVoiceRoom(id, name);
+            }}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px]',
+              'text-red-600 hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/40',
+            )}
+          >
+            <Trash2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            <span>{t('sidebar:voiceRooms.delete', { defaultValue: '删除房间' })}</span>
           </button>
         </div>
       ) : null}

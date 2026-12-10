@@ -455,6 +455,16 @@ function AppShellContent() {
     if (isMobile) setSidebarOpen(false);
   }, [handleSelectTab, isMobile, setSidebarOpen]);
 
+  // 侧栏删掉房间后：若删的正是当前打开的，清掉选中态与本地记忆，
+  // 免得 iframe 还挂着已删房间的 id 停在空态。
+  const handleDeleteVoiceRoom = useCallback((roomId: string) => {
+    setVoiceRoomId((current) => {
+      if (current !== roomId) return current;
+      try { window.localStorage.removeItem('pilotdeck:voiceRoomId'); } catch { /* 忽略 */ }
+      return null;
+    });
+  }, []);
+
   const handleStartNewSession = useCallback((project: Project, options?: SessionNavigationOptions) => {
     didDefaultProjectRef.current = true;
     acknowledgeNavigation(null);
@@ -548,6 +558,7 @@ function AppShellContent() {
       loadingMoreProjectIds={loadingMoreProjectIds}
       voiceRoomId={voiceRoomId}
       onSelectVoiceRoom={handleSelectVoiceRoom}
+      onDeleteVoiceRoom={handleDeleteVoiceRoom}
     />
   );
   return (
