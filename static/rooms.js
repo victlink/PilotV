@@ -2504,6 +2504,16 @@ async function refreshRoom() {
   members = data.members || [];
   roomData = data.room || null;
   recentDeliveries = data.deliveries || [];
+  // 输出窗口没有「语音」按钮：开关完全跟随后端（手动贴 URL 打开、父页已关掉
+  // 的情况下，也得跟得上；只读不写，控制页的乐观状态不受影响）。
+  if (outputMode && roomData) {
+    const v = roomData.voice_enabled !== 0;
+    if (v !== voiceEnabled) {
+      voiceEnabled = v;
+      autoplayAgent = v;
+      if (!v) { voiceQueue = []; stopVoice(); }
+    }
+  }
   renderMembers();
   renderSpeakOrder();
   // 状态（发言中/被跳过/被打断/排队等待）变了，头像条也得跟着变 —— 它是主视觉。
