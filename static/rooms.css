@@ -516,6 +516,7 @@ a { color: var(--link); }
 #stage {
   /* 主视频位的高度上限：竖屏 56vh / 横屏 50vh，嵌入模式下再收紧（见 body.embed）。 */
   --live-main-h: min(56vh, 520px);
+  position: relative;
   display: grid;
   gap: 10px;
   margin: 10px 0 14px;
@@ -544,6 +545,64 @@ a { color: var(--link); }
 
 #stage-video { display: block; width: 100%; height: 100%; object-fit: cover; }
 #stage-video[hidden] { display: none !important; }
+
+/* 摄像头 / 采集卡画面：主视频位里一块**可拖动**的浮层。
+ * left/top 由 rooms.js 按百分比写进内联样式并同步到独立输出窗口；
+ * 跟随背景模式（见下方 room-follow-bg）会把它压回铺满，此时不可拖。 */
+.live-video-wrap {
+  position: absolute;
+  left: 19%;
+  top: 18%;
+  z-index: 2;
+  width: 62%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, .38);
+  border-radius: 10px;
+  background: #000;
+  box-shadow: 0 6px 26px rgb(0 0 0 / 55%);
+  cursor: grab;
+  touch-action: none;
+}
+.live-video-wrap[hidden] { display: none !important; }
+.live-video-wrap.is-dragging { cursor: grabbing; border-color: var(--brand); }
+.live-video-grip {
+  position: absolute;
+  top: 5px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 9px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 62%);
+  color: #fff;
+  font-size: 10px;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity .15s ease;
+  pointer-events: none;
+}
+.live-video-wrap:hover .live-video-grip,
+.live-video-wrap.is-dragging .live-video-grip { opacity: 1; }
+
+/* 点名队列提示：浮在舞台右上角，两个窗口都显示；不吃鼠标事件。 */
+.speak-queue-hint {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 7;
+  display: grid;
+  gap: 2px;
+  max-width: min(62%, 460px);
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgb(0 0 0 / 66%);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.5;
+  pointer-events: none;
+}
+.speak-queue-hint[hidden] { display: none !important; }
+.queue-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 头像占位：不是主持人本人有画面时，如实显示"谁在主位 + 现在什么状态"。 */
 .live-main-ph {
@@ -730,6 +789,29 @@ a { color: var(--link); }
   border-color: color-mix(in srgb, var(--danger) 40%, var(--line));
   color: var(--danger);
 }
+/* 点头像 = 点名发言之后，「切主位」降级成小按钮，和禁言并排。 */
+.tile-actions { display: flex; align-items: center; justify-content: center; gap: 4px; }
+.tile-focus {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.tile-focus:hover { border-color: var(--brand); color: var(--text); }
+.tile-queue-no {
+  font-size: 10px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warn) 22%, var(--panel));
+  color: var(--text);
+}
+.live-tile.is-queued { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
+.live-tile.is-active { border-color: var(--brand); }
+.live-tile.is-main .tile-name::after { content: ' · 主位'; font-weight: 400; color: var(--muted); }
 
 /* 主持控制条：话筒 / 横竖屏 / 人数 / 视频设备。 */
 .live-controls {
@@ -784,28 +866,16 @@ a { color: var(--link); }
   color: var(--text);
 }
 
-/* ---- 横屏：主视频 16:9 在左，图标栏在右（竖向滚动） ---- */
-html.orient-landscape #stage {
-  --live-main-h: min(50vh, 460px);
+/* ---- 竖屏：主视频在左，agent 图标在**右侧自上而下**排列 ---- */
+html.orient-portrait #stage {
   grid-template-columns: minmax(0, 1fr) var(--live-rail-w);
   grid-template-areas:
     "main rail"
     "controls controls";
   align-items: start;
 }
-html.orient-landscape .live-main {
-  grid-area: main;
-  aspect-ratio: 16 / 9;
-  /* 与竖屏那条的 max-width: calc(--live-main-h * 9/16) 对称：
-     宽度也必须被高度上限反推出的宽度夹住，否则左列很宽时
-     （1600×1000 这种）aspect-ratio 会被 max-height 压成 3.4:1 的长条。 */
-  max-width: calc(var(--live-main-h) * 16 / 9);
-  max-height: var(--live-main-h);
-  margin: 0;
-  /* 被夹窄之后居中，别在左列贴边留一大块空白。 */
-  margin-inline: auto;
-}
-html.orient-landscape .live-rail {
+html.orient-portrait .live-main { grid-area: main; margin: 0 auto; }
+html.orient-portrait .live-rail {
   grid-area: rail;
   flex-direction: column;
   overflow-x: hidden;
@@ -814,12 +884,40 @@ html.orient-landscape .live-rail {
   min-height: 0;
   padding: 2px;
 }
-html.orient-landscape .live-tile { width: 100%; }
-html.orient-landscape .live-controls { grid-area: controls; }
+html.orient-portrait .live-tile { width: 100%; }
+html.orient-portrait .live-controls { grid-area: controls; }
 
-/* 竖屏（显式声明，方便读；没有类是默认，但留着让两种状态都"看得见"） */
-html.orient-portrait #stage { grid-template-columns: minmax(0, 1fr); }
-html.orient-portrait .live-main { margin: 0 auto; }
+/* ---- 横屏：agent 图标在**顶部自左向右**排列，主视频在下方 ---- */
+html.orient-landscape #stage {
+  --live-main-h: min(50vh, 460px);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    "rail"
+    "main"
+    "controls";
+  align-items: start;
+}
+html.orient-landscape .live-main {
+  grid-area: main;
+  aspect-ratio: 16 / 9;
+  /* 与竖屏那条 max-width 对称：宽度也必须被高度上限反推出的宽度夹住，
+     否则左列很宽时 aspect-ratio 会被 max-height 压成 3.4:1 的长条。 */
+  max-width: calc(var(--live-main-h) * 16 / 9);
+  max-height: var(--live-main-h);
+  margin: 0;
+  margin-inline: auto;
+}
+html.orient-landscape .live-rail {
+  grid-area: rail;
+  flex-direction: row;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-height: none;
+  min-height: 104px;
+  padding: 2px;
+}
+html.orient-landscape .live-tile { width: 84px; }
+html.orient-landscape .live-controls { grid-area: controls; }
 
 /* 横屏 + 矮视口（笔记本 1366×768 的常见情况）：主视频再收一档，
    保证下面的转录和输入框还在视口里 —— 直播界面不能把聊天挤没。 */
@@ -1026,6 +1124,20 @@ body.embed #room-empty { margin-top: 12px; }
  * 只在视频流存在时可见；没开视频时这组样式是空操作。 */
 html.room-follow-bg #room-pane { background: transparent; }
 html.room-follow-bg .live-main { overflow: hidden; }
+/* 跟随背景：浮层压回铺满整个主视频位（JS 写的内联位置用 !important 覆盖），
+   此时画面是底图、不再可拖动，拖动柄也一并收起。 */
+html.room-follow-bg .live-main:has(video:not([hidden])) .live-video-wrap {
+  left: 0 !important;
+  top: 0 !important;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  cursor: default;
+}
+html.room-follow-bg .live-video-grip { display: none; }
 html.room-follow-bg .live-main:has(video:not([hidden])) #stage-video {
   position: absolute;
   inset: 0;
@@ -1170,9 +1282,11 @@ html.room-transparent .badge,
 html.room-transparent .member-status { background: rgba(255, 255, 255, .12); border-color: rgba(255, 255, 255, .2); color: rgba(255, 255, 255, .85); }
 
 /* ---- 独立输出窗口（?output=1）----
- * 给 OBS 当「窗口捕获」源：整窗只有直播画面，聊天/房间列表/控制条/设置
- * 全部拿掉。它是 window.open 出来的顶层窗口（不是 iframe），所以能稳稳地
- * 整窗 requestFullscreen；视频流直接引用控制页的 MediaStream，不二次采集。
+ * 给 OBS 当「窗口捕获」源：整窗只保留直播舞台，聊天/房间列表/控制条/设置
+ * 全部拿掉，但**舞台内容与控制页完全一致** —— 主视频位、所有 agent 图标与
+ * 状态、字幕、点名队列一个都不少。它是 window.open 出来的顶层窗口（不是
+ * iframe），所以能稳稳地整窗 requestFullscreen；视频流直接引用控制页的
+ * MediaStream，不二次采集。
  */
 html.room-output,
 html.room-output body {
@@ -1193,8 +1307,7 @@ body.output #settings-drawer,
 body.output #stage-switches,
 body.output .room-head,
 body.output .live-controls,
-body.output .live-main-bar,
-body.output .live-rail {
+body.output .live-main-bar {
   display: none !important;
 }
 body.output main {
@@ -1207,16 +1320,27 @@ body.output #room-detail { display: block; height: 100vh; min-height: 0; }
 body.output #stage {
   height: 100vh;
   margin: 0;
-  gap: 0;
-  grid-template-columns: minmax(0, 1fr);
-  --live-main-h: 100vh;
+  padding: 8px;
+  gap: 8px;
+}
+/* 横竖屏都沿用控制页的图标栏方位：竖屏右侧竖列 / 横屏顶部横排，
+   只是把控制条那一行去掉，让主视频位吃满剩余高度。 */
+html.orient-portrait body.output #stage {
+  --live-main-h: calc(100vh - 16px);
+  grid-template-areas: "main rail";
+  grid-template-rows: minmax(0, 1fr);
+}
+html.orient-landscape body.output #stage {
+  --live-main-h: calc(100vh - 16px);
+  grid-template-areas: "rail" "main";
+  grid-template-rows: auto minmax(0, 1fr);
 }
 body.output .live-main,
 html.orient-landscape body.output .live-main {
-  /* 视频位铺满整个窗口：输出的是画面，不是 9:16 的手机预览。
-     object-fit: contain 保证采集卡 whatever 比例都完整、不被裁切。 */
-  width: 100vw;
-  height: 100vh;
+  /* 主视频位占满自己的网格区域：object-fit: contain 保证采集卡
+     whatever 比例都完整、不被裁切。 */
+  width: 100%;
+  height: 100%;
   max-width: none;
   max-height: none;
   aspect-ratio: auto;

@@ -348,6 +348,7 @@ function renderLiveMain() {
   if (badges) badges.replaceChildren();
   if (!main) {
     if (video) video.hidden = true;
+    syncVideoWrap();
     if (ph) ph.hidden = false;
     if (avatar) { avatar.textContent = '?'; avatar.style.background = 'var(--panel-2)'; }
     if (name) name.textContent = '这个房间还没有角色';
@@ -357,6 +358,7 @@ function renderLiveMain() {
   }
   const showVideo = shouldShowMainVideo();
   if (video) video.hidden = !showVideo;
+  syncVideoWrap();
   if (ph) ph.hidden = showVideo;
   if (avatar) {
     avatar.textContent = avatarInitials(main.display_name);
@@ -386,42 +388,49 @@ function renderLiveMain() {
   if (box) box.dataset.status = memberStatus(main).key;
 }
 
-/** 图标栏：除主位之外的每个人一个图标块（头像圆 + 名字 + 状态 + 禁言按钮）。 */
+/** 图标栏：房间里的**每一个**成员都有一块（头像圆 + 名字 + 状态）。
+ *  主页面和独立输出窗口渲染同一份列表，观众在任何一边都能看到「谁在说、
+ *  谁被禁言、谁在等」。点头像 = 点名发言（可连点多个按顺序排队）；
+ *  「切主位」降级成小按钮，禁言按钮保持独立，两者都不会顺手触发点名。 */
 function renderLiveRail() {
   const box = $('stage-roster');
   if (!box) return;
   box.replaceChildren();
-  const main = mainMember();
-  const mainId = main ? main.member_id : '';
-  const others = members.filter((m) => m.member_id !== mainId);
-  if (!others.length) {
-    const hint = el('p', 'live-rail-empty muted',
-      members.length ? '只有主位一个人（把人数上限调到 1 时就是这个形态）'
-        : '还没有其他成员');
-    box.appendChild(hint);
+  if (!members.length) {
+    box.appendChild(el('p', 'live-rail-empty muted', '还没有成员：在「房间设置 → 添加角色」里加几个'));
     return;
   }
-  for (const m of others) {
+  const main = mainMember();
+  const mainId = main ? main.member_id : '';
+  for (const m of members) {
     const st = memberStatus(m);
     const tile = el('div', 'live-tile');
     tile.dataset.status = st.key;
     tile.dataset.memberId = m.member_id;
     if (m.muted) tile.classList.add('is-muted');
-    // 切主位用 button（可聚焦、可回车），禁言按钮是它的兄弟节点 ——
-    // 不能把按钮套在按钮里，HTML 不允许，点击语义也会打架。
+    if (m.member_id === mainId) tile.classList.add('is-main');
+    if (speechQueue.some((q) => q.memberId === m.member_id)) tile.classList.add('is-queued');
+    if (speechActiveId === m.member_id) tile.classList.add('is-active');
+
+    // 主按钮 = 点名发言。类名沿用 .tile-pin（旧 CSS/校验仍引用它）。
     const pin = el('button', 'tile-pin');
     pin.type = 'button';
-    pin.title = `把 @${m.display_name} 切到主视频位`;
+    pin.title = outputMode
+      ? `@${m.display_name}：${st.label}（输出窗口只展示，点名请回控制页）`
+      : `点名 @${m.display_name} 发言（连点多个头像按点击顺序依次发言）`;
     const av = el('span', 'tile-avatar', avatarInitials(m.display_name));
     av.style.background = avatarColor(m.member_id);
     av.appendChild(el('span', 'tile-dot'));
     pin.appendChild(av);
     pin.appendChild(el('span', 'tile-name', m.display_name));
     pin.appendChild(el('span', 'tile-status', st.label));
-    pin.onclick = () => setMainPin(m.member_id);
+    const qi = speechQueue.findIndex((q) => q.memberId === m.member_id);
+    if (qi >= 0) pin.appendChild(el('span', 'tile-queue-no', `#${qi + 1}`));
+    pin.onclick = () => requestSpeech(m);
     tile.appendChild(pin);
+
+    const actions = el('div', 'tile-actions');
     if (!m.is_host) {
-      // 主持人不能禁言自己：他自己的开关是「话筒」。
       const mute = el('button', 'tile-mute', m.muted ? '解除' : '禁言');
       mute.type = 'button';
       mute.setAttribute('aria-pressed', m.muted ? 'true' : 'false');
@@ -429,12 +438,25 @@ function renderLiveRail() {
         ? `解除 @${m.display_name} 的禁言（解除后他会读到禁言期间的未读内容）`
         : `禁言 @${m.display_name}：他不再读取房间内容`;
       mute.onclick = (event) => {
-        // 图标块整体也是可点的（切主位）：禁言绝不能顺手把主位也切走。
+        // 图标块整体可点（点名）：禁言绝不能顺手把人点起来发言。
         event.stopPropagation();
+        if (outputMode) return;
         setMemberMuted(m, !m.muted).catch(showError);
       };
-      tile.appendChild(mute);
+      actions.appendChild(mute);
     }
+    const focus = el('button', 'tile-focus', '⤢ 主位');
+    focus.type = 'button';
+    focus.title = m.member_id === mainId
+      ? '把主视频位复位到主持人'
+      : `把 @${m.display_name} 切到主视频位`;
+    focus.onclick = (event) => {
+      event.stopPropagation();
+      if (outputMode) return;
+      setMainPin(m.member_id);
+    };
+    actions.appendChild(focus);
+    tile.appendChild(actions);
     box.appendChild(tile);
   }
 }
@@ -549,12 +571,167 @@ function applyMemberFormLocks() {
   if (nameInput) nameInput.disabled = full;
 }
 
+/* ================= 点名发言队列 =================
+ * 交互：点主屏幕上任一 agent 头像 = 要求他发言；连点多个 = 按点击先后排队。
+ * 驱动：只在控制页（非 outputMode）跑 pump，且必须等上一位真正回写完才发
+ *       下一位 —— 后端 rollcall 在 awaiting 时会拒掉新的点名消息，抢发等于丢。
+ * 同步：队列只把成员 id 写进 localStorage，独立输出窗口读它渲染"等待发言"。
+ */
+
+function readSpeechQueueState() {
+  try {
+    const raw = localStorage.getItem(SPEECH_QUEUE_KEY);
+    const obj = raw ? JSON.parse(raw) : null;
+    return (obj && typeof obj === 'object') ? obj : { queue: [], activeId: '' };
+  } catch (e) { return { queue: [], activeId: '' }; }
+}
+
+function writeSpeechQueueState() {
+  try {
+    localStorage.setItem(SPEECH_QUEUE_KEY, JSON.stringify({
+      queue: speechQueue.map((q) => ({ memberId: q.memberId })),
+      activeId: speechActiveId || '',
+    }));
+  } catch (e) { /* localStorage 不可用不影响本页队列 */ }
+  renderQueueHint();
+  notifyOutput({ speech: true });
+}
+
+/** 输出窗口：从控制页写下的状态恢复队列（只用于显示，不驱动投递）。 */
+function syncSpeechFromStorage() {
+  if (!outputMode) return;
+  const st = readSpeechQueueState();
+  speechQueue = (Array.isArray(st.queue) ? st.queue : [])
+    .filter((q) => q && q.memberId).map((q) => ({ memberId: q.memberId, text: '' }));
+  speechActiveId = st.activeId || '';
+  renderStage();
+  renderQueueHint();
+}
+
+function renderQueueHint() {
+  const box = $('speak-queue-hint');
+  if (!box) return;
+  const lines = [];
+  if (speechActiveId) {
+    const m = members.find((x) => x.member_id === speechActiveId);
+    lines.push(`🗣 发言中：@${m ? m.display_name : speechActiveId}`);
+  }
+  if (speechQueue.length) {
+    const names = speechQueue.slice(0, 4).map((q) => {
+      const m = members.find((x) => x.member_id === q.memberId);
+      return '@' + (m ? m.display_name : q.memberId);
+    }).join(' → ');
+    lines.push(`⏳ 等待发言 ${speechQueue.length} 位：${names}`
+      + (speechQueue.length > 4 ? ' …' : ''));
+  }
+  box.replaceChildren();
+  for (const line of lines) box.appendChild(el('span', 'queue-line', line));
+  box.hidden = lines.length === 0;
+}
+
+/** 点头像：把当前输入框的内容一起点名送出去，并按点击顺序入队。 */
+function requestSpeech(m) {
+  if (!m || !room) return;
+  if (outputMode) { setNotice('输出窗口只展示画面：请回控制页点头像点名。'); return; }
+  if (!hostMicOn()) { showError(new Error('话筒已静音：在设置里开启话筒后才能点名发言')); return; }
+  if (m.muted) { setNotice(`@${m.display_name} 已被禁言：先解除禁言再点名。`); return; }
+  if (inputModeOf(m) !== 'model') {
+    setNotice(`@${m.display_name} 是${INPUT_MODE_LABELS[inputModeOf(m)] || inputModeOf(m)}输入，`
+      + '需要本人发言，不能由模型代说。');
+    return;
+  }
+  const ta = $('send') && $('send').elements.text;
+  let text = ta ? (ta.value || '').trim() : '';
+  if (!text) {
+    // 连点多个头像时第一条已经把输入框消费掉了：复用本轮最近一次输入，
+    // 让排队的每个人都针对同一段当前内容作答，而不是对着空气发言。
+    const queued = speechQueue.length ? speechQueue[speechQueue.length - 1].text : '';
+    text = queued || lastSpeechText || '';
+  }
+  if (text) lastSpeechText = text;
+  if (ta) ta.value = '';
+  clearLiveCaption();
+  speechQueue.push({ memberId: m.member_id, text });
+  writeSpeechQueueState();
+  renderStage();
+  setNotice(`已点名 @${m.display_name}：`
+    + (speechQueue.length > 1 ? `排在第 ${speechQueue.length} 位，按点击顺序依次发言` : '正在请他发言')
+    + (text ? '（已把当前输入内容发给他）' : '（输入框为空，仅点名）') + '。');
+  pumpSpeechQueue();
+}
+
+/** 依次驱动队列：前一位回写完成后才把下一位的点名消息发出去。 */
+async function pumpSpeechQueue() {
+  if (outputMode || !room || speechSending) return;
+  const state = (roomData && roomData.speak_state) || 'idle';
+  if (speechActiveId) {
+    if (state === 'awaiting') { speechAwaitingSeen = true; return; }
+    if (speechAwaitingSeen) {
+      // 后端进过 awaiting 又退回 idle/round_done = 这位说完了
+      speechActiveId = ''; speechAwaitingSeen = false;
+      writeSpeechQueueState();
+    } else if (Date.now() - speechActiveSince > 15000) {
+      // 后端始终没接管（禁言/无会话/预算耗尽/点名未命中）：别把队列卡死
+      speechActiveId = ''; speechAwaitingSeen = false;
+      writeSpeechQueueState();
+      setNotice('上一位没有被接管发言（可能被跳过）：继续处理队列里的下一位。');
+    } else {
+      return;   // 消息已发，等 SSE 推来 awaiting
+    }
+  }
+  if (!speechQueue.length || state === 'awaiting') { renderQueueHint(); return; }
+  const item = speechQueue[0];
+  const m = members.find((x) => x.member_id === item.memberId);
+  if (!m) {
+    speechQueue.shift();
+    writeSpeechQueueState();
+    return pumpSpeechQueue();
+  }
+  speechSending = true;
+  try {
+    await api(`/${encodeURIComponent(room)}/messages`, {
+      method: 'POST',
+      body: {
+        // 当前输入内容就是这次发言的唯一依据：后端对点名消息走 focus_current，
+        // 不再把房间里此前的回复和该成员自己的历史发言塞进指令。
+        text: item.text || `请你发言（点名 @${m.display_name}）`,
+        author: hostAuthorName(),
+        role: 'user',
+        source: 'human',
+        mentions: [m.display_name],
+        // 标记这是「界面点头像点名」：后端据此把指令裁成只含当前输入，
+        // 不带此前其它 agent 的回复、也不带该成员自己的历史发言。
+        focus_current: 1,
+        idempotency_key: crypto.randomUUID(),
+      },
+    });
+    speechQueue.shift();
+    speechActiveId = item.memberId;
+    speechAwaitingSeen = false;
+    speechActiveSince = Date.now();
+    writeSpeechQueueState();
+    await loadTranscript();
+    await refreshRoom();
+  } catch (err) {
+    showError(err);
+    speechQueue.shift();   // 发不出去也别把后面的人堵住
+    writeSpeechQueueState();
+  } finally {
+    speechSending = false;
+    renderQueueHint();
+    // 本轮 pump 期间 speechSending 一直是 true，里面 refreshRoom 触发的那次
+    // 会被挡掉；这里补一次，让状态机立刻进入「等这位回写」。
+    setTimeout(() => pumpSpeechQueue(), 0);
+  }
+}
+
 function renderStage() {
   const switches = $('stage-switches');
   if (switches) switches.hidden = false;
   renderLiveMain();
   renderLiveRail();
   renderLiveControls();
+  renderQueueHint();
   const vbtn = $('toggle-voice');
   if (vbtn) vbtn.setAttribute('aria-pressed', String(voiceEnabled));
   syncStageMenuChecks();
@@ -668,16 +845,107 @@ function syncOutputVideo() {
   if (stream) {
     if (video.srcObject !== stream) video.srcObject = stream;
     video.hidden = false;
+    syncVideoWrap();
     if (state) state.textContent = '输出中；在控制页用「🎥 视频」开关画面';
     video.play().catch(() => { /* 静音 video 自动播放失败不致命 */ });
   } else {
     video.srcObject = null;
     video.hidden = true;
+    syncVideoWrap();
     if (state) state.textContent = '控制页未开视频（在控制页点「🎥 视频」）';
   }
   if (outState) outState.textContent = stream ? '画面已连接' : '等待控制页开播';
   videoStream = stream;
   renderLiveMain();
+}
+
+/* ================= 摄像头画面：可拖动 + 跨窗口同步 =================
+ * 画面不再是钉死铺满的背景，而是主视频位里的一块浮层：按住就能拖到任意位置。
+ * 位置用百分比存 localStorage，控制页与独立输出窗口同源共享（storage 事件 +
+ * notifyOutput 主动推一次），OBS 采集到的画面和控台看到的位置完全一致。
+ * 仍然复用同一个 MediaStream，绝不二次 getUserMedia。
+ */
+function readVideoPos() {
+  try {
+    const raw = localStorage.getItem(VIDEO_POS_KEY);
+    const obj = raw ? JSON.parse(raw) : null;
+    if (obj && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y))) {
+      return { x: Number(obj.x), y: Number(obj.y) };
+    }
+  } catch (e) { /* 坏数据用默认位置 */ }
+  return { x: 19, y: 18 };
+}
+
+function applyVideoPos() {
+  const wrap = $('live-video-wrap');
+  if (!wrap) return;
+  wrap.style.left = videoPos.x + '%';
+  wrap.style.top = videoPos.y + '%';
+}
+
+function saveVideoPos() {
+  try { localStorage.setItem(VIDEO_POS_KEY, JSON.stringify(videoPos)); } catch (e) { /* 忽略 */ }
+  notifyOutput({ videoPos: true });
+}
+
+function syncVideoPosFromStorage() {
+  videoPos = readVideoPos();
+  applyVideoPos();
+}
+
+/** <video> 与浮层显隐保持同步：video 隐藏时整块（含拖动柄）一起隐藏。 */
+function syncVideoWrap() {
+  const video = $('stage-video');
+  const wrap = $('live-video-wrap');
+  if (!wrap) return;
+  wrap.hidden = !video || video.hidden;
+}
+
+function initVideoDrag() {
+  const wrap = $('live-video-wrap');
+  const main = $('live-main');
+  if (!wrap || !main) return;
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+  let origin = { x: 0, y: 0 };
+  wrap.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || !videoStream) return;
+    // 跟随背景时画面铺满舞台，位置由 CSS 接管，不进拖动态。
+    if (document.documentElement.classList.contains('room-follow-bg')) return;
+    dragging = true;
+    wrap.classList.add('is-dragging');
+    origin = { x: videoPos.x, y: videoPos.y };
+    startX = event.clientX;
+    startY = event.clientY;
+    try { wrap.setPointerCapture(event.pointerId); } catch (e) { /* 忽略 */ }
+    event.preventDefault();
+  });
+  wrap.addEventListener('pointermove', (event) => {
+    if (!dragging) return;
+    const rect = main.getBoundingClientRect();
+    const wrect = wrap.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dx = (event.clientX - startX) / rect.width * 100;
+    const dy = (event.clientY - startY) / rect.height * 100;
+    // 按浮层自身尺寸夹在舞台内，横屏/竖屏、输出窗口全屏都不会拖出边界。
+    const maxX = Math.max(0, 100 - wrect.width / rect.width * 100);
+    const maxY = Math.max(0, 100 - wrect.height / rect.height * 100);
+    videoPos = {
+      x: Math.max(0, Math.min(maxX, origin.x + dx)),
+      y: Math.max(0, Math.min(maxY, origin.y + dy)),
+    };
+    applyVideoPos();
+  });
+  const endDrag = (event) => {
+    if (!dragging) return;
+    dragging = false;
+    wrap.classList.remove('is-dragging');
+    try { wrap.releasePointerCapture(event.pointerId); } catch (e) { /* 忽略 */ }
+    saveVideoPos();
+  };
+  wrap.addEventListener('pointerup', endDrag);
+  wrap.addEventListener('pointercancel', endDrag);
 }
 
 /** 输出窗口里的全屏：顶层窗口，可以稳稳地请求整窗全屏。 */
@@ -737,6 +1005,7 @@ function stopVideo() {
   if (video) {
     video.srcObject = null;
     video.hidden = true;
+    syncVideoWrap();
   }
   const state = $('stage-media-state');
   if (state) state.textContent = '未连接';
@@ -773,6 +1042,7 @@ async function startVideo() {
   // 显式取消 hidden：<video> 在 HTML 里默认 hidden，靠 renderLiveMain 也能开，
   // 但两条路径都保证"开了摄像头就一定看得到画面"。
   video.hidden = false;
+  syncVideoWrap();
   try { await video.play(); } catch (e) { /* 静音自动播放被拦不致命 */ }
   if (state) state.textContent = '画面已连接';
   setVideoSwitch(true);
@@ -839,12 +1109,22 @@ window.addEventListener('message', (event) => {
     // 控制页切了房间：输出窗口跟着切，视频流也重新接一次。
     if (data.room && data.room !== room) select(data.room).catch(showError);
     syncOutputVideo();
+    // 队列/画面位置是控制页刚改的：storage 事件可能晚一拍，这里主动读一次。
+    if (data.speech) syncSpeechFromStorage();
+    if (data.videoPos) syncVideoPosFromStorage();
   }
 });
 
 // 同源窗口间 localStorage 改动会触发 storage 事件：主位/横竖屏/主题在这边自动跟随。
 window.addEventListener('storage', (event) => {
-  if (event.origin !== location.origin || !outputMode) return;
+  if (event.origin !== location.origin) return;
+  // 摄像头画面位置：控制页和输出窗口都能拖，任何一方改了另一方立刻跟上。
+  if (event.key === VIDEO_POS_KEY && event.newValue) {
+    syncVideoPosFromStorage();
+    return;
+  }
+  if (!outputMode) return;
+  if (event.key === SPEECH_QUEUE_KEY) { syncSpeechFromStorage(); return; }
   if (event.key === 'pilotv-room-pin' && room) {
     pinnedMemberId = loadPin(room);
     renderLiveMain(); renderLiveRail();
@@ -892,6 +1172,21 @@ let editingMemberId = null;
 // 被主持人打断的成员：本轮不再自动播它的音频（"本轮"边界 = 换人发言）。
 // 服务端已合成的音频文件保留，只是不自动播 —— 用户还能手动点播放器。
 const suppressedAutoplay = new Set();
+
+/* ---- 点名发言队列（点头像 = 点名）----
+ * 对话框里不再列"可寻址"清单：主屏幕上任意一个 agent 头像点一下就是要求他
+ * 发言；连点多个按点击先后排队，前一位回写完才轮到下一位。队列状态写到
+ * localStorage，独立输出窗口读它显示"等待发言"，两个窗口画面保持一致。
+ * 只有控制页驱动队列（outputMode 只读展示），避免两个窗口同时发消息。 */
+const SPEECH_QUEUE_KEY = 'pilotv-room-speech-queue';
+const VIDEO_POS_KEY = 'pilotv-room-video-pos';
+let speechQueue = [];          // [{ memberId, text }] 按点击顺序
+let speechActiveId = '';       // 已发出、正等回写的成员
+let speechAwaitingSeen = false;// 后端确实进入过 awaiting（防止没接管就跳下一位）
+let speechActiveSince = 0;
+let speechSending = false;     // pump 防重入
+let lastSpeechText = '';       // 连点多个头像时复用同一段当前输入
+let videoPos = { x: 19, y: 18 }; // 摄像头浮层左上角，占主视频位宽/高的百分比
 
 function showError(err) {
   const box = $('error');
@@ -1141,6 +1436,15 @@ function memberStatus(m) {
   if (state === 'awaiting' && m.member_id === r.speak_awaiting_member_id) {
     return { key: 'speaking', label: '发言中' };
   }
+  // 点名队列：后端还没把它标成 awaiting 之前（或排队等着时），
+  // 界面上就要能看出「我点了他 / 他还排在第几位」。
+  if (speechActiveId && speechActiveId === m.member_id) {
+    return { key: 'waiting', label: '正在请他发言…' };
+  }
+  const qi = speechQueue.findIndex((q) => q.memberId === m.member_id);
+  if (qi >= 0) {
+    return { key: 'waiting', label: qi === 0 ? '等待发言（下一位）' : `等待发言（第 ${qi + 1} 位）` };
+  }
   if (d && d.state === 'interrupted') {
     return { key: 'interrupted', label: '被主持人打断' + (d.reason ? '：' + d.reason : '') };
   }
@@ -1232,8 +1536,8 @@ function renderMembers() {
     li.appendChild(remove);
     list.appendChild(li);
   }
-  const names = members.map((m) => '@' + m.display_name).join('、');
-  $('mention-hint').textContent = names ? `可寻址：${names}` : '';
+  // 对话框不再显示「可寻址：@a、@b…」清单：点主屏幕上的头像就是点名，
+  // 名字只在图标栏里出现一次（见 requestSpeech / renderLiveRail）。
 }
 
 /** 从 profile_json 里取回该成员绑定的外部音源设备（编辑时回填）。 */
@@ -1489,8 +1793,9 @@ async function refreshRoom() {
   recentDeliveries = data.deliveries || [];
   renderMembers();
   renderSpeakOrder();
-  // 状态（发言中/被跳过/被打断）变了，头像条也得跟着变 —— 它是房间的主视觉。
+  // 状态（发言中/被跳过/被打断/排队等待）变了，头像条也得跟着变 —— 它是主视觉。
   renderStage();
+  pumpSpeechQueue();
   await loadTranscript();
 }
 
@@ -1657,7 +1962,17 @@ async function select(id) {
   pinnedMemberId = loadPin(id);
   renderMembers();
   renderSpeakOrder();
+  // 队列按房间隔离：切房间清掉上一间没说完的排队；输出窗口读控制页同步的状态。
+  if (!outputMode) {
+    speechQueue = [];
+    speechActiveId = '';
+    speechAwaitingSeen = false;
+    writeSpeechQueueState();
+  } else {
+    syncSpeechFromStorage();
+  }
   renderStage();
+  pumpSpeechQueue();
   if (settingsOpen) fillRoomSettingsForm();
   try { localStorage.setItem('pilotv-room-last', id); } catch (e) { /* 忽略 */ }
   // 控制页切房间：输出窗口跟着切（它自己也会重接视频流）。
@@ -2792,6 +3107,12 @@ if ($('asr-mirror')) {
 if ($('send') && $('send').elements.text) {
   $('send').elements.text.addEventListener('input', onComposerInput);
 }
+
+// 摄像头浮层：先恢复上次拖动的位置，再挂拖动事件；输出窗口读的是同一份 localStorage。
+videoPos = readVideoPos();
+applyVideoPos();
+initVideoDrag();
+syncVideoWrap();
 
 /** 启动：URL 指定的房间 > 上次打开的房间 > 列表第一个。
  *  嵌入模式下 URL 一定有 room（左侧栏点哪间就是哪间）；没有就停在空态，

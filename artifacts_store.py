@@ -470,6 +470,10 @@ class ArtifactStore:
                     mentions_json   TEXT,
                     idempotency_key TEXT,
                     state           TEXT NOT NULL DEFAULT 'visible',
+                    -- 界面点头像点名：只把主持人当前这条输入交给被点名者，
+                    -- 指令里不带此前其他人的回复、也不带他自己说过的话。
+                    -- 手打 @ / 解除禁言补读等旧路径为 0，保持增量窗口语义。
+                    focus_current   INTEGER NOT NULL DEFAULT 0,
                     fingerprint     TEXT,
                     audio_path      TEXT,
                     audio_engine    TEXT,
@@ -542,7 +546,9 @@ class ArtifactStore:
                          # 解除后下一次被点名会补齐"禁言期间的全部未读内容"。
                          ("muted", "INTEGER")),
         "room_messages": (("fingerprint", "TEXT"), ("audio_path", "TEXT"),
-                          ("audio_engine", "TEXT"), ("audio_voice", "TEXT")),
+                          ("audio_engine", "TEXT"), ("audio_voice", "TEXT"),
+                          # 可空：老行 NULL 视为 0（旧增量语义），见 _row_to_message
+                          ("focus_current", "INTEGER")),
     }
 
     def _migrate_room_voice_columns(self):
@@ -2129,11 +2135,12 @@ class ArtifactStore:
                 self._db.execute(
                     "INSERT INTO room_messages (room_id,seq,task_id,role,author,member_id,"
                     "text,kind,source,reply_to,mentions_json,idempotency_key,state,"
-                    "fingerprint,audio_path,audio_engine,audio_voice,created_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "focus_current,fingerprint,audio_path,audio_engine,audio_voice,created_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (room_id, seq, p.get("task_id") or room.get("task_id"), role, author,
                      member_id, text, kind, p.get("source") or "agent", p.get("reply_to"),
-                     _jdump(mentions), idem, p.get("state") or "visible", fingerprint,
+                     _jdump(mentions), idem, p.get("state") or "visible",
+                     1 if p.get("focus_current") else 0, fingerprint,
                      (p.get("audio_path") or "").strip() or None,
                      (p.get("audio_engine") or "").strip() or None,
                      (p.get("audio_voice") or "").strip() or None, ts))
@@ -2390,6 +2397,9 @@ class ArtifactStore:
                "state": row["state"], "created_at": row["created_at"]}
         for col in ("fingerprint", "audio_path", "audio_engine", "audio_voice"):
             out[col] = row[col] if col in keys else None
+        # 老库没有这列：按 0 处理（旧的增量窗口语义），不会让禁言补读丢内容。
+        out["focus_current"] = (int(row["focus_current"] or 0)
+                                if "focus_current" in keys else 0)
         return out
 
     # -------------------------------------------------------------- 统计

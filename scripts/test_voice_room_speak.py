@@ -386,6 +386,70 @@ class OrchestratorSpeakTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("source=agent", text)
         self.assertIn(f"member_id: {self.b['member_id']}", text)
 
+    def test_instruction_focus_current_drops_window_and_own_history(self):
+        """界面点名：即便传了增量窗口，指令里也不许出现历史/自己的发言。"""
+        o = orch.RoomOrchestrator.__new__(orch.RoomOrchestrator)
+        o.store = self.store
+        o._log = lambda m: None
+        room = self.store.get_room(self.rid)
+        text = o._instruction(
+            room, self.b, self._point("请针对这个新话题作答"),
+            ["seq=1 @小明（来源 human）：旧话题",
+             "seq=2 @阿评审（来源 agent）：别人已经回复过的内容",
+             "seq=3 @阿工程（来源 agent）：我自己以前说过的话"],
+            focus_current=True)
+        self.assertIn("本次发言依据：仅主持人当前这条输入", text)
+        self.assertIn("请针对这个新话题作答", text)
+        self.assertNotIn("本次增量", text)
+        self.assertNotIn("旧话题", text)
+        self.assertNotIn("别人已经回复过的内容", text)
+        self.assertNotIn("我自己以前说过的话", text)
+        self.assertNotIn("你此前在这个房间说过的话", text)
+        self.assertIn("source=agent", text)
+
+    async def test_point_with_focus_current_delivers_only_current_input(self):
+        """带 focus_current 的点名：指令只含本次输入，但游标仍推进到最大 seq。"""
+        gw = FakeGateway()
+        o = make_orch(self.store, gw)
+        # 先堆三段历史：别人已回复的 + 该成员自己以前说过的
+        self.store.post_room_message(
+            self.rid, {"text": "历史话题甲", "author": "小明",
+                       "role": "user", "source": "human"})
+        self._reply(name="阿评审", mid=self.c["member_id"],
+                    text="别人已经回复过的内容")
+        self._reply(text="我自己以前说过的话")
+        point = self.store.post_room_message(
+            self.rid, {"text": "@阿工程 请针对这个新话题作答",
+                       "author": "小明", "role": "user", "source": "human",
+                       "focus_current": 1})[0]
+        self.assertEqual(point["focus_current"], 1)
+        await o._handle({"room_id": self.rid, "message": point})
+        await self._settle()
+        self.assertEqual(len(gw.submits), 1)
+        prompt = gw.submits[0]["message"]
+        self.assertIn("请针对这个新话题作答", prompt)
+        self.assertIn("本次发言依据：仅主持人当前这条输入", prompt)
+        self.assertNotIn("历史话题甲", prompt)
+        self.assertNotIn("别人已经回复过的内容", prompt)
+        self.assertNotIn("我自己以前说过的话", prompt)
+        # 旧内容不进本次上下文，但 consumed_seq 照常推进 —— 下一轮不会再捞回来
+        room = self.store.get_room(self.rid)
+        self.assertGreaterEqual(room["speak_awaiting_consumed_seq"], point["seq"])
+
+    async def test_point_without_focus_current_keeps_incremental_window(self):
+        """不带标记（手打 @ / 解除禁言补读）保持旧语义：增量窗口照常带上。"""
+        gw = FakeGateway()
+        o = make_orch(self.store, gw)
+        self.store.post_room_message(
+            self.rid, {"text": "禁言期间的未读内容", "author": "小明",
+                       "role": "user", "source": "human"})
+        point = self._point("@阿工程 补一下")
+        self.assertEqual(point["focus_current"], 0)
+        await o._handle({"room_id": self.rid, "message": point})
+        await self._settle()
+        self.assertEqual(len(gw.submits), 1)
+        self.assertIn("禁言期间的未读内容", gw.submits[0]["message"])
+
     def test_model_override_malformed_returns_none(self):
         o = orch.RoomOrchestrator.__new__(orch.RoomOrchestrator)
         o._log = lambda m: None

@@ -118,7 +118,12 @@
            保留 id=stage-roster 挂在图标栏上：旧样式/校验仍引用它。 -->
       <div id="stage" class="stage-live">
         <div class="live-main" id="live-main">
-          <video id="stage-video" autoplay muted playsinline hidden></video>
+          <!-- 摄像头/采集卡画面：包一层可拖动的浮层，位置由 rooms.js 记住并
+               同步到独立输出窗口；没有开视频时整层 hidden（连拖动柄一起隐藏）。 -->
+          <div id="live-video-wrap" class="live-video-wrap" hidden>
+            <video id="stage-video" autoplay muted playsinline hidden></video>
+            <span class="live-video-grip" aria-hidden="true">✥ 拖动画面</span>
+          </div>
           <div class="live-main-ph" id="live-main-ph">
             <span class="live-main-avatar" id="live-main-avatar">?</span>
             <p class="live-main-name" id="live-main-name"></p>
@@ -134,7 +139,11 @@
           </div>
         </div>
 
-        <div id="stage-roster" class="live-rail" aria-label="参与角色"></div>
+        <div id="stage-roster" class="live-rail" aria-label="参与角色（点头像点名发言）"></div>
+
+        <!-- 点名队列：连点多个头像时按点击顺序排队，这里显示"下一个是谁、
+             还排了几位"。主页面与独立输出窗口都渲染同一份队列状态。 -->
+        <div id="speak-queue-hint" class="speak-queue-hint" hidden></div>
 
         <div class="live-controls">
           <span id="capacity-badge" class="capacity-badge">成员 0/6</span>
@@ -156,10 +165,9 @@
            不在对话框里选；右侧只留一个话筒（点一下语音输入）+ 发送。 -->
       <form id="send" class="composer">
         <div class="composer-box">
-          <label class="composer-text">主持人发言（@显示名 可点名下一位发言）
+          <label class="composer-text">主持人发言（点上方头像点名；连点多个按顺序依次发言）
             <textarea name="text" required maxlength="20000" rows="2"></textarea>
           </label>
-          <p id="mention-hint" class="muted"></p>
           <div class="composer-actions">
             <span id="record-state" class="muted" role="status" aria-live="polite"></span>
             <label class="audio-device-pick" hidden>
@@ -242,7 +250,7 @@
 
           <form id="member">
             <h5 id="member-form-title">添加角色</h5>
-            <label>显示名（@ 它就能寻址）<input name="display_name" required maxlength="80" autocomplete="off"></label>
+            <label>显示名（点头像点名时用）<input name="display_name" required maxlength="80" autocomplete="off"></label>
 
             <label>输入方式（这个角色怎么说话）
               <select name="input_mode" id="member-input-mode">

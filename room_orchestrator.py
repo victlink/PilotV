@@ -793,7 +793,10 @@ class RoomOrchestrator:
                 if mid not in order:
                     order = self.store.append_speak_member(rid, mid)
                 self.store.set_speak_cursor(rid, order.index(mid))
-                await self._deliver(room, target, msg, seq)
+                # 界面点头像点名（消息带 focus_current）只认当前这条输入；
+                # 手打 @ / 解除禁言补读等旧路径仍走完整增量窗口。
+                await self._deliver(room, target, msg, seq,
+                                    focus_current=bool(msg.get("focus_current")))
                 # 被点名者去发言，其余非 human 成员仍是「听见但不回」，
                 # 记 listening 供前端展示（静默且状态可见）。
                 self._record_listening(room, msg)
@@ -1163,7 +1166,7 @@ class RoomOrchestrator:
             return {"ok": False, "error": "room-not-found", "message": "房间不存在"}
         return {"ok": True, "room": self.store.reset_speak_round(room_id)}
 
-    async def _deliver(self, room, member, msg, trigger_seq):
+    async def _deliver(self, room, member, msg, trigger_seq, focus_current=False):
         room_id = room.get("id")
         seq = trigger_seq
         mid = member.get("member_id")
@@ -1204,6 +1207,11 @@ class RoomOrchestrator:
         # 增量裁窗：只取 seq > 该成员 last_input_seq 的可见明文，
         # 署名+原文拼接（不总结、不改写、不替 agent 盖章）。
         window, consumed = self._incremental_window(room, member)
+        # 点名发言（主持人在界面上点了某个 agent 头像）只认「当前输入」：
+        # 指令里不带此前其他 agent 已回复的内容、也不带该成员自己的历史发言，
+        # 避免模型被旧内容带着重复作答。consumed 仍按完整增量窗口推进，
+        # 这样这些旧内容成功回写后不会在下一轮又被捞回来。
+        instruction_window = [] if focus_current else window
 
         # rollcall 下先原子占用发言位（并发点名 fail closed）。
         if policy == "rollcall" and not self.store.begin_speak_turn(
@@ -1213,7 +1221,8 @@ class RoomOrchestrator:
                 reason="已有成员正在发言，本次点名未生效")
             return
 
-        text = self._instruction(room, member, msg, window)
+        text = self._instruction(room, member, msg, instruction_window,
+                                focus_current=focus_current)
         override = self._model_override(member)
 
         # gateway 不在线：明确记 failed，不排队、不重放。
@@ -1305,12 +1314,19 @@ class RoomOrchestrator:
     # 模型需要的是「别重复」的参照，不是完整履历。
     _HISTORY_LIMIT = 6
 
-    def _instruction(self, room, member, msg, window=None) -> str:
+    def _instruction(self, room, member, msg, window=None,
+                     focus_current=False) -> str:
         """把房间消息变成给成员的指令：原文保留，来源标清。
 
         window 是 `_incremental_window()` 算出的增量明文行（署名+正文）。
         一旦提供，就只拼这段增量并要求「只总结本次增量、带 member_id 回写」——
         编排器不总结、不改写、不替 agent 盖章。
+
+        focus_current=True（界面点头像点名）：只把主持人**当前这条输入**作为
+        发言依据，指令里不拼任何增量明文、也不附该成员自己的历史发言，
+        明确要求不复述此前其它回复、不重复自己说过的话。这是「避免重复干扰」
+        的实现点：旧内容不进本次上下文，且 consumed_seq 照常推进，
+        下一轮也不会把它们再捞回来。
 
         window 为 None 时保留旧的「你此前说过」提示分支：一是兼容非 rollcall
         策略的历史用法，二是兼容既有单测对旧签名的调用。
@@ -1350,7 +1366,16 @@ class RoomOrchestrator:
         lines.append(msg.get("text") or "")
         lines.append("")
 
-        if window is not None:
+        if focus_current:
+            # 点名发言：主持人当前这条输入就是唯一依据。
+            lines.append("[本次发言依据：仅主持人当前这条输入]")
+            lines.append("请只针对上面这条主持人输入作答，不要引用、复述或总结房间里"
+                         "此前的其它发言（包括其他成员已经回复过的内容），也不要重复"
+                         "你自己以前说过的话；直接给出你这一轮的回复。")
+            lines.append("回写必须带：member_id=（见下行）、author=你的显示名、kind=text、"
+                         "source=agent、role=bot。未回写则房间里的人看不到你的产出，"
+                         "本轮也不会推进。")
+        elif window is not None:
             # 增量明文拼接：不总结、不改写、不盖章，只给署名+原文。
             lines.append("[本次增量：自你上次成功总结以来房间新增的明文（未加工，按时间顺序）]")
             if window:
