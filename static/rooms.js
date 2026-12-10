@@ -398,6 +398,10 @@ function renderLiveRail() {
   const box = $('stage-roster-list') || $('stage-roster');
   if (!box) return;
   box.replaceChildren();
+  // 脱离图标栏的图标挂在 #stage-icons 上，这里一并清掉，否则每轮重渲染都会留下
+  // 一批"上一版"的孤儿图标（列表清了，它们不在列表里）。
+  const freeHost = $('stage-icons');
+  if (freeHost) freeHost.replaceChildren();
   if (!members.length) {
     box.appendChild(el('p', 'live-rail-empty muted', '还没有成员：在「房间设置 → 添加角色」里加几个'));
     return;
@@ -459,8 +463,18 @@ function renderLiveRail() {
     };
     actions.appendChild(focus);
     tile.appendChild(actions);
+    // 单个图标的抓手：拖它把图标放到画布任意位置，拉右下角改大小。
+    // 只在图标真的脱离图标栏（.stage-icons 里）时显示，见 rooms.css。
+    const grip = el('span', 'layer-grip', '✥');
+    grip.setAttribute('aria-hidden', 'true');
+    const resize = el('span', 'layer-resize');
+    resize.setAttribute('aria-hidden', 'true');
+    tile.appendChild(grip);
+    tile.appendChild(resize);
     box.appendChild(tile);
   }
+  // 渲染完立刻按存过的自由坐标摆放（脱离图标栏的图标要挂到 #stage-icons 上）。
+  applyIconLayout();
 }
 
 /** 切主位：点自己的主位 / 「回主持」= 复位成主持人。 */
@@ -730,6 +744,8 @@ async function pumpSpeechQueue() {
 function renderStage() {
   const switches = $('stage-switches');
   if (switches) switches.hidden = false;
+  // 面板刚显示出来时 clientWidth 才有值：每次整屏渲染补一次画布尺寸。
+  fitStage();
   renderLiveMain();
   renderLiveRail();
   renderLiveControls();
@@ -759,6 +775,10 @@ function applyOrientation(value, options) {
   }
   syncStageMenuChecks();
   try { localStorage.setItem('pilotv-room-orientation', orientationMode); } catch (e) { /* 忽略 */ }
+  // 横竖屏的常用构图不一样（图标靠右 / 图标在顶）。当前布局还是另一个方向的
+  // 默认构图时跟着换；拖过就保留用户的构图（百分比定位换比例也不会错位）。
+  syncOrientationPreset();
+  fitStage();
   renderLiveMain();
   // 布局变了，转录区高度跟着变：切完把人送到最新消息，别停在半空。
   if (!opt.silent) scrollMessages();
@@ -861,41 +881,25 @@ function syncOutputVideo() {
   renderLiveMain();
 }
 
-/* ================= 摄像头画面：可拖动 + 跨窗口同步 =================
- * 画面不再是钉死铺满的背景，而是主视频位里的一块浮层：按住就能拖到任意位置。
- * 位置用百分比存 localStorage，控制页与独立输出窗口同源共享（storage 事件 +
- * notifyOutput 主动推一次），OBS 采集到的画面和控台看到的位置完全一致。
- * 仍然复用同一个 MediaStream，绝不二次 getUserMedia。
+/* ================= 摄像头画面：铺满画面图层 + 取景裁剪 =================
+ * 画面不再是"主视频位里的一小块浮层"，而是**画面图层本身**：默认铺满整块画布
+ * 当底图（object-fit: cover 按窗口比例裁切，永远不变形）。裁剪有两条路：
+ *   · 拉画面图层四角的斜纹 —— 窗口比例变了，cover 自动按新比例重新裁；
+ *   · 拖「✂ 取景」柄 —— 画面在窗口里平移（object-position），手工取景。
+ * 取景位置记进舞台布局（main.px / main.py），控制页与独立输出窗口共用同一份；
+ * 视频流始终是同一个 MediaStream，绝不二次 getUserMedia。
  */
-function readVideoPos() {
-  try {
-    const raw = localStorage.getItem(VIDEO_POS_KEY);
-    const obj = raw ? JSON.parse(raw) : null;
-    if (obj && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y))) {
-      return { x: Number(obj.x), y: Number(obj.y) };
-    }
-  } catch (e) { /* 坏数据用默认位置 */ }
-  return { x: 19, y: 18 };
+function applyVideoCrop() {
+  const video = $('stage-video');
+  if (!video) return;
+  const v = (stageLayout && stageLayout.main) || null;
+  const preset = stageDefaults().main;
+  const px = Number.isFinite(Number(v && v.px)) ? Number(v.px) : preset.px;
+  const py = Number.isFinite(Number(v && v.py)) ? Number(v.py) : preset.py;
+  video.style.objectPosition = px + '% ' + py + '%';
 }
 
-function applyVideoPos() {
-  const wrap = $('live-video-wrap');
-  if (!wrap) return;
-  wrap.style.left = videoPos.x + '%';
-  wrap.style.top = videoPos.y + '%';
-}
-
-function saveVideoPos() {
-  try { localStorage.setItem(VIDEO_POS_KEY, JSON.stringify(videoPos)); } catch (e) { /* 忽略 */ }
-  notifyOutput({ videoPos: true });
-}
-
-function syncVideoPosFromStorage() {
-  videoPos = readVideoPos();
-  applyVideoPos();
-}
-
-/** <video> 与浮层显隐保持同步：video 隐藏时整块（含拖动柄）一起隐藏。 */
+/** <video> 与画面图层显隐保持同步：视频没开时这一层只剩占位头像。 */
 function syncVideoWrap() {
   const video = $('stage-video');
   const wrap = $('live-video-wrap');
@@ -903,83 +907,74 @@ function syncVideoWrap() {
   wrap.hidden = !video || video.hidden;
 }
 
-function initVideoDrag() {
-  const wrap = $('live-video-wrap');
-  const main = $('live-main');
-  if (!wrap || !main) return;
-  let dragging = false;
-  let startX = 0;
-  let startY = 0;
-  let origin = { x: 0, y: 0 };
-  wrap.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || !videoStream) return;
-    // 跟随背景时画面铺满舞台，位置由 CSS 接管，不进拖动态。
-    if (document.documentElement.classList.contains('room-follow-bg')) return;
-    dragging = true;
-    wrap.classList.add('is-dragging');
-    origin = { x: videoPos.x, y: videoPos.y };
-    startX = event.clientX;
-    startY = event.clientY;
-    try { wrap.setPointerCapture(event.pointerId); } catch (e) { /* 忽略 */ }
-    event.preventDefault();
-  });
-  wrap.addEventListener('pointermove', (event) => {
-    if (!dragging) return;
-    const rect = main.getBoundingClientRect();
-    const wrect = wrap.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const dx = (event.clientX - startX) / rect.width * 100;
-    const dy = (event.clientY - startY) / rect.height * 100;
-    // 按浮层自身尺寸夹在舞台内，横屏/竖屏、输出窗口全屏都不会拖出边界。
-    const maxX = Math.max(0, 100 - wrect.width / rect.width * 100);
-    const maxY = Math.max(0, 100 - wrect.height / rect.height * 100);
-    videoPos = {
-      x: Math.max(0, Math.min(maxX, origin.x + dx)),
-      y: Math.max(0, Math.min(maxY, origin.y + dy)),
-    };
-    applyVideoPos();
-  });
-  const endDrag = (event) => {
-    if (!dragging) return;
-    dragging = false;
-    wrap.classList.remove('is-dragging');
-    try { wrap.releasePointerCapture(event.pointerId); } catch (e) { /* 忽略 */ }
-    saveVideoPos();
-  };
-  wrap.addEventListener('pointerup', endDrag);
-  wrap.addEventListener('pointercancel', endDrag);
-}
+/* ==========================================================================
+   舞台布局：一块画布 + 三块图层
+   --------------------------------------------------------------------------
+   画布就是"观众看到的屏幕"（竖屏 9:16 / 横屏 16:9），三块图层都绝对定位在
+   它上面，几何信息一律用百分比存，窗口大小、横竖屏、输出窗口全屏都不会错位：
 
-/* ================= 自由布局：画面 / 字幕 / 图标栏可拖可缩放可调层 =================
- * 为什么要有这一层：舞台原来是一套固定网格（主视频 + 图标栏 + 控制条），
- * 直播场景千差万别 —— 有人要把摄像头放右下角、字幕框拖宽成两行、图标栏压到
- * 角落还得让文字盖在画面上。所以这三块改成独立的"图层"：
- *
- *   · 位置/大小：百分比存（横竖屏、窗口大小变了比例都不塌），拖动/缩放写回；
- *   · 层号：z-index，越大越靠前，图层条上用 ↑↓ 调；
- *   · 跨窗口：控制页与独立输出窗口读同一份 localStorage（OBS 采集一致）；
- *   · 关闭自由布局 = 完全回到原来的网格布局（内联样式全部清掉）。
- *
- * 只动内联样式和 html 上的 stage-free 类，默认布局一行 CSS 都不改。
- */
-const STAGE_FREE_KEY = 'pilotv-stage-free';
-const STAGE_LAYOUT_KEY = 'pilotv-stage-layout';
+       画面（main，最底层，默认铺满）
+         └ 对话窗（caption，第二层，默认压在画布下沿）
+             └ 图标（roster，最上层，竖屏靠右一列 / 横屏在顶部一行）
+
+   位置/大小：拖 ✥ 移动、拉四角的斜纹缩放。画面还能拖 ✂ 取景平移（=裁剪）。
+   单个图标可以脱离图标栏放到画布任意位置，并按自己的大小缩放。
+   层号：z-index，图层条上用 ↑↓ 调，越大越靠前。
+   跨窗口：控制页与独立输出窗口读同一份 localStorage（OBS 采集一致）。
+   编辑开关：html.stage-free 只控制"露出抓手"，几何始终生效；关掉 = 锁住布局。
+   ========================================================================== */
+// 第五轮换了模型（单画布 + 三层叠加），旧的两份存档语义完全不同：
+// 旧的编辑开关默认是关的（存量用户全是 '0'），旧的布局是"三块小窗口"的几何。
+// 换新 key 让两边互不干扰，老用户进来看到的是新的默认构图。
+const STAGE_FREE_KEY = 'pilotv-stage-edit';
+const STAGE_LAYOUT_KEY = 'pilotv-stage-layout-v2';
 const STAGE_LAYERS = ['main', 'caption', 'roster'];
-const STAGE_LAYER_LABEL = { main: '画面', caption: '字幕', roster: '图标' };
-// 默认：画面在左上占 64%，字幕压在下半部（宽），图标栏靠右。
-const STAGE_LAYOUT_DEFAULT = {
-  main: { x: 2, y: 2, w: 64, h: 64, z: 2 },
-  caption: { x: 2, y: 68, w: 96, h: 30, z: 3 },
-  roster: { x: 70, y: 2, w: 28, h: 64, z: 1 },
+const STAGE_LAYER_LABEL = { main: '画面', caption: '对话', roster: '图标' };
+// 单个图标脱离图标栏后的最小宽度（占画布宽的百分比）。
+const ICON_MIN_W = 4;
+const ICON_FREE_Z = 7;
+
+/** 常用构图（竖屏）：画面铺满当底图 → 对话窗压在下沿 → 图标靠右一列。 */
+const STAGE_LAYOUT_DEFAULT_PORTRAIT = {
+  main: { x: 0, y: 0, w: 100, h: 100, z: 1, px: 50, py: 50 },
+  caption: { x: 3, y: 74, w: 94, h: 22, z: 2, px: 50, py: 50 },
+  roster: { x: 69, y: 3, w: 29, h: 70, z: 3, px: 50, py: 50 },
 };
+/** 常用构图（横屏）：画面铺满 → 对话窗在下沿 → 图标横排占满顶部一行。 */
+const STAGE_LAYOUT_DEFAULT_LANDSCAPE = {
+  main: { x: 0, y: 0, w: 100, h: 100, z: 1, px: 50, py: 50 },
+  caption: { x: 4, y: 74, w: 92, h: 22, z: 2, px: 50, py: 50 },
+  roster: { x: 2, y: 2, w: 96, h: 23, z: 3, px: 50, py: 50 },
+};
+// 老引用（默认=竖屏）；新代码一律用 stageDefaults() 取当前方向的那一套。
+const STAGE_LAYOUT_DEFAULT = STAGE_LAYOUT_DEFAULT_PORTRAIT;
+
+function stageDefaults() {
+  return orientationMode === 'landscape'
+    ? STAGE_LAYOUT_DEFAULT_LANDSCAPE
+    : STAGE_LAYOUT_DEFAULT_PORTRAIT;
+}
 
 function readStageFree() {
-  try { return localStorage.getItem(STAGE_FREE_KEY) === '1'; } catch (e) { return false; }
+  // 默认开：拖一拖就能调构图是常态；显式关过（'0'）才锁住。
+  try {
+    const v = localStorage.getItem(STAGE_FREE_KEY);
+    return v === null ? true : v === '1';
+  } catch (e) { return true; }
 }
 
+function clampPct(n, lo, hi) {
+  return Math.max(lo, Math.min(hi, Number(n)));
+}
+
+function stageGeoKeys() { return ['x', 'y', 'w', 'h', 'z', 'px', 'py']; }
+
+/** 读某个房间的舞台布局：默认构图 + 该房间存过的覆盖值（含自由图标位置）。 */
 function readStageLayout(roomId) {
   const out = {};
-  for (const name of STAGE_LAYERS) out[name] = { ...STAGE_LAYOUT_DEFAULT[name] };
+  const preset = stageDefaults();
+  for (const name of STAGE_LAYERS) out[name] = { ...preset[name] };
+  out.icons = {};
   if (!roomId) return out;
   try {
     const raw = localStorage.getItem(STAGE_LAYOUT_KEY);
@@ -989,28 +984,39 @@ function readStageLayout(roomId) {
       for (const name of STAGE_LAYERS) {
         const v = saved[name];
         if (!v || typeof v !== 'object') continue;
-        for (const k of ['x', 'y', 'w', 'h', 'z']) {
+        for (const k of stageGeoKeys()) {
           const n = Number(v[k]);
           if (Number.isFinite(n)) out[name][k] = n;
         }
         // 夹进合法范围：坏数据（手改 localStorage / 旧版本）不该把图层送到屏幕外。
-        out[name].x = clampPct(out[name].x, 0, 96);
-        out[name].y = clampPct(out[name].y, 0, 96);
-        out[name].w = clampPct(out[name].w, 4, 100);
-        out[name].h = clampPct(out[name].h, 4, 100);
+        out[name].x = clampPct(out[name].x, 0, 100);
+        out[name].y = clampPct(out[name].y, 0, 100);
+        out[name].w = clampPct(out[name].w, 2, 100);
+        out[name].h = clampPct(out[name].h, 2, 100);
         out[name].z = Math.max(0, Math.min(9, Math.round(out[name].z)));
+        out[name].px = clampPct(out[name].px, 0, 100);
+        out[name].py = clampPct(out[name].py, 0, 100);
+      }
+      const icons = saved.icons;
+      if (icons && typeof icons === 'object') {
+        for (const mid of Object.keys(icons)) {
+          const v = icons[mid];
+          if (!v || typeof v !== 'object') continue;
+          out.icons[mid] = {
+            x: clampPct(Number(v.x) || 0, 0, 100),
+            y: clampPct(Number(v.y) || 0, 0, 100),
+            w: clampPct(Number(v.w) || 12, ICON_MIN_W, 100),
+            z: Math.max(0, Math.min(99, Math.round(Number(v.z) || ICON_FREE_Z))),
+          };
+        }
       }
     }
   } catch (e) { /* 坏数据用默认布局 */ }
   return out;
 }
 
-function clampPct(n, lo, hi) {
-  return Math.max(lo, Math.min(hi, Number(n)));
-}
-
 function saveStageLayout() {
-  if (!room) return;
+  if (!room || !stageLayout) return;
   try {
     const raw = localStorage.getItem(STAGE_LAYOUT_KEY);
     const all = raw ? JSON.parse(raw) : null;
@@ -1026,24 +1032,62 @@ function layerEl(name) {
     .find((n) => n.dataset.layer === name) || null;
 }
 
-/** 把当前 stageLayout 写到三块图层的内联样式上（只保留自由布局时才写）。 */
-function applyStageLayout() {
-  const locked = !stageFree;
+/** 当前布局是否仍是"某个方向的默认构图"（没人拖动过）—— 横竖屏切换时用它决定
+ *  要不要换成新方向的常用构图；拖过就尊重用户自己摆的位置。 */
+function layoutIsDefault(layout, preset) {
+  if (!layout) return true;
+  if (layout.icons && Object.keys(layout.icons).length) return false;
+  const num = (o, k, d) => (Number.isFinite(Number(o[k])) ? Number(o[k]) : d);
+  return STAGE_LAYERS.every((name) => {
+    const a = layout[name] || {};
+    const b = preset[name];
+    return ['x', 'y', 'w', 'h', 'z'].every((k) => Math.abs(num(a, k, 0) - num(b, k, 0)) < 0.5)
+      && Math.abs(num(a, 'px', 50) - b.px) < 0.5
+      && Math.abs(num(a, 'py', 50) - b.py) < 0.5;
+  });
+}
+
+/** 单个图标脱离图标栏后的坐标表（member_id → {x,y,w,z}）。 */
+function iconGeos() {
+  if (!stageLayout) stageLayout = readStageLayout(room);
+  if (!stageLayout.icons || typeof stageLayout.icons !== 'object') stageLayout.icons = {};
+  return stageLayout.icons;
+}
+
+/** 把图标按存过的自由坐标放回画布；没有坐标的留在图标栏里按行/列排。 */
+function applyIconLayout() {
+  const host = $('stage-icons');
+  const list = $('stage-roster-list');
+  if (!host || !list) return;
+  const map = iconGeos();
+  for (const tile of Array.from(document.querySelectorAll('#stage .live-tile'))) {
+    const mid = tile.dataset.memberId || '';
+    const geo = mid ? map[mid] : null;
+    if (geo) {
+      if (tile.parentNode !== host) host.appendChild(tile);
+      tile.classList.add('is-free');
+      tile.style.left = clampPct(geo.x, 0, 100) + '%';
+      tile.style.top = clampPct(geo.y, 0, 100) + '%';
+      tile.style.width = clampPct(geo.w, ICON_MIN_W, 100) + '%';
+      tile.style.zIndex = String(geo.z || ICON_FREE_Z);
+    } else if (tile.parentNode !== list) {
+      list.appendChild(tile);
+      tile.classList.remove('is-free');
+      tile.style.left = '';
+      tile.style.top = '';
+      tile.style.width = '';
+      tile.style.zIndex = '';
+    }
+  }
+}
+
+/** 只写几何（拖动/缩放时每帧都要跑，别把图层条也一起重算）。 */
+function applyLayerGeometry() {
+  const layout = stageLayout || readStageLayout(room);
   for (const name of STAGE_LAYERS) {
     const node = layerEl(name);
     if (!node) continue;
-    if (locked) {
-      // 关掉自由布局：把内联样式全部清掉，交回网格布局。
-      node.style.left = '';
-      node.style.top = '';
-      node.style.width = '';
-      node.style.height = '';
-      node.style.zIndex = '';
-      node.style.right = '';
-      node.style.bottom = '';
-      continue;
-    }
-    const v = (stageLayout && stageLayout[name]) || STAGE_LAYOUT_DEFAULT[name];
+    const v = layout[name] || stageDefaults()[name];
     node.style.left = v.x + '%';
     node.style.top = v.y + '%';
     node.style.width = v.w + '%';
@@ -1053,6 +1097,13 @@ function applyStageLayout() {
     node.style.right = 'auto';
     node.style.bottom = 'auto';
   }
+  applyVideoCrop();
+  applyIconLayout();
+}
+
+function applyStageLayout() {
+  if (!stageLayout) stageLayout = readStageLayout(room);
+  applyLayerGeometry();
   renderLayerBar();
 }
 
@@ -1061,16 +1112,16 @@ function renderLayerBar() {
   const bar = $('stage-layerbar');
   if (!bar) return;
   for (const name of STAGE_LAYERS) {
-    const row = bar.querySelector('[data-layer-row="' + name + '"] .layerbar-z');
-    if (!row || !stageLayout) continue;
-    const z = (stageLayout[name] || STAGE_LAYOUT_DEFAULT[name]).z;
-    row.textContent = '层 ' + z;
+    const cell = bar.querySelector('[data-layer-row="' + name + '"] .layerbar-z');
+    if (!cell) continue;
+    const v = (stageLayout && stageLayout[name]) || stageDefaults()[name];
+    cell.textContent = '层 ' + v.z;
   }
 }
 
 function setLayerZ(name, dir) {
-  if (!stageFree || !stageLayout) return;
-  const cur = stageLayout[name] || STAGE_LAYOUT_DEFAULT[name];
+  if (!stageLayout) stageLayout = readStageLayout(room);
+  const cur = stageLayout[name] || stageDefaults()[name];
   const target = Math.max(0, Math.min(9, cur.z + dir));
   if (target === cur.z) return;
   // 两个图层撞到同一个层号时把对方让开一格，否则"往上移"看起来毫无变化。
@@ -1084,69 +1135,99 @@ function setLayerZ(name, dir) {
   saveStageLayout();
 }
 
+/** 横竖屏切换后，如果布局还是"另一个方向的默认构图"（没人拖过），就换成
+ *  新方向的默认：竖屏图标靠右、横屏图标在顶部。拖过则原样保留。 */
+function syncOrientationPreset() {
+  if (!stageLayout) return;
+  const otherPreset = orientationMode === 'landscape'
+    ? STAGE_LAYOUT_DEFAULT_PORTRAIT : STAGE_LAYOUT_DEFAULT_LANDSCAPE;
+  if (!layoutIsDefault(stageLayout, otherPreset)) return;
+  stageLayout = readStageLayout(null);
+  saveStageLayout();
+  applyStageLayout();
+}
+
+/** 画布尺寸：按可用空间和播出比例（竖屏 9:16 / 横屏 16:9）算，宁可有留白，
+ *  也不把画布拉变形 —— 输出窗口里的画面必须和控制页看到的比例一致。 */
+function fitStage() {
+  const stage = $('stage');
+  if (!stage || outputMode) return;
+  const host = stage.parentElement;
+  // 面板还 hidden（刚进页面 / 还没选房间）时 clientWidth 是 0：这时**不能**
+  // 退回 window.innerWidth —— 那会把画布算得比右栏宽，直接盖到输入框上。
+  const availW = (host && host.clientWidth) || 0;
+  if (!availW) return;
+  // 页头 + 控制条 + 图层条 + 输入框 + 上下留白，先扣掉再看还剩多少高度。
+  const availH = Math.max(240, window.innerHeight - 320);
+  const ratio = orientationMode === 'landscape' ? 16 / 9 : 9 / 16;
+  let w = availW;
+  let h = w / ratio;
+  if (h > availH) { h = availH; w = h * ratio; }
+  stage.style.width = Math.round(w) + 'px';
+  stage.style.height = Math.round(h) + 'px';
+}
+window.addEventListener('resize', fitStage);
+
+/** 复位成当前方向的常用构图（连同脱出图标栏的图标一起归位）。 */
 function resetStageLayout() {
   if (!room) return;
   stageLayout = readStageLayout(null);
   applyStageLayout();
+  renderLiveRail();
+  applyIconLayout();
   saveStageLayout();
-  setNotice('布局已复位成默认。');
+  setNotice('布局已复位：画面铺满 + 对话窗在下 + 图标靠边。');
 }
 
-/** 开 / 关自由布局。注意字幕框的父节点会跟着变：
- *  默认布局它必须在主视频位里（相对主视频位定位），自由布局它必须直接挂在
- *  #stage 下（否则"拖字幕"实际是在拖主视频位里的一个子块）。 */
+/** 开 / 关布局编辑。关掉不会把图层弹回旧的网格，只是收起抓手、锁住拖动 ——
+ *  直播时最怕手一抖把画面拖歪，所以需要一个"锁"。 */
 function applyStageFree(on, options) {
   const opt = options || {};
   stageFree = !!on;
   const html = document.documentElement;
   html.classList.toggle('stage-free', stageFree);
-  try { localStorage.setItem(STAGE_FREE_KEY, stageFree ? '1' : '0'); } catch (e) { /* 忽略 */ }
+  if (!outputMode) {
+    try { localStorage.setItem(STAGE_FREE_KEY, stageFree ? '1' : '0'); } catch (e) { /* 忽略 */ }
+  }
   const btn = $('toggle-free-layout');
   if (btn) {
     btn.setAttribute('aria-pressed', String(stageFree));
     btn.title = stageFree
-      ? '自由布局已开启（勾选）：拖动图层上的 ✥ 手柄移动，拖右下角缩放'
-      : '自由布局：画面 / 字幕 / 图标栏都能拖动、缩放，并调整显示的前后层';
+      ? '布局编辑已开启：拖 ✥ 移动、拉四角缩放（画面还能拖 ✂ 取景裁剪、单个图标能拖到任意位置）'
+      : '布局已锁定：点一下解锁，画面 / 对话窗 / 图标的拖动缩放才会响应';
   }
   if (!stageLayout) stageLayout = readStageLayout(room);
-  const stage = $('stage');
-  const cap = $('stage-caption');
-  const main = $('live-main');
-  if (cap && stage && main) {
-    if (stageFree && cap.parentNode !== stage) stage.appendChild(cap);
-    if (!stageFree && cap.parentNode !== main) main.appendChild(cap);
-  }
   applyStageLayout();
   const bar = $('stage-layerbar');
-  // 输出窗口是给 OBS 采的干净画面：图层条只在控制页出现。
+  // 输出窗口是给 OBS 采的干净画面：图层条只在控制页、且只在编辑态出现。
   if (bar) bar.hidden = !stageFree || outputMode;
-  // 字幕框的空态显示规则跟着布局走（自由布局下空框也要看得见、能拖）。
   const box = captionBox();
   setCaptionVisible(box ? box.children.length > 0 : false);
   notifyOutput({ stageFree: true });
-  if (!opt.silent && stageFree) {
-    setNotice('自由布局已开启：拖 ✥ 手柄移动、拖右下角缩放、用「图层」调前后层。');
+  if (!opt.silent) {
+    setNotice(stageFree
+      ? '布局编辑已开启：拖 ✥ 移动、拉角缩放；画面可拖 ✂ 取景裁剪；图标可直接拖到任意位置。'
+      : '布局已锁定：画面位置保持不变，不会再被误拖。');
   }
 }
 
-/** 拖动 / 缩放三块图层。只在自由布局下生效。 */
+/** 三块图层的拖动 / 四角缩放 / 取景平移。只在编辑态生效。 */
 function initLayerEditing() {
   const stage = $('stage');
   if (!stage) return;
-  let drag = null; // {mode:'move'|'size', name, startX, startY, origin}
+  let drag = null; // {mode:'move'|'size'|'pan', name, corner, startX, startY, origin, rect}
 
-  const rectOf = () => stage.getBoundingClientRect();
-
-  const begin = (event, name, mode) => {
-    if (!stageFree) return;
+  const begin = (event, name, mode, corner) => {
+    if (!stageFree || outputMode) return;
     if (event.button !== undefined && event.button !== 0) return;
-    const v = stageLayout && stageLayout[name];
+    if (!stageLayout) stageLayout = readStageLayout(room);
+    const v = stageLayout[name];
     if (!v) return;
     drag = {
-      mode, name,
+      mode, name, corner: corner || 'se',
       startX: event.clientX, startY: event.clientY,
       origin: { ...v },
-      rect: rectOf(),
+      rect: stage.getBoundingClientRect(),
     };
     const node = layerEl(name);
     if (node) node.classList.add(mode === 'size' ? 'is-resizing' : 'is-dragging');
@@ -1158,24 +1239,52 @@ function initLayerEditing() {
   stage.addEventListener('pointerdown', (event) => {
     const grip = event.target.closest('[data-layer-grip]');
     if (grip) { begin(event, grip.dataset.layerGrip, 'move'); return; }
+    const pan = event.target.closest('[data-layer-pan]');
+    if (pan) { begin(event, pan.dataset.layerPan, 'pan'); return; }
     const handle = event.target.closest('[data-layer-resize]');
-    if (handle) begin(event, handle.dataset.layerResize, 'size');
+    if (handle) {
+      const raw = String(handle.dataset.layerResize || '');
+      const parts = raw.split(':');
+      begin(event, parts[0], 'size', parts[1] || 'se');
+    }
   });
 
   stage.addEventListener('pointermove', (event) => {
     if (!drag || !drag.rect.width || !drag.rect.height) return;
-    const v = stageLayout[drag.name];
+    const v = stageLayout && stageLayout[drag.name];
     if (!v) return;
-    const dxPct = (event.clientX - drag.startX) / drag.rect.width * 100;
-    const dyPct = (event.clientY - drag.startY) / drag.rect.height * 100;
+    const dx = (event.clientX - drag.startX) / drag.rect.width * 100;
+    const dy = (event.clientY - drag.startY) / drag.rect.height * 100;
+    const o = drag.origin;
     if (drag.mode === 'move') {
-      v.x = clampPct(drag.origin.x + dxPct, 0, 100 - v.w);
-      v.y = clampPct(drag.origin.y + dyPct, 0, 100 - v.h);
+      // 允许图层移出去一半：画面靠边裁切是正常构图（"把窗口挪到角落再裁"），
+      // 但别让它整块跑没 —— 至少一半还在画布里，随时能拖回来。
+      v.x = clampPct(o.x + dx, -(v.w * 0.5), 100 - v.w * 0.5);
+      v.y = clampPct(o.y + dy, -(v.h * 0.5), 100 - v.h * 0.5);
+    } else if (drag.mode === 'pan') {
+      // 抓画面：鼠标往右拖 = 画面跟着往右走 = 取景往左移（object-position 变小）。
+      v.px = clampPct((Number.isFinite(o.px) ? o.px : 50) - dx, 0, 100);
+      v.py = clampPct((Number.isFinite(o.py) ? o.py : 50) - dy, 0, 100);
     } else {
-      v.w = clampPct(drag.origin.w + dxPct, 8, 100 - v.x);
-      v.h = clampPct(drag.origin.h + dyPct, 6, 100 - v.y);
+      // 四个角：se 只改宽高；sw/ne/nw 反过来把左上角的 x/y 一起推着走。
+      const fromLeft = (drag.corner === 'nw' || drag.corner === 'sw');
+      const fromTop = (drag.corner === 'nw' || drag.corner === 'ne');
+      if (fromLeft) {
+        const w = clampPct(o.w - dx, 6, o.x + o.w);
+        v.x = o.x + (o.w - w);
+        v.w = w;
+      } else {
+        v.w = clampPct(o.w + dx, 6, 100 - o.x);
+      }
+      if (fromTop) {
+        const h = clampPct(o.h - dy, 6, o.y + o.h);
+        v.y = o.y + (o.h - h);
+        v.h = h;
+      } else {
+        v.h = clampPct(o.h + dy, 6, 100 - o.y);
+      }
     }
-    applyStageLayout();
+    applyLayerGeometry();
   });
 
   const end = (event) => {
@@ -1202,20 +1311,101 @@ function initLayerEditing() {
   }
 }
 
+/** 单个图标：拖头像就把它放到画布任意位置，拉右下角改大小（字号/头像一起缩放）。 */
+let suppressIconClick = false;
+function initIconEditing() {
+  const stage = $('stage');
+  if (!stage) return;
+  let drag = null;
+
+  const stop = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+  };
+
+  const onMove = (event) => {
+    if (!drag || !drag.rect.width || !drag.rect.height) return;
+    const dx = (event.clientX - drag.startX) / drag.rect.width * 100;
+    const dy = (event.clientY - drag.startY) / drag.rect.height * 100;
+    if (!drag.moved) {
+      if (Math.abs(dx) < 0.4 && Math.abs(dy) < 0.4) return;
+      drag.moved = true;
+      iconGeos()[drag.mid] = { ...drag.origin };
+      applyIconLayout();
+    }
+    const geo = iconGeos()[drag.mid];
+    if (!geo) return;
+    if (drag.mode === 'size') {
+      geo.w = clampPct(drag.origin.w + dx, ICON_MIN_W, 100 - geo.x);
+    } else {
+      geo.x = clampPct(drag.origin.x + dx, 0, 100 - geo.w);
+      // 高度是内容撑出来的：用拖动前量到的百分比夹住底边，别让图标跑出画布。
+      geo.y = clampPct(drag.origin.y + dy, 0, Math.max(0, 100 - drag.hPct));
+    }
+    applyIconLayout();
+  };
+
+  const onUp = () => {
+    if (!drag) return;
+    const moved = drag.moved;
+    drag = null;
+    stop();
+    if (moved) {
+      saveStageLayout();
+      // 拖完浏览器还会补一次 click：拦掉它，别把"移动图标"误当成"点名发言"。
+      suppressIconClick = true;
+      setTimeout(() => { suppressIconClick = false; }, 0);
+    }
+  };
+
+  stage.addEventListener('pointerdown', (event) => {
+    if (!stageFree || outputMode) return;
+    if (event.button !== undefined && event.button !== 0) return;
+    const tile = event.target.closest('#stage .live-tile');
+    if (!tile) return;
+    const mid = tile.dataset.memberId || '';
+    if (!mid) return;
+    // 禁言 / 主位按钮是独立动作，不参与拖动。
+    if (event.target.closest('.tile-actions')) return;
+    const rect = stage.getBoundingClientRect();
+    const tr = tile.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const isResize = !!event.target.closest('#stage-icons .layer-resize');
+    const geo = iconGeos()[mid] || {
+      x: (tr.left - rect.left) / rect.width * 100,
+      y: (tr.top - rect.top) / rect.height * 100,
+      w: tr.width / rect.width * 100,
+      z: ICON_FREE_Z,
+    };
+    drag = {
+      mid, mode: isResize ? 'size' : 'move',
+      startX: event.clientX, startY: event.clientY,
+      origin: { ...geo }, rect,
+      hPct: tr.height / rect.height * 100,
+      moved: false,
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
+
+  // 拖动结束后的那次 click 要吞掉（捕获阶段拦，按钮上的 onclick 就不会触发）。
+  stage.addEventListener('click', (event) => {
+    if (!suppressIconClick) return;
+    suppressIconClick = false;
+    if (!event.target.closest('#stage .live-tile')) return;
+    event.stopPropagation();
+    event.preventDefault();
+  }, true);
+}
+
 /** 输出窗口 / 另一个页签改了布局：storage 与 postMessage 两条路都收。 */
 function syncStageFromStorage() {
   const wasFree = stageFree;
   stageFree = readStageFree();
   stageLayout = readStageLayout(room);
-  const html = document.documentElement;
-  const cap = $('stage-caption');
-  const stage = $('stage');
-  const main = $('live-main');
-  if (cap && stage && main) {
-    if (stageFree && cap.parentNode !== stage) stage.appendChild(cap);
-    if (!stageFree && cap.parentNode !== main) main.appendChild(cap);
-  }
-  html.classList.toggle('stage-free', stageFree);
+  document.documentElement.classList.toggle('stage-free', stageFree);
   const btn = $('toggle-free-layout');
   if (btn) btn.setAttribute('aria-pressed', String(stageFree));
   applyStageLayout();
@@ -1385,10 +1575,9 @@ window.addEventListener('message', (event) => {
     // 控制页切了房间：输出窗口跟着切，视频流也重新接一次。
     if (data.room && data.room !== room) select(data.room).catch(showError);
     syncOutputVideo();
-    // 队列/画面位置是控制页刚改的：storage 事件可能晚一拍，这里主动读一次。
+    // 队列是控制页刚改的：storage 事件可能晚一拍，这里主动读一次。
     if (data.speech) syncSpeechFromStorage();
-    if (data.videoPos) syncVideoPosFromStorage();
-    // 自由布局：三块图层的位置/大小/层号（控制页拖完立刻推过来）。
+    // 舞台布局：三块图层的位置/大小/层号 + 画面取景（控制页拖完立刻推过来）。
     if (data.stageLayout || data.stageFree) syncStageFromStorage();
   }
 });
@@ -1396,12 +1585,7 @@ window.addEventListener('message', (event) => {
 // 同源窗口间 localStorage 改动会触发 storage 事件：主位/横竖屏/主题在这边自动跟随。
 window.addEventListener('storage', (event) => {
   if (event.origin !== location.origin) return;
-  // 摄像头画面位置：控制页和输出窗口都能拖，任何一方改了另一方立刻跟上。
-  if (event.key === VIDEO_POS_KEY && event.newValue) {
-    syncVideoPosFromStorage();
-    return;
-  }
-  // 自由布局：开关与三块图层的几何信息。
+  // 舞台布局：编辑开关 + 三块图层的几何信息（含画面取景）。
   if (event.key === STAGE_FREE_KEY || event.key === STAGE_LAYOUT_KEY) {
     syncStageFromStorage();
     return;
@@ -1462,19 +1646,19 @@ const suppressedAutoplay = new Set();
  * localStorage，独立输出窗口读它显示"等待发言"，两个窗口画面保持一致。
  * 只有控制页驱动队列（outputMode 只读展示），避免两个窗口同时发消息。 */
 const SPEECH_QUEUE_KEY = 'pilotv-room-speech-queue';
-const VIDEO_POS_KEY = 'pilotv-room-video-pos';
 let speechQueue = [];          // [{ memberId, text }] 按点击顺序
 let speechActiveId = '';       // 已发出、正等回写的成员
 let speechAwaitingSeen = false;// 后端确实进入过 awaiting（防止没接管就跳下一位）
 let speechActiveSince = 0;
 let speechSending = false;     // pump 防重入
 let lastSpeechText = '';       // 连点多个头像时复用同一段当前输入
-let videoPos = { x: 19, y: 18 }; // 摄像头浮层左上角，占主视频位宽/高的百分比
 
-// 自由布局：画面 / 文字框 / 图标栏三块各自的位置、大小、层号（百分比 + z）。
-// 按房间存 localStorage，控制页与独立输出窗口同源共享（storage + postMessage）。
-let stageFree = false;
-let stageLayout = null;         // { main:{x,y,w,h,z}, caption:{...}, roster:{...} }
+// 舞台布局：一块画布上三块图层（画面 / 对话窗 / 图标）各自的位置、大小、层号，
+// 外加画面取景（px/py）和自由图标坐标（icons）。按房间存 localStorage，
+// 控制页与独立输出窗口同源共享（storage + postMessage）。
+// stageFree = 布局编辑开关（默认开，关掉 = 锁住不让误拖）。
+let stageFree = true;
+let stageLayout = null;         // { main:{x,y,w,h,z,px,py}, caption:{...}, roster:{...}, icons:{mid:{x,y,w,z}} }
 
 function showError(err) {
   const box = $('error');
@@ -2256,12 +2440,13 @@ function captionLineNode(author, text, opts) {
   return line;
 }
 
-/** 字幕框的显隐：自由布局下永远显示（空框也要能选中、拖大小）。 */
+/** 字幕框的显隐：控制页永远显示（空框也要能选中、能拖），
+ *  输出窗口是给观众看的画面，没字就整块不出现。 */
 function setCaptionVisible(hasLines) {
   const cap = $('stage-caption');
   if (!cap) return;
   cap.classList.toggle('is-empty', !hasLines);
-  cap.hidden = !hasLines && !stageFree;
+  cap.hidden = !hasLines && (outputMode || !stageFree);
 }
 
 function renderCaption(all) {
@@ -2362,7 +2547,10 @@ async function select(id) {
   recentDeliveries = data.deliveries || [];
   // 自由布局按房间独立记忆：换房间就把这一间自己的几何信息读出来。
   stageLayout = readStageLayout(id);
+  // 这间房存的是"另一方向的默认构图"（没人拖过）时，跟着当前横竖屏换一套。
+  syncOrientationPreset();
   applyStageLayout();
+  fitStage();
   $('title').textContent = data.room.name;
   $('room-id').textContent = data.room.id;
   $('bulletin').textContent = data.room.bulletin || '';
@@ -3540,10 +3728,7 @@ if ($('send') && $('send').elements.text) {
   $('send').elements.text.addEventListener('input', onComposerInput);
 }
 
-// 摄像头浮层：先恢复上次拖动的位置，再挂拖动事件；输出窗口读的是同一份 localStorage。
-videoPos = readVideoPos();
-applyVideoPos();
-initVideoDrag();
+// 画面图层显隐：视频没开时只留占位头像（铺满的摄像头由舞台布局接管）。
 syncVideoWrap();
 
 /** 启动：URL 指定的房间 > 上次打开的房间 > 列表第一个。
@@ -3554,12 +3739,16 @@ syncVideoWrap();
   const initial = initStageMode();
   // 横竖屏要在第一帧就定好：晚了会先按竖屏画一遍再跳成横屏（页面抖一下）。
   initOrientation();
-  // 自由布局必须在 initStageMode 之后：outputMode（?output=1）决定图层条是否
+  // 舞台布局必须在 initStageMode 之后：outputMode（?output=1）决定图层条是否
   // 出现 —— 输出窗口是给 OBS 采的干净画面，不能带编辑控件。
   stageFree = readStageFree();
   stageLayout = readStageLayout(room);
+  // 存的是另一方向的默认构图（没人拖过）就先换成当前方向的默认，再算画布尺寸。
+  syncOrientationPreset();
+  fitStage();
   applyStageFree(stageFree, { silent: true });
   initLayerEditing();
+  initIconEditing();
   try {
     if (initial) {
       await select(initial);

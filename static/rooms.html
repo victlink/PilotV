@@ -94,8 +94,8 @@
           <div id="layout-menu" class="stage-menu-panel" role="menu" hidden>
             <button id="toggle-orientation" type="button" class="switch" aria-pressed="false"
                     title="横屏 / 竖屏：切换会默认打开独立输出窗口，方便拖进 OBS">⇋ 横屏</button>
-            <button id="toggle-free-layout" type="button" class="switch" aria-pressed="false"
-                    title="自由布局：画面 / 字幕 / 图标栏都能拖动、缩放，并调整显示的前后层（位置按房间记住）">🧩 自由布局</button>
+            <button id="toggle-free-layout" type="button" class="switch" aria-pressed="true"
+                    title="布局编辑：勾选后画面 / 对话窗 / 图标都能直接拖、拉角缩放；不勾则锁住，防止直播时误碰">🧩 布局编辑</button>
             <button id="open-output" type="button" class="switch" aria-pressed="false"
                     title="弹出独立的直播画面窗口（无聊天与控制条），拖进 OBS 当窗口源；已打开时显示勾选">📺 独立窗口</button>
           </div>
@@ -119,12 +119,16 @@
                样式全在 CSS，JS 只切类 + 记住选择。
            保留 id=stage-roster 挂在图标栏上：旧样式/校验仍引用它。 -->
       <div id="stage" class="stage-live">
+        <!-- 舞台是**一块画布**，不是三个区域：摄像头 / 对话文字 / 发言人图标
+             三块图层都绝对定位叠在同一块画布上，几何信息（left/top/width/height/
+             z-index，百分比）由 rooms.js 写内联样式，控制页与独立输出窗口共用同一份。
+             常用布局：摄像头铺满作底图（最底层）→ 对话窗压在画布下方（第二层）
+             → 发言人图标在右侧一列（竖屏）或顶部一行（横屏，最上层）。 -->
         <div class="live-main stage-layer" id="live-main" data-layer="main">
-          <!-- 摄像头/采集卡画面：包一层可拖动的浮层，位置由 rooms.js 记住并
-               同步到独立输出窗口；没有开视频时整层 hidden（连拖动柄一起隐藏）。 -->
+          <!-- 摄像头/采集卡画面：铺满整个画面图层，多余的画面自动裁掉（cover）。
+               没有开视频时整层 hidden，露出下面的占位头像。 -->
           <div id="live-video-wrap" class="live-video-wrap" hidden>
             <video id="stage-video" autoplay muted playsinline hidden></video>
-            <span class="live-video-grip" aria-hidden="true">✥ 拖动画面</span>
           </div>
           <div class="live-main-ph" id="live-main-ph">
             <span class="live-main-avatar" id="live-main-avatar">?</span>
@@ -137,9 +141,16 @@
             <button id="live-main-pin" type="button" class="switch" hidden
                     title="取消主位选择，把主持人放回主视频位">↩ 回主持</button>
           </div>
-          <!-- 自由布局的手柄：只在 html.stage-free 下显示（拖动 / 缩放 / 调层）。 -->
+          <!-- 图层手柄（只有控制页的编辑态可见）：
+               ✥ 拖整块画面；✂ 拖动取景 = 画面在窗口里平移，等于裁剪边缘；
+               四个角的斜纹 = 从那一侧缩放（画面按 cover 裁切，不会变形）。 -->
           <span class="layer-grip" data-layer-grip="main" aria-hidden="true">✥ 画面</span>
+          <span class="layer-grip layer-pan" data-layer-pan="main" aria-hidden="true"
+                title="拖动取景：画面在窗口里平移，超出的部分即被裁剪">✂ 取景</span>
           <span class="layer-resize" data-layer-resize="main" aria-hidden="true"></span>
+          <span class="layer-resize is-nw" data-layer-resize="main:nw" aria-hidden="true"></span>
+          <span class="layer-resize is-ne" data-layer-resize="main:ne" aria-hidden="true"></span>
+          <span class="layer-resize is-sw" data-layer-resize="main:sw" aria-hidden="true"></span>
         </div>
 
         <!-- 图标栏：外面这层是"图层框"，里面 #stage-roster-list 才是内容 ——
@@ -150,52 +161,64 @@
           <div id="stage-roster-list" class="live-rail-list"></div>
           <span class="layer-grip" data-layer-grip="roster" aria-hidden="true">✥ 图标</span>
           <span class="layer-resize" data-layer-resize="roster" aria-hidden="true"></span>
+          <span class="layer-resize is-nw" data-layer-resize="roster:nw" aria-hidden="true"></span>
+          <span class="layer-resize is-ne" data-layer-resize="roster:ne" aria-hidden="true"></span>
+          <span class="layer-resize is-sw" data-layer-resize="roster:sw" aria-hidden="true"></span>
         </div>
 
-        <!-- 对话文字框：自由布局下可以拖成任意大小的区域，文字在框里滚动，
-             实时显示最新内容。非自由布局时由 JS 移回主视频位里当字幕条。 -->
+        <!-- 对话文字框：叠在画面之上的一块区域（默认画布下方），文字在框里滚动，
+             实时显示最新内容。位置/大小可以拖，四个角都能缩放。 -->
         <div id="stage-caption" class="stage-caption stage-layer" data-layer="caption" hidden>
           <div id="caption-lines" class="caption-lines"></div>
           <span class="layer-grip" data-layer-grip="caption" aria-hidden="true">✥ 字幕</span>
           <span class="layer-resize" data-layer-resize="caption" aria-hidden="true"></span>
+          <span class="layer-resize is-nw" data-layer-resize="caption:nw" aria-hidden="true"></span>
+          <span class="layer-resize is-ne" data-layer-resize="caption:ne" aria-hidden="true"></span>
+          <span class="layer-resize is-sw" data-layer-resize="caption:sw" aria-hidden="true"></span>
         </div>
+
+        <!-- 单个发言人图标脱离图标栏后的落点：拖任一图标就能放到画布任意位置，
+             放在这里的图标按自己的坐标与大小显示（z 高于三块图层）。 -->
+        <div id="stage-icons" class="stage-icons"></div>
 
         <!-- 点名队列：连点多个头像时按点击顺序排队，这里显示"下一个是谁、
              还排了几位"。主页面与独立输出窗口都渲染同一份队列状态。 -->
         <div id="speak-queue-hint" class="speak-queue-hint" hidden></div>
-
-        <div class="live-controls">
-          <span id="capacity-badge" class="capacity-badge">成员 0/6</span>
-          <select id="video-device" aria-label="视频设备"></select>
-          <span id="stage-media-state" class="muted" role="status" aria-live="polite"></span>
-        </div>
       </div>
 
-      <!-- 图层条：自由布局下给三块区域调「显示的前后层」。
-           层号越大越靠前；输出窗口（OBS 采集）里不显示。 -->
+      <!-- 主持控制条：设备/人数/媒体状态。它不是画面，放在画布外面，
+           直播输出窗口里整条隐藏（OBS 采集不到控件）。 -->
+      <div class="live-controls">
+        <span id="capacity-badge" class="capacity-badge">成员 0/6</span>
+        <select id="video-device" aria-label="视频设备"></select>
+        <span id="stage-media-state" class="muted" role="status" aria-live="polite"></span>
+      </div>
+
+      <!-- 图层条：三块叠在同一块画布上的图层，层号越大越靠前。
+           默认就是「画面在最底 → 对话窗 → 图标」，只有需要压住别人时才调。 -->
       <div id="stage-layerbar" class="stage-layerbar" hidden>
         <span class="muted">图层（层号越大越靠前）</span>
         <div class="layerbar-rows">
           <div class="layerbar-row" data-layer-row="roster">
             <span class="layerbar-name">图标</span>
-            <span class="layerbar-z">层 1</span>
+            <span class="layerbar-z">层 3</span>
             <button type="button" data-layer-z="roster" data-dir="1" title="图标栏往上移一层">↑</button>
             <button type="button" data-layer-z="roster" data-dir="-1" title="图标栏往下移一层">↓</button>
           </div>
           <div class="layerbar-row" data-layer-row="main">
             <span class="layerbar-name">画面</span>
-            <span class="layerbar-z">层 2</span>
+            <span class="layerbar-z">层 1</span>
             <button type="button" data-layer-z="main" data-dir="1" title="画面往上移一层">↑</button>
             <button type="button" data-layer-z="main" data-dir="-1" title="画面往下移一层">↓</button>
           </div>
           <div class="layerbar-row" data-layer-row="caption">
-            <span class="layerbar-name">字幕</span>
-            <span class="layerbar-z">层 3</span>
-            <button type="button" data-layer-z="caption" data-dir="1" title="字幕往上移一层">↑</button>
-            <button type="button" data-layer-z="caption" data-dir="-1" title="字幕往下移一层">↓</button>
+            <span class="layerbar-name">对话</span>
+            <span class="layerbar-z">层 2</span>
+            <button type="button" data-layer-z="caption" data-dir="1" title="对话窗往上移一层">↑</button>
+            <button type="button" data-layer-z="caption" data-dir="-1" title="对话窗往下移一层">↓</button>
           </div>
           <button type="button" id="layer-reset" class="link"
-                  title="把画面 / 字幕 / 图标的位置、大小、层号恢复成默认">复位布局</button>
+                  title="把画面 / 对话窗 / 图标的位置、大小、取景与层号恢复成默认">复位布局</button>
         </div>
       </div>
 

@@ -144,6 +144,10 @@ def main():
         'data-layer="main"', 'data-layer="caption"', 'data-layer="roster"',
         'data-layer-grip="main"', 'data-layer-resize="caption"',
         'data-layer-z="roster"', 'id="layer-reset"',
+        # 第五轮（单画布）：三块图层叠在同一块画布上；画面可取景裁剪、
+        # 单个图标能拖到任意位置。
+        'id="stage-icons"', 'data-layer-pan="main"',
+        'data-layer-resize="main:nw"', 'data-layer-resize="caption:ne"',
     ])
     check("rooms.js", text["js"], [
         "function applyStageFree", "function applyStageLayout",
@@ -151,10 +155,20 @@ def main():
         "function captionLineNode", "function ensureModelOption",
         "function setLayerZ", "STAGE_LAYOUT_KEY", "STAGE_FREE_KEY",
         "stage-free", "layer-grip", "is-resizing",
+        # 第五轮（单画布）：默认三层叠加、按横竖屏给默认构图、画面取景、
+        # 单个图标自由摆放、画布按比例自适应。
+        "function applyIconLayout", "function initIconEditing",
+        "function applyVideoCrop", "function syncOrientationPreset",
+        "function fitStage", "STAGE_LAYOUT_DEFAULT_PORTRAIT",
+        "STAGE_LAYOUT_DEFAULT_LANDSCAPE", "objectPosition",
     ])
     check("rooms.css", text["css"], [
         "html.stage-free", ".stage-layerbar", ".layer-grip", ".layer-resize",
-        ".caption-lines", ".caption-line", "html.stage-free body.output #stage",
+        ".caption-lines", ".caption-line", "body.output #stage",
+        # 第五轮（单画布）：一块画布 + 三块绝对定位图层；画面按 cover 裁切；
+        # 单个图标按自身宽度缩放（cqw）。
+        "#stage .stage-layer", ".stage-icons", "object-fit: cover",
+        "container-type", "cqw",
     ])
     check("store", text["store"], [
         "def ensure_host_member", "唯一的主持人不能移除",
@@ -241,13 +255,14 @@ def main():
                     f"console: api_room_speak_next 成功返回丢了 {key}"
                     "（前端「跳过了谁」的提示会成为死代码）")
 
-    # 只写 aspect-ratio + max-height 时，左列比 --live-main-h*16/9 更宽就会被压成
-    # 3.4:1 的长条（1600×1000 实测）。竖屏那条的 max-width 是 *9/16，两者对称。
-    for css_needle in ("calc(var(--live-main-h) * 16 / 9)",
-                       "calc(var(--live-main-h) * 9 / 16)"):
+    # 画布必须按播出比例定宽高（竖屏 9:16 / 横屏 16:9）。只写 aspect-ratio +
+    # max-height 时，列宽比「高×16/9」更宽就会被压成 3.4:1 的长条（1600×1000
+    # 实测），所以宽高都要由同一个 --stage-h 反推，JS 的 fitStage 再兜一层。
+    for css_needle in ("calc(var(--stage-h) * 16 / 9)",
+                       "calc(var(--stage-h) * 9 / 16)"):
         if css_needle not in text["css"]:
             failures.append(
-                f"rooms.css: 主视频缺 max-width: {css_needle}（比例会塌成长条）")
+                f"rooms.css: 画布缺 width: {css_needle}（比例会塌成长条）")
 
     # 错误文案守卫：房间页不许把后端 JSON 原文拼进用户可见文案
     if 'msg += `：${detail}`' in js_text:

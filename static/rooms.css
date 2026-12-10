@@ -513,76 +513,79 @@ a { color: var(--link); }
  * 横屏：主视频 16:9 占左，图标栏成为右侧竖列（grid 两列）。
  * 只有 <html> 上的 orient-portrait / orient-landscape 决定形态，JS 不写内联样式。
  */
+/* ==========================================================================
+   直播舞台 = 一块画布
+   --------------------------------------------------------------------------
+   不是"三个区域"，而是**一块画布上叠三层**：摄像头 / 对话文字 / 发言人图标
+   都绝对定位在同一个 #stage 里，几何信息（left/top/width/height/z-index，
+   百分比）由 rooms.js 写内联样式，控制页与独立输出窗口读同一份。
+   画布按横竖屏给出真实播出比例：竖屏 9:16、横屏 16:9。
+   ========================================================================== */
 #stage {
-  /* 主视频位的高度上限：竖屏 56vh / 横屏 50vh，嵌入模式下再收紧（见 body.embed）。 */
-  --live-main-h: min(56vh, 520px);
+  /* 画布高度：给页头 + 图层条 + 输入框留出位置，同时保证右下角缩放手柄
+     一定落在视口内（用纯 vh 算的时候手柄会掉到视口外，点都点不到）。 */
+  --stage-h: min(70vh, calc(100vh - 280px));
   position: relative;
-  display: grid;
-  gap: 10px;
-  margin: 10px 0 14px;
+  display: block;
+  width: min(100%, calc(var(--stage-h) * 9 / 16));
+  height: var(--stage-h);
+  margin: 10px auto 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  background: #000;
+  touch-action: none;
+  /* 图层内部（图标、字幕）按画布尺寸缩放字号，而不是按视口 —— 输出窗口
+     全屏时画布变大，字幕和图标要跟着一起变大。 */
+  container-type: size;
+}
+html.orient-landscape #stage {
+  --stage-h: min(62vh, calc(100vh - 300px));
+  width: min(100%, calc(var(--stage-h) * 16 / 9));
 }
 
-.stage-live { --live-rail-w: 132px; }
+/* 每块图层默认铺满画布，实际矩形由 rooms.js 写内联样式覆盖。 */
+#stage .stage-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  box-sizing: border-box;
+}
 
+/* 画面图层：摄像头铺满整块画布时它就是"背景"，缩小时是一块可拖的窗口。 */
 .live-main {
-  position: relative;
   display: grid;
   place-items: center;
   overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  /* 视频位是画面，不是面板：深浅主题下都该是黑的（和摄像头未开时的观感一致）。 */
   background: #000;
-  width: 100%;
-  margin: 0 auto;
-  aspect-ratio: 9 / 16;
-  max-width: calc(var(--live-main-h) * 9 / 16);
   cursor: pointer;
 }
 .live-main[data-status="muted"] { border-color: color-mix(in srgb, var(--muted) 55%, var(--line)); }
 
-/* 竖屏时是 9:16；横屏切成 16:9 并占满左列（见下面的 orient-landscape 段）。 */
-
-#stage-video { display: block; width: 100%; height: 100%; object-fit: cover; }
-#stage-video[hidden] { display: none !important; }
-
-/* 摄像头 / 采集卡画面：主视频位里一块**可拖动**的浮层。
- * left/top 由 rooms.js 按百分比写进内联样式并同步到独立输出窗口；
- * 跟随背景模式（见下方 room-follow-bg）会把它压回铺满，此时不可拖。 */
+/* 摄像头 / 采集卡：铺满整个画面图层。object-fit: cover 会把比例不符的部分
+   自动裁掉 —— 所以"拉角缩放 + 拖动取景"就是真正的裁剪，画面永远不会被压扁。
+   object-position 由 rooms.js 按取景位置写内联样式。 */
 .live-video-wrap {
   position: absolute;
-  left: 19%;
-  top: 18%;
-  z-index: 2;
-  width: 62%;
-  aspect-ratio: 16 / 9;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, .38);
-  border-radius: 10px;
   background: #000;
-  box-shadow: 0 6px 26px rgb(0 0 0 / 55%);
-  cursor: grab;
-  touch-action: none;
 }
 .live-video-wrap[hidden] { display: none !important; }
-.live-video-wrap.is-dragging { cursor: grabbing; border-color: var(--brand); }
-.live-video-grip {
-  position: absolute;
-  top: 5px;
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 1px 9px;
-  border-radius: 999px;
-  background: rgb(0 0 0 / 62%);
-  color: #fff;
-  font-size: 10px;
-  white-space: nowrap;
-  opacity: 0;
-  transition: opacity .15s ease;
-  pointer-events: none;
+
+#stage-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 50%;
 }
-.live-video-wrap:hover .live-video-grip,
-.live-video-wrap.is-dragging .live-video-grip { opacity: 1; }
+#stage-video[hidden] { display: none !important; }
 
 /* 点名队列提示：浮在舞台右上角，两个窗口都显示；不吃鼠标事件。 */
 .speak-queue-hint {
@@ -690,14 +693,43 @@ a { color: var(--link); }
    手柄放在被清空的容器里会一起消失。 */
 .live-rail {
   position: relative;
-  min-height: 120px;
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
 }
 .live-rail-list {
   display: flex;
   gap: 8px;
-  overflow-x: auto;
-  padding: 2px 2px 6px;
-  min-height: 120px;
+  height: 100%;
+  min-height: 0;
+  padding: 2px;
+  overflow: auto;
+}
+/* 图标块压在摄像头画面上：给一层毛玻璃 + 阴影，深色/亮色画面都读得清。
+   尺寸也收紧一档 —— 竖屏右侧那列要能放下 3–4 个人而不滚动。 */
+#stage .live-tile {
+  background: color-mix(in srgb, var(--panel) 86%, transparent);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 28%);
+  padding: 6px 4px 5px;
+  gap: 3px;
+}
+#stage .live-tile .tile-avatar { width: 40px; height: 40px; font-size: 16px; }
+#stage .live-tile .tile-name { font-size: 11.5px; }
+#stage .live-tile .tile-status { font-size: 10px; line-height: 1.35; }
+#stage .live-tile .tile-name { max-width: 100%; }
+#stage .live-tile .tile-status { max-width: 100%; white-space: normal; }
+/* 图标还在图标栏里时不需要它自己的抓手（那是"拖出图标栏"之后才用的），
+   否则每个图标左上角都顶着一个 ✥，既挡头像又容易误拖。 */
+#stage-roster-list .live-tile .layer-grip,
+#stage-roster-list .live-tile .layer-resize { display: none !important; }
+#stage .live-tile .tile-actions { flex-wrap: wrap; gap: 3px; }
+#stage .live-tile .tile-mute,
+#stage .live-tile .tile-focus {
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 0 5px;
 }
 .live-rail-empty {
   align-self: center;
@@ -873,72 +905,84 @@ a { color: var(--link); }
   color: var(--text);
 }
 
-/* ---- 竖屏：主视频在左，agent 图标在**右侧自上而下**排列 ---- */
-html.orient-portrait #stage {
-  grid-template-columns: minmax(0, 1fr) var(--live-rail-w);
-  grid-template-areas:
-    "main rail"
-    "controls controls";
-  align-items: start;
-}
-html.orient-portrait .live-main { grid-area: main; margin: 0 auto; }
-html.orient-portrait .live-rail {
-  grid-area: rail;
-  min-height: 0;
-  padding: 2px;
-}
-html.orient-portrait .live-rail-list {
+/* ---- 竖屏：图标在画布右侧一列，自上而下（默认几何见 rooms.js 的预设） ---- */
+html.orient-portrait #stage .live-rail-list {
   flex-direction: column;
   overflow-x: hidden;
   overflow-y: auto;
-  max-height: var(--live-main-h);
-  min-height: 0;
-  padding: 0;
 }
-html.orient-portrait .live-tile { width: 100%; }
-html.orient-portrait .live-controls { grid-area: controls; }
+/* 竖屏右侧是一列窄条（约画布 1/4 宽）：图标块改成"横排一行"（头像在左、
+   名字/状态在右、按钮压一行），否则三块竖卡片在列里放不下、还要滚动。 */
+html.orient-portrait #stage-roster-list .live-tile {
+  width: 100%;
+  grid-template-rows: auto auto;
+  justify-items: stretch;
+  padding: 5px 5px 4px;
+}
+html.orient-portrait #stage-roster-list .tile-pin {
+  grid-template-columns: auto minmax(0, 1fr);
+  /* 头像在左、名字在右上、状态横跨整行压在下沿 —— 状态是长句，
+     挤在头像右边会被拆成一字一行。 */
+  grid-template-areas: "avatar name" "status status";
+  column-gap: 6px;
+  row-gap: 2px;
+  justify-items: start;
+  text-align: left;
+}
+html.orient-portrait #stage-roster-list .tile-status {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: 100%;
+}
+html.orient-portrait #stage-roster-list .tile-avatar { grid-area: avatar; }
+html.orient-portrait #stage-roster-list .tile-name { grid-area: name; }
+html.orient-portrait #stage-roster-list .tile-status { grid-area: status; }
+html.orient-portrait #stage-roster-list .tile-queue-no {
+  position: absolute;
+  top: 2px;
+  right: 3px;
+}
+html.orient-portrait #stage-roster-list .live-tile { position: relative; }
 
-/* ---- 横屏：agent 图标在**顶部自左向右**排列，主视频在下方 ---- */
-html.orient-landscape #stage {
-  --live-main-h: min(50vh, 460px);
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-areas:
-    "rail"
-    "main"
-    "controls";
-  align-items: start;
-}
-html.orient-landscape .live-main {
-  grid-area: main;
-  aspect-ratio: 16 / 9;
-  /* 与竖屏那条 max-width 对称：宽度也必须被高度上限反推出的宽度夹住，
-     否则左列很宽时 aspect-ratio 会被 max-height 压成 3.4:1 的长条。 */
-  max-width: calc(var(--live-main-h) * 16 / 9);
-  max-height: var(--live-main-h);
-  margin: 0;
-  margin-inline: auto;
-}
-html.orient-landscape .live-rail {
-  grid-area: rail;
-  max-height: none;
-  min-height: 104px;
-  padding: 2px;
-}
-html.orient-landscape .live-rail-list {
+/* ---- 横屏：图标在画布顶部一行，自左向右 ---- */
+html.orient-landscape #stage .live-rail-list {
   flex-direction: row;
   overflow-x: auto;
   overflow-y: hidden;
-  max-height: none;
-  min-height: 104px;
-  padding: 0;
 }
-html.orient-landscape .live-tile { width: 84px; }
-html.orient-landscape .live-controls { grid-area: controls; }
+/* 横屏顶部是一行矮条：图标块也改成"头像在左、名字/状态在右"的横排，
+   竖卡片在这个高度里放不下（会被裁成只剩头像）。 */
+html.orient-landscape #stage-roster-list .live-tile {
+  width: auto;
+  min-width: 112px;
+  max-width: 200px;
+  grid-template-rows: auto auto;
+  justify-items: stretch;
+  padding: 5px 8px 4px;
+}
+html.orient-landscape #stage-roster-list .tile-pin {
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas: "avatar name" "status status";
+  column-gap: 7px;
+  row-gap: 1px;
+  justify-items: start;
+  text-align: left;
+}
+html.orient-landscape #stage-roster-list .tile-avatar { grid-area: avatar; }
+html.orient-landscape #stage-roster-list .tile-name { grid-area: name; }
+html.orient-landscape #stage-roster-list .tile-status {
+  grid-area: status;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: 100%;
+}
 
-/* 横屏 + 矮视口（笔记本 1366×768 的常见情况）：主视频再收一档，
-   保证下面的转录和输入框还在视口里 —— 直播界面不能把聊天挤没。 */
+/* 横屏 + 矮视口（笔记本 1366×768 的常见情况）：画布再收一档，
+   保证下面的输入框还在视口里 —— 直播界面不能把聊天挤没。 */
 @media (max-height: 700px) {
-  html.orient-landscape #stage { --live-main-h: min(42vh, 360px); }
+  html.orient-landscape #stage { --stage-h: min(52vh, calc(100vh - 260px)); }
 }
 
 /* ---- 转录 + 输入 ---- */
@@ -950,29 +994,28 @@ html.orient-landscape .live-controls { grid-area: controls; }
 #messages-wrap[hidden] { display: none !important; }
 #messages { flex: 1 1 auto; max-height: none; min-height: 120px; }
 
-/* ---- 直播字幕 ----
- * 对话记录直接叠在主视频位底部（白字 + 深色描边，亮/暗画面都读得清）。
- * 输出窗口（body.output）里也保留：OBS 采集到的就是带字幕的直播画面。 */
+/* ---- 直播对话窗（字幕区） ----
+ * 它是**画布上的第二层**，不是画布外面的一条：默认压在画布下方，位置/大小
+ * 可拖可缩放，文字在框里滚动并始终停在最新一条。
+ * 输出窗口（body.output）里同样保留：OBS 采集到的就是带对话窗的直播画面。 */
 .stage-caption {
-  position: absolute;
-  left: 50%;
-  bottom: 12%;
-  transform: translateX(-50%);
-  z-index: 6;
-  width: min(94%, 720px);
-  max-height: 40%;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
   margin: 0;
-  padding: 10px 14px;
+  padding: 24px 12px 10px;
   border-radius: 10px;
-  background: rgb(0 0 0 / 62%);
+  background: rgb(0 0 0 / 58%);
   color: #fff;
-  font-size: clamp(14px, 3.6vw, 22px);
-  line-height: 1.5;
-  text-align: center;
+  /* 字号跟着画布走（cqh）：画布小的时候别把字撑爆，输出窗口全屏时才变大。 */
+  font-size: clamp(12px, 4.4cqh, 30px);
+  line-height: 1.45;
+  text-align: left;
   overflow: hidden;
   overflow-wrap: anywhere;
   text-shadow: 0 1px 3px rgb(0 0 0 / 85%);
-  pointer-events: none; /* 字幕不吃鼠标：点字幕＝点主位，仍可切回主持 */
+  /* 字幕要能拖、能滚：不再是"点哪都算点画面"的穿透层。 */
+  pointer-events: auto;
 }
 .stage-caption[hidden] { display: none !important; }
 
@@ -980,6 +1023,11 @@ html.orient-landscape .live-controls { grid-area: controls; }
 .caption-lines {
   display: grid;
   gap: 4px;
+  /* 不能 align-content: end —— 内容比框高时溢出会跑到**上方**，浏览器算不出
+     可滚高度，回头翻看不到前面几句。保持从上往下排，由 JS 滚到最新一条。 */
+  align-content: start;
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 100%;
   overflow-x: hidden;
   overflow-y: auto;
@@ -1151,38 +1199,15 @@ body.embed main {
   max-width: none;
   padding: 10px 14px 16px;
 }
-body.embed #stage { --live-main-h: min(46vh, 420px); }
-body.embed .live-rail { min-height: 96px; }
+body.embed #stage { --stage-h: min(52vh, calc(100vh - 240px)); }
 body.embed .live-main-avatar { width: 64px; height: 64px; font-size: 26px; }
 body.embed #room-empty { margin-top: 12px; }
 
 /* ---- 跟随背景 ----
- * 让视频画面铺满整个舞台当底图，文字浮在画面上。配合透明模式效果最好。
- * 只在视频流存在时可见；没开视频时这组样式是空操作。 */
+ * 摄像头本来就默认铺满画布当底图，这里只负责"别的地方不要挡"：
+ * 画面层去掉黑底与边，标题栏/面板透出底下的东西。配合透明模式最适合 OBS 叠加。 */
 html.room-follow-bg #room-pane { background: transparent; }
-html.room-follow-bg .live-main { overflow: hidden; }
-/* 跟随背景：浮层压回铺满整个主视频位（JS 写的内联位置用 !important 覆盖），
-   此时画面是底图、不再可拖动，拖动柄也一并收起。 */
-html.room-follow-bg .live-main:has(video:not([hidden])) .live-video-wrap {
-  left: 0 !important;
-  top: 0 !important;
-  width: 100%;
-  height: 100%;
-  aspect-ratio: auto;
-  border: none;
-  border-radius: 0;
-  box-shadow: none;
-  cursor: default;
-}
-html.room-follow-bg .live-video-grip { display: none; }
-html.room-follow-bg .live-main:has(video:not([hidden])) #stage-video {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  opacity: 1;
-}
+html.room-follow-bg .live-main { background: transparent; }
 html.room-follow-bg .live-main:has(video:not([hidden])) .live-main-ph {
   background: transparent;
   border-color: transparent;
@@ -1354,39 +1379,22 @@ body.output main {
   padding: 0;
 }
 body.output #room-detail { display: block; height: 100vh; min-height: 0; }
+/* 输出窗口：画布就是整窗，三块图层仍按同一份百分比几何铺在上面 ——
+   控制页看到什么样，OBS 采集到的就是什么样。 */
 body.output #stage {
+  width: 100vw;
   height: 100vh;
-  margin: 0;
-  padding: 8px;
-  gap: 8px;
-}
-/* 横竖屏都沿用控制页的图标栏方位：竖屏右侧竖列 / 横屏顶部横排，
-   只是把控制条那一行去掉，让主视频位吃满剩余高度。 */
-html.orient-portrait body.output #stage {
-  --live-main-h: calc(100vh - 16px);
-  grid-template-areas: "main rail";
-  grid-template-rows: minmax(0, 1fr);
-}
-html.orient-landscape body.output #stage {
-  --live-main-h: calc(100vh - 16px);
-  grid-template-areas: "rail" "main";
-  grid-template-rows: auto minmax(0, 1fr);
-}
-body.output .live-main,
-html.orient-landscape body.output .live-main {
-  /* 主视频位占满自己的网格区域：object-fit: contain 保证采集卡
-     whatever 比例都完整、不被裁切。 */
-  width: 100%;
-  height: 100%;
   max-width: none;
-  max-height: none;
-  aspect-ratio: auto;
   margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+body.output .live-main {
+  cursor: default;
   border: none;
   border-radius: 0;
-  cursor: default;
 }
-body.output #stage-video { object-fit: contain; width: 100%; height: 100%; }
+body.output #stage-video { width: 100%; height: 100%; object-fit: cover; }
 body.output .live-main-ph { gap: 12px; }
 body.output .live-main-avatar { width: 96px; height: 96px; font-size: 38px; }
 
@@ -1424,86 +1432,39 @@ body.output:hover #output-bar,
 #output-bar button:hover { background: rgba(255, 255, 255, .3); }
 
 /* ==========================================================================
-   自由布局（html.stage-free）
+   图层编辑（html.stage-free = 控制页的编辑态）
    --------------------------------------------------------------------------
-   画面 / 文字框 / 图标栏 = 三块独立图层：
-     · 几何信息（left/top/width/height/z-index，百分比）由 rooms.js 写内联样式；
-     · 这里是默认布局之外唯一的一套"舞台形态"，关掉自由布局时内联样式全部
-       清掉，样式立刻回到上面的网格布局 —— 两套布局不互相污染。
+   画布与三块图层的几何**始终**由 rooms.js 的内联样式决定（默认布局也是），
+   这个类只负责"露出可拖可缩的抓手"以及编辑时的高亮。
+   关掉编辑 = 锁住布局（直播时不会一不小心把画面拖歪），几何本身不变。
    ========================================================================== */
-html.stage-free #stage {
-  /* 固定比例的"画布"：竖屏 9:16、横屏 16:9，图层按百分比定位。
-     宽度由高度上限反推（和主视频那条 max-width 同一个道理），
-     否则 aspect-ratio 会被 max-height 压成一条。 */
-  display: block;
-  position: relative;
-  /* 高度必须给页头 + 图层条 + 输入框留位置：用 vh 直接算 78vh 时，
-     画面底部会掉到视口外，右下角的缩放手柄点都点不到（实测 900px 高的窗口
-     里手柄在 y=895，elementFromPoint 直接返回 null）。 */
-  width: min(100%, calc((100vh - 300px) * 9 / 16));
-  aspect-ratio: 9 / 16;
-  max-height: calc(100vh - 300px);
-  margin: 10px auto 46px;
+html.stage-free #stage .stage-layer { cursor: default; }
+html.stage-free #stage .stage-layer:not(.is-dragging):not(.is-resizing) {
+  outline: 1px dashed color-mix(in srgb, #fff 26%, transparent);
+  outline-offset: -1px;
 }
-html.stage-free.orient-landscape #stage {
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  max-height: none;
-}
-html.stage-free #stage .stage-layer {
-  position: absolute;
-  margin: 0;
-  /* 三块都按"用户给的矩形"来，取消主视频自己的 9:16 和高度上限。 */
-  aspect-ratio: auto;
-  max-width: none;
-  max-height: none;
-  min-width: 0;
-  min-height: 0;
-  box-sizing: border-box;
-}
-html.stage-free #stage .live-main { border-radius: 12px; cursor: default; }
 html.stage-free #stage .live-rail {
   padding: 0;
-  background: color-mix(in srgb, var(--panel) 92%, transparent);
-  border: 1px dashed color-mix(in srgb, var(--line) 90%, transparent);
+  background: color-mix(in srgb, var(--panel) 10%, transparent);
   border-radius: 12px;
 }
 html.stage-free #stage .live-rail-list {
   height: 100%;
   max-height: none;
-  padding: 4px;
-  overflow-y: auto;
+  /* 顶部留出一条给「✥ 图标」抓手，否则它正好压在第一个图标上。 */
+  padding: 26px 4px 4px;
 }
-html.stage-free.orient-portrait #stage .live-rail-list,
 html.stage-free.orient-landscape #stage .live-rail-list {
-  flex-direction: column;
-  overflow-x: hidden;
-  overflow-y: auto;
-}
-html.stage-free #stage .live-tile { width: 100%; }
-
-/* 文字框：整块就是区域本身，内部滚动 */
-html.stage-free #stage .stage-caption {
-  left: auto;
-  bottom: auto;
-  right: auto;
-  transform: none;
-  max-height: none;
-  padding: 24px 12px 10px;
-  text-align: left;
-  overflow: hidden;
-  pointer-events: auto;
-  border: 1px dashed color-mix(in srgb, var(--line) 80%, transparent);
+  padding: 26px 4px 4px 4px;
 }
 
-/* 图层手柄：只有自由布局下出现 */
+/* 图层抓手：只有编辑态出现。✥ 拖整块；✂ 拖取景；角上的斜纹是从那一侧缩放。 */
 .layer-grip,
 .layer-resize { display: none; }
 html.stage-free .layer-grip {
   position: absolute;
   top: 4px;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 4px;
   z-index: 30;
   display: block;
   padding: 1px 9px;
@@ -1516,8 +1477,22 @@ html.stage-free .layer-grip {
   cursor: grab;
   touch-action: none;
   user-select: none;
-  opacity: .55;
+  opacity: .6;
   transition: opacity .15s ease, background .15s ease;
+}
+/* ✂ 取景柄挨着 ✥ 放在同一行，避免两个柄叠在一起抢点击。 */
+html.stage-free .layer-grip.layer-pan { left: 74px; }
+/* 画面图层的两个柄放在顶部正中：左上角被「主视频」标签占着，底部被对话窗
+   压着（画面是最底层，落在它上面的图层会把柄盖住），顶部中间那块是空的。 */
+html.stage-free #stage .live-main .layer-grip {
+  top: 4px;
+  bottom: auto;
+  left: 50%;
+  transform: translateX(-50%);
+}
+html.stage-free #stage .live-main .layer-grip.layer-pan {
+  top: 4px;
+  left: calc(50% + 64px);
 }
 html.stage-free .layer-grip:hover,
 html.stage-free .stage-layer.is-dragging .layer-grip {
@@ -1541,6 +1516,9 @@ html.stage-free .layer-resize {
     linear-gradient(135deg, transparent 60%, rgba(255, 255, 255, .55) 61%,
                     rgba(255, 255, 255, .55) 68%, transparent 69%);
 }
+html.stage-free .layer-resize.is-nw { left: 0; top: 0; right: auto; bottom: auto; cursor: nwse-resize; transform: rotate(180deg); }
+html.stage-free .layer-resize.is-ne { right: 0; top: 0; bottom: auto; left: auto; cursor: nesw-resize; transform: rotate(-90deg); }
+html.stage-free .layer-resize.is-sw { left: 0; bottom: 0; right: auto; top: auto; cursor: nesw-resize; transform: rotate(90deg); }
 html.stage-free .layer-resize:hover { opacity: 1; }
 html.stage-free .stage-layer.is-dragging,
 html.stage-free .stage-layer.is-resizing {
@@ -1549,26 +1527,86 @@ html.stage-free .stage-layer.is-resizing {
 }
 html.stage-free .stage-layer.is-dragging { cursor: grabbing; }
 
-/* 控制条（视频设备/成员数）：自由布局时不占图层，挂在画布正下方一行 */
-html.stage-free #stage .live-controls {
+/* 单个发言人图标脱离图标栏后的落点层：铺满画布但不吃鼠标，
+   只有放进去的图标自己可点、可拖。 */
+.stage-icons {
   position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  margin-top: 8px;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
 }
+.stage-icons .live-tile {
+  position: absolute;
+  pointer-events: auto;
+  width: 22%;
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  /* 拖着图标划过文字时别把名字选成蓝底（pointerdown 不 preventDefault，
+     否则浏览器不会再补 click，点名就点不动了）。 */
+  user-select: none;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #fff;
+  cursor: grab;
+  /* 图标内部的字号/头像尺寸按"图标自身宽度"缩放（cqw），
+     所以拖角放大图标时，头像和名字一起变大，而不是只有框变大。 */
+  container-type: inline-size;
+  touch-action: none;
+}
+.stage-icons .live-tile .tile-pin { padding: 4px; border-radius: 8px; }
+/* 字号用 max(px, cqw)：图标缩得很小时按 px 保底，否则 6px 的字根本看不清；
+   放大时跟着图标一起变大（cqw = 图标自身宽度的 1%）。 */
+.stage-icons .live-tile .tile-avatar {
+  width: 58cqw;
+  height: 58cqw;
+  min-width: 44px;
+  min-height: 44px;
+  font-size: max(18px, 24cqw);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 45%);
+}
+.stage-icons .live-tile .tile-name {
+  max-width: 100%;
+  font-size: max(11px, 10cqw);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .85);
+}
+.stage-icons .live-tile .tile-status {
+  max-width: 100%;
+  font-size: max(9px, 8.5cqw);
+  color: rgba(255, 255, 255, .86);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .85);
+}
+.stage-icons .live-tile .tile-queue-no { font-size: max(9px, 9cqw); padding: 0 2cqw; }
+.stage-icons .live-tile .tile-mute,
+.stage-icons .live-tile .tile-focus { font-size: max(9px, 8cqw); padding: 0 4px; }
+.stage-icons .live-tile .layer-resize {
+  right: -2px;
+  bottom: -2px;
+  border-radius: 4px;
+  background-color: rgb(0 0 0 / 45%);
+}
+.stage-icons .live-tile .layer-grip {
+  top: -14px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 10px;
+  padding: 0 6px;
+}
+html:not(.stage-free) .stage-icons .live-tile .layer-grip,
+html:not(.stage-free) .stage-icons .live-tile .layer-resize { display: none; }
 
-/* 输出窗口：画布铺满整窗，手柄和图层条都不出现（那是给 OBS 采集的干净画面） */
-html.stage-free body.output #stage {
+/* 输出窗口：画布铺满整窗，抓手和图层条都不出现（那是给 OBS 采集的干净画面） */
+body.output #stage {
   width: 100vw;
   height: 100vh;
-  aspect-ratio: auto;
-  max-height: none;
+  max-width: none;
   margin: 0;
+  border: 0;
+  border-radius: 0;
 }
 body.output .layer-grip,
 body.output .layer-resize,
 body.output #stage-layerbar { display: none !important; }
+body.output .stage-caption.is-empty { display: none !important; }
 
 /* ---- 图层条 ---- */
 .stage-layerbar {
