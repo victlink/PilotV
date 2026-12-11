@@ -74,5 +74,42 @@ class PruneVoiceUploadsTest(unittest.TestCase):
         self.assertEqual(len(os.listdir(self.root)), 3)
 
 
+class AsrEngineAliasTest(unittest.TestCase):
+    """房间页下拉名 → 后端 ASR 引擎语义。
+
+    回归点：qwen4-asr 以前被原样当 engine 上传，既走不到远端，又关掉了
+    本地失败后的回退，用户只看到「FunASR 没有产出任何片段」。
+    """
+
+    def setUp(self):
+        self.ac = importlib.import_module("artifacts_console")
+
+    def test_ui_aliases(self):
+        norm = self.ac.normalize_asr_engine
+        self.assertEqual(norm("qwen4-asr"), "qwen3-remote")
+        self.assertEqual(norm("QWEN3-Remote"), "qwen3-remote")
+        self.assertEqual(norm("local-input"), "")       # 自动：可回退远端
+        self.assertEqual(norm("edge-tts"), "")
+        self.assertEqual(norm("local"), "local")        # 严格本地不偷换
+        self.assertEqual(norm(None), "")
+
+    def test_unknown_engine_passthrough(self):
+        self.assertEqual(
+            self.ac.normalize_asr_engine("some-new-engine"), "some-new-engine")
+
+    def test_no_segments_error_is_actionable(self):
+        msg = self.ac.asr_failure_message(
+            RuntimeError("FunASR 跑完了但没有产出任何片段"), "/tmp/a.wav")
+        self.assertIn("没有识别出文字", msg)
+        self.assertIn("换一个识别引擎", msg)
+        self.assertNotIn("FunASR 跑完了", msg)
+
+    def test_remote_failure_is_mentioned(self):
+        msg = self.ac.asr_failure_message(
+            RuntimeError("FunASR 跑完了但没有产出任何片段"),
+            "/tmp/a.wav", remote_tried=True)
+        self.assertIn("远端引擎", msg)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -550,15 +550,18 @@ function renderLiveRail() {
   }
   const main = mainMember();
   const mainId = main ? main.member_id : '';
+  const activeId = speakingMemberId();
   for (const m of railMembers) {
     const st = memberStatus(m);
+    const qi = queuedIndex(m.member_id);
+    const isActive = !!activeId && activeId === m.member_id;
     const tile = el('div', 'live-tile');
     tile.dataset.status = st.key;
     tile.dataset.memberId = m.member_id;
     if (m.muted) tile.classList.add('is-muted');
     if (m.member_id === mainId) tile.classList.add('is-main');
-    if (speechQueue.some((q) => q.memberId === m.member_id)) tile.classList.add('is-queued');
-    if (speechActiveId === m.member_id) tile.classList.add('is-active');
+    if (qi >= 0) tile.classList.add('is-queued');
+    if (isActive) tile.classList.add('is-active');
 
     // 主按钮 = 点名发言。类名沿用 .tile-pin（旧 CSS/校验仍引用它）。
     // 图标上只留三样东西：圆形头像、右上角名字、叠在头像上的状态短词。
@@ -566,17 +569,22 @@ function renderLiveRail() {
     // 禁言改到右侧成员列表里操作，主位这个概念也不再需要（画面已经是一个画布）。
     const pin = el('button', 'tile-pin');
     pin.type = 'button';
+    // 标题把三态说清楚：点他 = 请他发言；已经在排队/在说的，再点 = 取消。
     pin.title = outputMode
       ? `@${m.display_name}：${st.label}（输出窗口只展示，点名请回控制页）`
-      : `点名 @${m.display_name} 发言（连点多个头像按点击顺序依次发言）`;
+      : isActive
+        ? `@${m.display_name} 正在发言：再点一次 = 取消他的发言`
+        : qi >= 0
+          ? `@${m.display_name} 等待发言（第 ${qi + 1} 位）：再点一次 = 取消排队`
+          : `点一下请 @${m.display_name} 发言（已经有人在说时会排到队尾）`;
+    pin.setAttribute('aria-pressed', String(isActive || qi >= 0));
     const av = el('span', 'tile-avatar', avatarInitials(m.display_name));
     av.style.background = avatarColor(m.member_id);
     pin.appendChild(av);
     pin.appendChild(el('span', 'tile-state', statusWord(st.key)));
     pin.appendChild(el('span', 'tile-name', m.display_name));
-    const qi = speechQueue.findIndex((q) => q.memberId === m.member_id);
     if (qi >= 0) pin.appendChild(el('span', 'tile-queue-no', `#${qi + 1}`));
-    pin.onclick = () => requestSpeech(m);
+    pin.onclick = () => toggleSpeech(m);
     tile.appendChild(pin);
 
     // 单个图标的抓手：拖它把图标放到画布任意位置，拉右下角改大小。
@@ -739,6 +747,9 @@ function writeSpeechQueueState() {
     }));
   } catch (e) { /* localStorage 不可用不影响本页队列 */ }
   renderQueueHint();
+  // 队列号 / "发言中" 环色都在图标上：任何一次入队、出队、换人都要重画图标，
+  // 否则观众看到的是上一秒的队列（点了取消但 #2 还挂在头像上）。
+  if (!outputMode) renderLiveRail();
   notifyOutput({ speech: true });
 }
 
@@ -774,17 +785,48 @@ function renderQueueHint() {
   box.hidden = lines.length === 0;
 }
 
-/** 点头像：把当前输入框的内容一起点名送出去，并按点击顺序入队。 */
-function requestSpeech(m) {
+/** 谁正在发言：后端 awaiting 指定的那个人，或本地刚发出、还在等回写的那个。
+ *  两者取一个就够 —— 队列驱动保证同一时刻只有一位。 */
+function speakingMemberId() {
+  const r = roomData || {};
+  if (r.speak_state === 'awaiting' && r.speak_awaiting_member_id) {
+    return r.speak_awaiting_member_id;
+  }
+  return speechActiveId || '';
+}
+
+function queuedIndex(memberId) {
+  return speechQueue.findIndex((q) => q.memberId === memberId);
+}
+
+/** 点头像 = 一个开关，不是"再来一次"：
+ *   · 他没在说、也没排在队列里 → 请他发言（没人在说就立刻发，有人在说就排队）；
+ *   · 他正在发言 → 再次点击 = 取消发言（打断他，游标不动，可直接说「继续」）；
+ *   · 他在等待发言 → 再次点击 = 退出队列。
+ *  以前这里是"无条件 push 一条"，连点两下就变成同一个人被点名两次 —— 队列越点越长。 */
+function toggleSpeech(m) {
   if (!m || !room) return;
   if (outputMode) { setNotice('输出窗口只展示画面：请回控制页点头像点名。'); return; }
   if (!hostMicOn()) { showError(new Error('话筒已静音：在设置里开启话筒后才能点名发言')); return; }
   if (m.muted) { setNotice(`@${m.display_name} 已被禁言：先解除禁言再点名。`); return; }
-  if (inputModeOf(m) !== 'model') {
+
+  const qi = queuedIndex(m.member_id);
+  if (qi >= 0) return cancelQueuedSpeech(m, qi);
+  if (speakingMemberId() === m.member_id) return cancelSpeakingSpeech(m);
+
+  // 安卓 App 成员虽然不是"模型会话"，但发言由后端 ADB 适配器代发：
+  // 点名后 _deliver() 会走 android_app 分支，驱动平板上的 AI App 并把回复回注房间。
+  // 真正"必须本人开口"的只有话筒 / 外部音源，不能一起拦掉。
+  if (!['model', 'android_app'].includes(inputModeOf(m))) {
     setNotice(`@${m.display_name} 是${INPUT_MODE_LABELS[inputModeOf(m)] || inputModeOf(m)}输入，`
       + '需要本人发言，不能由模型代说。');
     return;
   }
+  return enqueueSpeech(m);
+}
+
+/** 请某位发言：把当前输入框的内容一起带走，排到队尾（没人在说就是队首）。 */
+function enqueueSpeech(m) {
   const ta = $('send') && $('send').elements.text;
   let text = ta ? (ta.value || '').trim() : '';
   if (!text) {
@@ -799,10 +841,55 @@ function requestSpeech(m) {
   speechQueue.push({ memberId: m.member_id, text });
   writeSpeechQueueState();
   renderStage();
+  const busy = !!speakingMemberId();
   setNotice(`已点名 @${m.display_name}：`
-    + (speechQueue.length > 1 ? `排在第 ${speechQueue.length} 位，按点击顺序依次发言` : '正在请他发言')
+    + (speechQueue.length > 1 || busy
+      ? `等待发言（排在第 ${speechQueue.length} 位）`
+      : '正在请他发言')
     + (text ? '（已把当前输入内容发给他）' : '（输入框为空，仅点名）') + '。');
   pumpSpeechQueue();
+}
+
+/** 取消一个还在排队的点名：只从队列里摘掉，不碰正在发言的人。 */
+function cancelQueuedSpeech(m, index) {
+  speechQueue.splice(index, 1);
+  writeSpeechQueueState();
+  renderStage();
+  setNotice(`已取消 @${m.display_name} 的等待发言（原第 ${index + 1} 位）。`);
+}
+
+/** 取消正在发言的人：打断当前这次投递（游标不动），队列继续往下走。
+ *  为什么不用「跳过」：跳过会把游标前移，等于把这个人本轮算作已说完；
+ *  而"再点一次取消"只是这次不说，下一句点名他还能接着说。 */
+async function cancelSpeakingSpeech(m) {
+  if (speechCancelling) return;
+  speechCancelling = true;
+  try {
+    await api(`/${encodeURIComponent(room)}/speak/interrupt`, {
+      method: 'POST', body: { actor: hostAuthorName(), reason: '主持人取消点名' },
+    });
+    speechActiveId = '';
+    speechAwaitingSeen = false;
+    speechActiveSince = 0;
+    writeSpeechQueueState();
+    // 被打断的那段语音先掐掉，别让观众继续听一个"已取消"的人说完。
+    stopVoice();
+    await refreshRoom();
+    await loadTranscript();
+    renderStage();
+    setNotice(`已取消 @${m.display_name} 的发言（可以直接说「继续」，或点下一位）。`);
+    pumpSpeechQueue();
+  } catch (err) {
+    showError(err);
+    // 后端说"当前没有人在发言"（409）：本地状态过期了，清掉别再卡住队列。
+    speechActiveId = '';
+    speechAwaitingSeen = false;
+    writeSpeechQueueState();
+    renderStage();
+    pumpSpeechQueue();
+  } finally {
+    speechCancelling = false;
+  }
 }
 
 /** 依次驱动队列：前一位回写完成后才把下一位的点名消息发出去。 */
@@ -1087,11 +1174,44 @@ function stageDefaults() {
 }
 
 function readStageFree() {
-  // 默认开：拖一拖就能调构图是常态；显式关过（'0'）才锁住。
+  // 默认关（锁定）：控制页这块画布要和独立输出窗口看到的一致 —— 一进来就是
+  // 干净画面，不该带着虚线框和抓手。要调构图再在「布局 → 布局编辑」里打开。
   try {
     const v = localStorage.getItem(STAGE_FREE_KEY);
-    return v === null ? true : v === '1';
-  } catch (e) { return true; }
+    return v === '1';
+  } catch (e) { return false; }
+}
+
+/* ---- 画面缩放（只影响控制页的预览，不影响 OBS 输出窗口）----
+ * 1 = 适应窗口（默认）；>1 放大后由 #stage-scroll 滚动；<1 四周留白。
+ * 输出窗口永远铺满整窗 —— OBS 的构图不能被这边随手试的比例改掉。
+ */
+const STAGE_ZOOM_KEY = 'pilotv-stage-zoom-v1';
+const STAGE_ZOOM_LEVELS = [1, 1.25, 1.5, 0.75, 0.5];
+let stageZoom = readStageZoom();
+
+function readStageZoom() {
+  try {
+    const n = Number(localStorage.getItem(STAGE_ZOOM_KEY));
+    return STAGE_ZOOM_LEVELS.includes(n) ? n : 1;
+  } catch (e) { return 1; }
+}
+
+function applyStageZoom(value, options) {
+  const opt = options || {};
+  const n = Number(value);
+  stageZoom = STAGE_ZOOM_LEVELS.includes(n) ? n : 1;
+  const sel = $('stage-zoom');
+  if (sel) sel.value = String(stageZoom);
+  if (!outputMode) {
+    try { localStorage.setItem(STAGE_ZOOM_KEY, String(stageZoom)); } catch (e) { /* 忽略 */ }
+  }
+  fitStage();
+  if (!opt.silent) {
+    setNotice(stageZoom === 1
+      ? '画面缩放已回到「适应窗口」。'
+      : `画面缩放 ${Math.round(stageZoom * 100)}%（只影响这块预览，OBS 输出仍是整窗铺满）。`);
+  }
 }
 
 function clampPct(n, lo, hi) {
@@ -1293,10 +1413,12 @@ function syncOrientationPreset() {
 function fitStage() {
   const stage = $('stage');
   if (!stage || outputMode) return;
-  const host = stage.parentElement;
-  // 面板还 hidden（刚进页面 / 还没选房间）时 clientWidth 是 0：这时**不能**
-  // 退回 window.innerWidth —— 那会把画布算得比右栏宽，直接盖到输入框上。
-  const availW = (host && host.clientWidth) || 0;
+  const host = stage.parentElement;   // #stage-scroll：整个预览区的占位容器
+  // 面板还 hidden（刚进页面 / 还没选房间）时宽是 0：这时**不能**退回
+  // window.innerWidth —— 那会把画布算得比右栏宽，直接盖到输入框上。
+  // 用 rect（border-box）而不是 clientWidth：缩放 > 100% 时容器会出现横向
+  // 滚动条，clientWidth 会跟着变，算出来的尺寸就会来回震荡。
+  const availW = host ? Math.round(host.getBoundingClientRect().width) : 0;
   if (!availW) return;
 
   const compact = window.matchMedia('(max-width: 899px)').matches;
@@ -1305,21 +1427,17 @@ function fitStage() {
   const ratio = orientationMode === 'landscape' ? 16 / 9 : 9 / 16;
   const sr = stage.getBoundingClientRect();
 
-  // 横屏矮视口是左右分栏（画布在左、输入框在右）：可用宽度要扣掉输入框那一列。
-  // 这里用断点判断而不是量位置 —— 量位置会跟"画布多宽"互相影响，容易来回震荡。
+  // 横屏矮视口是左右分栏（画布在左、输入框在右）。可用宽度**不用**在这里再扣
+  // 输入框：容器（#stage-scroll）本身就是那个 flex 项，它的宽度已经是扣完的。
+  // 再扣一次会把画布算成"容器宽 - 300"，844×390 下只剩 208px。
   const landscapeShort = window.matchMedia('(max-height: 500px) and (max-width: 899px)').matches;
-  let availWEff = availW;
+  const availWEff = availW;
   const composer = $('send');
-  if (landscapeShort && composer) {
-    const cw = composer.getBoundingClientRect().width || 0;
-    if (cw > 0) availWEff = Math.max(160, availW - cw - 8);
-  }
 
-  // 画布下方还有：图层条 / 话筒提示 / 输入框。按 display 过滤，量真实高度；
+  // 画布下方还有：话筒提示 / 输入框。按 display 过滤，量真实高度；
   // 落在画布右侧的（左右分栏时）不算"下方"，只算和画布同列的。
   let below = 0;
-  for (const el of [document.querySelector('.live-controls'),
-                    $('stage-layerbar'), $('mic-hint'), $('send')]) {
+  for (const el of [$('mic-hint'), composer]) {
     if (!el || getComputedStyle(el).display === 'none') continue;
     if (landscapeShort && el === composer) continue;  // 分栏：输入框在画布右边
     const r = el.getBoundingClientRect();
@@ -1342,6 +1460,9 @@ function fitStage() {
     h = availH;
   }
   w = h * ratio;
+  // 缩放比例只作用于控制页这块预览（「布局 → 画面缩放」）：100% = 适应窗口。
+  // 放大后由 #stage-scroll 滚动，不撑宽页面；输出窗口永远铺满窗口，不受影响。
+  if (stageZoom !== 1) { w *= stageZoom; h *= stageZoom; }
   const wpx = Math.round(w) + 'px';
   const hpx = Math.round(h) + 'px';
   // 幂等：尺寸没变就别写内联样式，否则 ResizeObserver 会自己触发自己。
@@ -1393,13 +1514,13 @@ function initResponsive() {
   });
   window.addEventListener('resize', onViewportChange);
   window.addEventListener('orientationchange', onViewportChange);
-  // 画布下面那几个块的高度是会变的：成员条的下拉框要等 /models 回来才填满、
-  // 图层条随编辑开关出现/收起、输入框随行数变高。用 ResizeObserver 盯住它们，
-  // 高度一确定就把画布重算一遍 —— 否则"刷新前后画布尺寸不一样"（几何记不住）。
+  // 画布下面那几个块的高度是会变的：输入框随行数变高、话筒提示会冒出/收起。
+  // 用 ResizeObserver 盯住它们，高度一确定就把画布重算一遍 ——
+  // 否则"刷新前后画布尺寸不一样"（几何记不住）。
   if (typeof ResizeObserver !== 'undefined') {
     try {
       const ro = new ResizeObserver(scheduleFit);
-      for (const sel of ['#room-detail', '.live-controls', '#stage-layerbar', '#send']) {
+      for (const sel of ['#room-detail', '#stage-scroll', '#send']) {
         const el = document.querySelector(sel);
         if (el) ro.observe(el);
       }
@@ -1437,22 +1558,22 @@ function applyStageFree(on, options) {
   const opt = options || {};
   stageFree = !!on;
   const html = document.documentElement;
-  html.classList.toggle('stage-free', stageFree);
+  // 输出窗口只显示画面：即使控制页开着布局编辑，也不能给它挂抓手。
+  html.classList.toggle('stage-free', stageFree && !outputMode);
   if (!outputMode) {
     try { localStorage.setItem(STAGE_FREE_KEY, stageFree ? '1' : '0'); } catch (e) { /* 忽略 */ }
   }
-  const btn = $('toggle-free-layout');
-  if (btn) {
+  const tip = stageFree
+    ? '布局编辑已开启：拖 ✥ 移动、拉四角缩放（画面还能拖 ✂ 取景裁剪、单个图标能拖到任意位置）'
+    : '布局已锁定：点一下解锁，画面 / 对话窗 / 图标的拖动缩放才会响应';
+  for (const btn of [$('toggle-free-layout'), $('stage-edit-settings')]) {
+    if (!btn) continue;
     btn.setAttribute('aria-pressed', String(stageFree));
-    btn.title = stageFree
-      ? '布局编辑已开启：拖 ✥ 移动、拉四角缩放（画面还能拖 ✂ 取景裁剪、单个图标能拖到任意位置）'
-      : '布局已锁定：点一下解锁，画面 / 对话窗 / 图标的拖动缩放才会响应';
+    btn.title = tip;
   }
   if (!stageLayout) stageLayout = readStageLayout(room);
   applyStageLayout();
-  const bar = $('stage-layerbar');
-  // 输出窗口是给 OBS 采的干净画面：图层条只在控制页、且只在编辑态出现。
-  if (bar) bar.hidden = !stageFree || outputMode;
+  // 图层条已经搬进「设置 → 画面与舞台」：它是设置项，不再跟编辑开关一起隐现。
   const box = captionBox();
   setCaptionVisible(box ? box.children.length > 0 : false);
   notifyOutput({ stageFree: true });
@@ -1657,12 +1778,17 @@ function syncStageFromStorage() {
   const wasFree = stageFree;
   stageFree = readStageFree();
   stageLayout = readStageLayout(room);
-  document.documentElement.classList.toggle('stage-free', stageFree);
-  const btn = $('toggle-free-layout');
-  if (btn) btn.setAttribute('aria-pressed', String(stageFree));
+  applyStageZoom(stageZoom, { silent: true });
+  document.documentElement.classList.toggle('stage-free', stageFree && !outputMode);
+  const tip = stageFree
+    ? '布局编辑已开启：拖 ✥ 移动、拉四角缩放（画面还能拖 ✂ 取景裁剪、单个图标能拖到任意位置）'
+    : '布局已锁定：点一下解锁，画面 / 对话窗 / 图标的拖动缩放才会响应';
+  for (const btn of [$('toggle-free-layout'), $('stage-edit-settings')]) {
+    if (!btn) continue;
+    btn.setAttribute('aria-pressed', String(stageFree));
+    btn.title = tip;
+  }
   applyStageLayout();
-  const bar = $('stage-layerbar');
-  if (bar) bar.hidden = !stageFree || outputMode;
   if (wasFree !== stageFree) setCaptionVisible(captionBox() ? captionBox().children.length > 0 : false);
 }
 
@@ -1679,32 +1805,59 @@ document.addEventListener('fullscreenchange', () => {
   const btn = $('output-fullscreen');
   if (btn) btn.textContent = outputFullscreen ? '⛶ 退出全屏' : '⛶ 全屏';
 });
-/** 视频设备列表：采集卡与摄像头都是 videoinput，这里不做区分，让用户自己选。 */
+/** 视频设备列表：采集卡与摄像头都是 videoinput，这里不做区分，让用户自己选。
+ *
+ *  顺序是硬要求：先在设置里选设备 → 主界面的 🎥 视频开关只是"启用"。
+ *  所以这里**绝不**默认选第一台 —— 有采集卡 + 双摄像头时默认设备往往是
+ *  笔记本自带摄像头，主持人以为开了采集卡，OBS 里却是另一路画面。
+ *  没选（或选的设备拔掉了）就保持占位项，startVideo() 会拦住并说清楚。
+ */
+const VIDEO_DEVICE_KEY = 'pilotv-video-device-v1';
+
+function videoDeviceStorageKey() {
+  return VIDEO_DEVICE_KEY + (room ? ':' + room : '');
+}
+
+function savedVideoDeviceId() {
+  try { return localStorage.getItem(videoDeviceStorageKey()) || ''; } catch (e) { return ''; }
+}
+
+function rememberVideoDevice(deviceId) {
+  try {
+    if (deviceId) localStorage.setItem(videoDeviceStorageKey(), deviceId);
+    else localStorage.removeItem(videoDeviceStorageKey());
+  } catch (e) { /* 隐私模式：只影响下次自动带出 */ }
+}
+
 async function loadVideoDevices() {
   const sel = $('video-device');
   if (!sel || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
   let devices = [];
   try { devices = await navigator.mediaDevices.enumerateDevices(); } catch (e) { return; }
-  const cams = devices.filter((d) => d.kind === 'videoinput');
+  const cams = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
   sel.replaceChildren();
+  const placeholder = el('option');
+  placeholder.value = '';
+  placeholder.textContent = cams.length ? '请选择摄像头 / 采集卡…' : '没有可用的视频设备';
+  sel.appendChild(placeholder);
   if (!cams.length) {
-    const opt = el('option');
-    opt.value = '';
-    opt.textContent = '没有可用的视频设备';
-    sel.appendChild(opt);
     sel.disabled = true;
+    if (videoDeviceId) { videoDeviceId = ''; rememberVideoDevice(''); }
     return;
   }
   sel.disabled = false;
   for (const d of cams) {
     const opt = el('option');
     opt.value = d.deviceId;
-    opt.textContent = d.label || `视频设备 ${sel.options.length + 1}`;
-    if (d.deviceId === videoDeviceId) opt.selected = true;
+    opt.textContent = d.label || `视频设备 ${sel.options.length}`;
     sel.appendChild(opt);
   }
-  // 没有任何选择时默认第一台：用户点开视频就该看到画面，而不是先选设备。
-  if (!videoDeviceId) videoDeviceId = cams[0].deviceId;
+  // 只带出上次明确选过、且现在还插着的设备；否则停在占位项等用户选。
+  const saved = savedVideoDeviceId();
+  const wanted = videoDeviceId || saved;
+  videoDeviceId = cams.some((d) => d.deviceId === wanted) ? wanted : '';
+  if (!wanted || !videoDeviceId) rememberVideoDevice('');
+  sel.value = videoDeviceId;
 }
 
 function setVideoSwitch(on) {
@@ -1742,9 +1895,17 @@ async function startVideo() {
     showError(new Error('这个浏览器不支持视频采集（需要 getUserMedia）'));
     return;
   }
+  // 开视频前先确认设备：没选 / 选的采集卡已拔掉都直接拦住。
+  // 绝不再退回 video:true —— 浏览器挑的"默认摄像头"通常不是主持人要的那一路。
+  await loadVideoDevices();
+  if (!videoDeviceId) {
+    setVideoSwitch(false);
+    setNotice('请先到「设置 → 主持人 → 摄像头 / 采集卡」选定视频设备，再打开视频。');
+    return;
+  }
   stopVideo();
   const constraints = {
-    video: videoDeviceId ? { deviceId: { exact: videoDeviceId } } : true,
+    video: { deviceId: { exact: videoDeviceId } },
     audio: false,
   };
   try {
@@ -2076,13 +2237,14 @@ let speechActiveId = '';       // 已发出、正等回写的成员
 let speechAwaitingSeen = false;// 后端确实进入过 awaiting（防止没接管就跳下一位）
 let speechActiveSince = 0;
 let speechSending = false;     // pump 防重入
+let speechCancelling = false;  // 「再点一次取消发言」防重入（打断请求在飞）
 let lastSpeechText = '';       // 连点多个头像时复用同一段当前输入
 
 // 舞台布局：一块画布上三块图层（画面 / 对话窗 / 图标）各自的位置、大小、层号，
 // 外加画面取景（px/py）和自由图标坐标（icons）。按房间存 localStorage，
 // 控制页与独立输出窗口同源共享（storage + postMessage）。
-// stageFree = 布局编辑开关（默认开，关掉 = 锁住不让误拖）。
-let stageFree = true;
+// stageFree = 布局编辑开关（默认锁定，主界面和 OBS 输出窗口看到的是同一块干净画面）。
+let stageFree = false;
 let stageLayout = null;         // { main:{x,y,w,h,z,px,py}, caption:{...}, roster:{...}, icons:{mid:{x,y,w,z}} }
 
 function showError(err) {
@@ -2377,74 +2539,328 @@ const INPUT_MODE_LABELS = {
   model: '模型',
   microphone: '话筒',
   external_audio: '外部音源',
+  android_app: '安卓 App',
 };
 
 function inputModeOf(m) {
   return (m && m.input_mode) || 'model';
 }
 
+/* ------------------------------------------------------------------ *
+ * 设置抽屉：成员 / Agent 卡片
+ * ------------------------------------------------------------------
+ * 每个人一张 <details> 卡片，点开才露出他自己的设置表单 —— 多个可同时展开，
+ * 互不牵连。表单是 #member 的**克隆副本**（所有 name 保留、id 去掉或加后缀），
+ * 所以添加与编辑用的是同一套字段，联动逻辑也共用下面的 form-scoped 函数。
+ *
+ * 主持人从成员列表里移出，单独渲染到 #host-agent-slot（见 renderHostAgent）。
+ * ------------------------------------------------------------------ */
+
+/** 在一个表单副本内按 name 取控件（不是全局 id，避免多份表单互相串）。 */
+function formField(form, name) {
+  return form && form.elements ? form.elements[name] : null;
+}
+/** 按 data-f 标记在表单副本内取元素（那些没有 name 的容器/提示）。 */
+function formPart(form, key) {
+  return form ? form.querySelector(`[data-f="${key}"]`) : null;
+}
+
+/** form-scoped 输入方式联动：会话/音源/安卓字段的显隐与必填。 */
+function syncSessionFieldIn(form) {
+  if (!form) return;
+  const modeSel = formField(form, 'input_mode');
+  const mode = modeSel ? modeSel.value : 'model';
+  const needSession = mode === 'model';
+  const sessionField = formPart(form, 'session-field');
+  if (sessionField) sessionField.hidden = !needSession;
+  const sessionInput = formField(form, 'session_key');
+  if (sessionInput) {
+    sessionInput.required = needSession;
+    if (!needSession) sessionInput.value = '';
+  }
+  const hint = formPart(form, 'session-hint');
+  if (hint) hint.textContent = needSession ? 'model 必填' : '话筒/外部音源/安卓 App 不需要会话';
+  const audioField = formPart(form, 'audio-field');
+  if (audioField) audioField.hidden = mode !== 'external_audio';
+  const audioSel = formField(form, 'audio_device');
+  if (audioSel) audioSel.required = mode === 'external_audio';
+  const androidField = formPart(form, 'android-field');
+  if (androidField) androidField.hidden = mode !== 'android_app';
+  const androidInput = formField(form, 'android_app_package');
+  if (androidInput) androidInput.required = mode === 'android_app';
+  const adbField = formPart(form, 'adb-field');
+  if (adbField) adbField.hidden = mode !== 'android_app';
+}
+
+/** form-scoped 自定义模型联动。 */
+function syncModelFieldIn(form) {
+  if (!form) return;
+  const sel = formField(form, 'model');
+  if (!sel) return;
+  const custom = sel.value === MODEL_CUSTOM;
+  const field = formPart(form, 'model-custom-field');
+  if (field) field.hidden = !custom;
+  const input = formField(form, 'model_custom');
+  if (input) input.required = false;
+}
+
+/** form-scoped 补 option：库里找不到当前值时补一项，绝不把已有配置悄悄清空。 */
+function ensureOptionIn(form, name, value, label) {
+  const sel = formField(form, name);
+  if (!sel || !value) return;
+  if (Array.from(sel.options).some((o) => o.value === value)) {
+    sel.value = value;
+    return;
+  }
+  const o = el('option');
+  o.value = value;
+  o.textContent = label || value;
+  sel.insertBefore(o, sel.firstChild);
+  sel.value = value;
+}
+
+/** 用已缓存的模型/引擎清单填一张编辑表单副本的下拉。
+ *  数据异步加载：可能在卡片渲染后才到；此时不重建卡片（会丢用户输入），
+ *  而是在数据到位时调此函数补齐各副本的下拉（见 loadModels/loadEngines 末尾）。
+ */
+function fillEditorSelectsFromCache(form) {
+  if (!form) return;
+  const modelSel = formField(form, 'model');
+  if (modelSel && modelCatalogCache) {
+    const keep = modelSel.value;
+    modelSel.replaceChildren();
+    const none = el('option');
+    none.value = '';
+    none.textContent = modelCatalogCache.default
+      ? `（不指定：用会话默认模型 ${modelCatalogCache.default}）`
+      : '（不指定：用该会话自己的默认模型）';
+    modelSel.appendChild(none);
+    for (const item of (modelCatalogCache.items || [])) {
+      if (!item.id) continue;
+      const o = el('option');
+      o.value = String(item.id);
+      const label = item.label && item.label !== item.id ? `${item.label} · ${item.id}` : String(item.id);
+      o.textContent = item.available === false ? `${label}（不可用）` : label;
+      if (item.available === false) o.disabled = true;
+      modelSel.appendChild(o);
+    }
+    const custom = el('option');
+    custom.value = MODEL_CUSTOM;
+    custom.textContent = '✎ 自定义（库里没有的模型，手动输入）';
+    modelSel.appendChild(custom);
+    if (keep === MODEL_CUSTOM) modelSel.value = MODEL_CUSTOM;
+    else if (keep) ensureOptionIn(form, 'model', keep);
+  }
+  const devSel = formField(form, 'audio_device');
+  if (devSel && audioDeviceCache) setSelectOptions(devSel, audioDeviceCache, '（默认设备）');
+  const engineSel = formField(form, 'tts_engine');
+  const voiceSel = formField(form, 'tts_voice');
+  if (engineSel && voiceSel && engineCatalogCache) {
+    if (!engineSel.options.length || engineSel.options.length <= 1) {
+      const def = el('option');
+      def.value = '';
+      def.textContent = '（默认：第一个可用引擎）';
+      engineSel.appendChild(def);
+      for (const eng of (engineCatalogCache.engines || [])) {
+        const o = el('option');
+        o.value = eng.id;
+        o.textContent = eng.available
+          ? `${eng.label}${eng.voices && eng.voices.length ? '（' + eng.voices.length + ' 个音色）' : ''}`
+          : `${eng.label}（不可用：${eng.unavailable_reason || '原因未知'}）`;
+        if (!eng.available) o.disabled = true;
+        engineSel.appendChild(o);
+      }
+      const first = (engineCatalogCache.engines || []).find((e) => e.available);
+      if (first) fillEditorVoices(form, first);
+      engineSel.onchange = () => {
+        const picked = (engineCatalogCache.engines || []).find((e) => e.id === engineSel.value);
+        if (picked) fillEditorVoices(form, picked);
+      };
+    }
+  }
+}
+
+/** 填一张编辑表单的「音色」下拉：按引擎给可选音色。 */
+function fillEditorVoices(form, eng) {
+  const voiceSel = formField(form, 'tts_voice');
+  if (!voiceSel) return;
+  voiceSel.replaceChildren();
+  const def = el('option');
+  def.value = '';
+  def.textContent = eng.default_voice ? `（默认 ${eng.default_voice}）` : '（引擎默认）';
+  voiceSel.appendChild(def);
+  for (const v of (eng.voices || [])) {
+    const id = typeof v === 'string' ? v : v.id;
+    const label = typeof v === 'string' ? v : (v.label || v.id);
+    const o = el('option');
+    o.value = id;
+    o.textContent = label;
+    voiceSel.appendChild(o);
+  }
+}
+
+/** 数据到位后，给所有已渲染的编辑表单补下拉（不重建 DOM，保住用户输入）。 */
+function refreshEditorSelects() {
+  for (const form of document.querySelectorAll('form.member-editor')) {
+    // 先记下当前选中，填完再恢复：用户可能已经手选过。
+    const keepModel = formField(form, 'model') ? formField(form, 'model').value : '';
+    const keepEngine = formField(form, 'tts_engine') ? formField(form, 'tts_engine').value : '';
+    const keepVoice = formField(form, 'tts_voice') ? formField(form, 'tts_voice').value : '';
+    fillEditorSelectsFromCache(form);
+    if (keepModel) ensureOptionIn(form, 'model', keepModel);
+    if (keepEngine) ensureOptionIn(form, 'tts_engine', keepEngine);
+    if (keepVoice) ensureOptionIn(form, 'tts_voice', keepVoice);
+  }
+}
+
+/** 把某个成员的值填进一张编辑表单副本。 */
+function fillMemberEditor(form, m) {
+  if (!form || !m) return;
+  const set = (name, value) => {
+    const f = formField(form, name);
+    if (!f) return;
+    if (f.type === 'checkbox') f.checked = !!value;
+    else f.value = value == null ? '' : String(value);
+  };
+  set('display_name', m.display_name);
+  set('input_mode', inputModeOf(m));
+  set('is_host', !!m.is_host);
+  set('character', m.character);
+  set('background', m.background);
+  set('session_key', m.session_key);
+  set('tts_engine', m.tts_engine);
+  set('tts_voice', m.tts_voice);
+  set('android_app_package', m.android_app_package);
+  set('adb_device_id', m.adb_device_id);
+  // 模型/音色/设备可能不在当前下拉里（自定义值、引擎切换、设备被拔），补 option 再选。
+  ensureOptionIn(form, 'model', m.model, `${m.model}（当前设置）`);
+  ensureOptionIn(form, 'tts_engine', m.tts_engine, `${m.tts_engine}（当前设置）`);
+  ensureOptionIn(form, 'tts_voice', m.tts_voice, `${m.tts_voice}（当前设置）`);
+  const dev = memberAudioDevice(m);
+  ensureOptionIn(form, 'audio_device', dev, dev ? `${dev}（当前绑定的设备）` : '');
+  syncSessionFieldIn(form);
+  syncModelFieldIn(form);
+}
+
+/** 把 #member 模板克隆成一张独立编辑表单（去 id、保留 name/data-f）。 */
+function cloneMemberEditor(m) {
+  const tpl = $('member');
+  if (!tpl) return null;
+  const form = tpl.cloneNode(true);
+  form.removeAttribute('id');
+  form.classList.add('member-editor');
+  // 去掉所有后代 id：同一页会有多份表单，id 必须唯一（验证契约只看原始模板）。
+  form.querySelectorAll('[id]').forEach((node) => node.removeAttribute('id'));
+  // 编辑表单不该有「设为主持人」这个会改变房间结构的开关：主持人归属在主持人区管。
+  const hostField = formPart(form, 'host-field');
+  if (hostField) hostField.hidden = true;
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit) { submit.textContent = '保存修改'; submit.dataset.submitLabel = '保存修改'; }
+  form.dataset.memberId = m.member_id || m.id;
+  // 下拉数据若已加载，先用缓存把模板里空的下拉填好，再灌入成员当前值。
+  fillEditorSelectsFromCache(form);
+  fillMemberEditor(form, m);
+  // 联动：克隆表单的引擎/模型/input-mode 各自独立。
+  const modeSel = formField(form, 'input_mode');
+  if (modeSel) modeSel.onchange = () => syncSessionFieldIn(form);
+  const modelSel = formField(form, 'model');
+  if (modelSel) modelSel.onchange = () => syncModelFieldIn(form);
+  form.onsubmit = (event) => submitMemberEditor(event, form, m);
+  return form;
+}
+
+/** 编辑表单提交：构造 body 走 PATCH，逻辑与添加表单共用 memberBodyFromForm。 */
+async function submitMemberEditor(event, form, m) {
+  event.preventDefault();
+  clearError();
+  const button = form.querySelector('button[type="submit"]');
+  const mid = m.member_id || m.id;
+  if (button) { button.disabled = true; button.textContent = '保存中…'; }
+  try {
+    if (!room) throw new Error('请先选一个房间');
+    const body = memberBodyFromForm(form, true);
+    await api(`/${encodeURIComponent(room)}/members/${encodeURIComponent(mid)}`,
+      { method: 'PATCH', body });
+    await select(room);
+    setNotice(`@${m.display_name || ''} 的设置已保存。`);
+  } catch (err) {
+    showError(err);
+  } finally {
+    if (button) { button.disabled = false; button.textContent = button.dataset.submitLabel || '保存修改'; }
+  }
+}
+
+/** 构造一张成员卡片的摘要行（名字/徽标/状态），点击 header 即展开详情。 */
+function memberCardSummary(m, cardId) {
+  const head = el('summary', 'member-card-head');
+  head.appendChild(el('span', 'member-card-name', '@' + m.display_name));
+  // 输入方式徽标：这个角色怎么说话，弱化处理。
+  head.appendChild(el('span', 'badge', m.is_host ? '主持人' : INPUT_MODE_LABELS[inputModeOf(m)] || inputModeOf(m)));
+  if (m.muted) head.appendChild(el('span', 'badge badge-muted', '已禁言'));
+  const st = memberStatus(m);
+  const status = el('span', 'member-status', st.label);
+  status.dataset.status = st.key;
+  head.appendChild(status);
+  // 消费游标：被打断时这个 #N 不动，就是"增量边界没回退"的证据。
+  const cursor = el('span', 'muted', `已消费至 #${Number(m.last_input_seq || 0)}`);
+  head.appendChild(cursor);
+  if (m.tts_engine || m.tts_voice) {
+    head.appendChild(el('span', 'muted member-voice',
+      `🔊 ${m.tts_engine || '默认'}${m.tts_voice ? ' · ' + m.tts_voice : ''}`));
+  }
+  return head;
+}
+
+/** 生成一张完整的成员卡片（<li> 包 <details>：摘要 + 独立编辑表单）。 */
+function buildMemberCard(m) {
+  const li = el('li', 'member-card-wrap');
+  li.dataset.memberId = m.member_id || m.id;
+  const card = el('details', 'member-card');
+  card.appendChild(memberCardSummary(m));
+  const body = el('div', 'member-card-body');
+  const form = cloneMemberEditor(m);
+  if (form) body.appendChild(form);
+  // 卡片内的动作：禁言/移除。主持人自己不在这里出现，所以禁言恒可用。
+  const actions = el('div', 'member-card-actions');
+  const mute = el('button', 'link member-mute', m.muted ? '解除禁言' : '禁言');
+  mute.type = 'button';
+  mute.setAttribute('aria-pressed', m.muted ? 'true' : 'false');
+  mute.title = m.muted ? '解除禁言：下次被点名会补齐未读内容' : '禁言：他不再读取房间内容，也不再被投递';
+  mute.onclick = (e) => { e.preventDefault(); setMemberMuted(m, !m.muted).catch(showError); };
+  actions.appendChild(mute);
+  const remove = el('button', 'link', '移除');
+  remove.type = 'button';
+  remove.onclick = (e) => { e.preventDefault(); removeMember(m).catch(showError); };
+  actions.appendChild(remove);
+  body.appendChild(actions);
+  card.appendChild(body);
+  li.appendChild(card);
+  return li;
+}
+
 function renderMembers() {
   const list = $('members');
   list.replaceChildren();
-  $('members-empty').hidden = members.length > 0;
-  for (const m of members) {
-    const li = el('li', 'member');
-    li.appendChild(el('span', 'member-name', '@' + m.display_name));
-    // 主持人单独给个 badge 类：点名制下「谁是主持人」决定谁在主导对话；
-    // 输入方式是「这个角色怎么说话」，用弱化的第二枚徽标，别和主持人抢注意力。
-    // 注意：role 只是派生镜像，这里一律用 is_host / input_mode 判断。
-    li.appendChild(el('span', m.is_host ? 'badge badge-host' : 'badge',
-      m.is_host ? '主持人' : INPUT_MODE_LABELS[inputModeOf(m)] || inputModeOf(m)));
-    // 禁言徽标：这一行的状态一眼可见，不用去点开才知道他为什么不动。
-    if (m.muted) li.appendChild(el('span', 'badge badge-muted', '已禁言'));
-    // 语音室状态徽标：让观众一眼看出谁在说、谁在听、谁被跳过/打断。
-    const st = memberStatus(m);
-    const status = el('span', 'member-status', st.label);
-    status.dataset.status = st.key;
-    li.appendChild(status);
-    // 增量边界可观测：该成员已消费到哪条 seq（被打断时这个 N 不动，就是证据）。
-    li.appendChild(el('code', 'muted', `已消费至 #${Number(m.last_input_seq || 0)}`));
-    // 会话只对模型成员有意义；话筒成员显示「话筒输入」，否则看起来像配置漏了。
-    li.appendChild(el('code', 'muted', inputModeOf(m) === 'model'
-      ? (m.session_key || '（无会话）') : '话筒输入（无会话）'));
-    // 人格摘要挂在 title 上：房间里字太多会盖过转录，不做展开。
-    if (m.character) {
-      const persona = el('code', 'muted', `人格：${String(m.character).slice(0, 12)}…`);
-      persona.title = m.character + (m.background ? `\n\n知识背景：${m.background}` : '');
-      li.appendChild(persona);
-    }
-    // 有 TTS 配置就把引擎/音色标出来：房间里每个人该用什么声音读，
-    // 不看成员表单根本不知道。
-    if (m.tts_engine || m.tts_voice) {
-      const voice = el('span', 'muted member-voice',
-        `🔊 ${m.tts_engine || '默认'}${m.tts_voice ? ' · ' + m.tts_voice : ''}`);
-      li.appendChild(voice);
-    }
-    // 禁言/解除：主持人不能禁言自己（他自己的开关是「话筒」）。
-    if (!m.is_host) {
-      const mute = el('button', 'link member-mute', m.muted ? '解除禁言' : '禁言');
-      mute.type = 'button';
-      mute.setAttribute('aria-pressed', m.muted ? 'true' : 'false');
-      mute.title = m.muted
-        ? '解除禁言：下次被点名会补齐禁言期间的未读内容'
-        : '禁言：他不再读取房间内容，也不再被投递';
-      mute.onclick = () => setMemberMuted(m, !m.muted).catch(showError);
-      li.appendChild(mute);
-    }
-    // 编辑：把已配好的角色（含主持人）载回表单改设置，保存走 PATCH。
-    const edit = el('button', 'link member-edit', '编辑');
-    edit.type = 'button';
-    edit.title = `修改 @${m.display_name} 的名称、输入方式、人格、会话与音色`;
-    edit.onclick = () => startEditMember(m);
-    li.appendChild(edit);
-    const remove = el('button', 'link', '移除');
-    remove.type = 'button';
-    remove.onclick = () => removeMember(m).catch(showError);
-    li.appendChild(remove);
-    list.appendChild(li);
-  }
+  // 主持人独立成区，不再混在成员列表里。
+  const agents = members.filter((m) => !m.is_host);
+  $('members-empty').hidden = agents.length > 0;
+  for (const m of agents) list.appendChild(buildMemberCard(m));
   // 对话框不再显示「可寻址：@a、@b…」清单：点主屏幕上的头像就是点名，
   // 名字只在图标栏里出现一次（见 requestSpeech / renderLiveRail）。
+  renderHostAgent();
+}
+
+/** 主持人（最多一个）单独渲染在「主持人」区；没配主持人成员就给一句提示。 */
+function renderHostAgent() {
+  const slot = $('host-agent-slot');
+  if (!slot) return;
+  slot.replaceChildren();
+  const host = hostMember();
+  if (!host) {
+    slot.appendChild(el('p', 'muted', '还没有主持人成员。要让人对着对话框/话筒主持，添加角色时勾「设为主持人」。'));
+    return;
+  }
+  slot.appendChild(buildMemberCard(host));
 }
 
 /** 从 profile_json 里取回该成员绑定的外部音源设备（编辑时回填）。 */
@@ -2695,6 +3111,10 @@ async function postSpeak(action) {
  * 仍然保留 datalist 供「自定义」兜底：拉不到也不至于没法输入。
  */
 const MODEL_CUSTOM = '__custom__';
+// 模型/引擎清单缓存：编辑表单是多份克隆，加载一次后各副本共用这些数据填下拉。
+let modelCatalogCache = null;
+let engineCatalogCache = null;
+let audioDeviceCache = null;
 
 async function loadModels() {
   const sel = $('member-model');
@@ -2707,6 +3127,7 @@ async function loadModels() {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     const items = (data.items || []).filter((item) => item && item.id);
+    modelCatalogCache = data;
     if (sel) {
       const keep = sel.value;
       sel.replaceChildren();
@@ -2760,6 +3181,8 @@ async function loadModels() {
     if (hint) hint.textContent = '读不到模型库（gateway 未连接）：可选「自定义」手输';
   }
   syncModelField();
+  // 编辑表单可能比模型库先渲染：数据到位后给所有副本补下拉。
+  refreshEditorSelects();
 }
 
 /** 选了「自定义…」才露出文本框；其它情况把下拉值镜像进隐藏输入。 */
@@ -2981,6 +3404,10 @@ async function select(id) {
   renderSpeakOrder();
   // 语音队列同样按房间隔离：上一间没播完的直接丢掉，新房间历史不补播。
   resetVoice();
+  // 视频设备也是按房间记忆的：换房间先关掉上一间的流，再把这间房
+  // 上次选过的设备带出来（没选过就停在占位项，由主持人明确选）。
+  stopVideo();
+  loadVideoDevices().catch(() => {});
   // 队列按房间隔离：切房间清掉上一间没说完的排队；输出窗口读控制页同步的状态。
   if (!outputMode) {
     speechQueue = [];
@@ -3069,6 +3496,16 @@ function connectStream(id) {
     clearMirrorDraft();
     refreshRoom().catch(showError);
   });
+  // 别的窗口（或 CLI）清屏后，本窗口也立刻清干净：不清的话字幕还挂在
+  // 屏幕上，主持人以为没生效，又点一次按钮。
+  stream.addEventListener('room.messages_cleared', () => {
+    revision += 1;
+    clearLiveCaption();
+    resetVoice();
+    stopVoice();
+    loadTranscript().catch(showError);
+    refreshRoom().catch(showError);
+  });
 }
 
 async function removeMember(m) {
@@ -3113,6 +3550,7 @@ async function loadEngines() {
     return;  // 引擎列表是增强信息，失败不该挡住添加成员
   }
   enginesLoaded = true;
+  engineCatalogCache = data;
   const engineSel = $('tts-engine');
   const voiceSel = $('tts-voice');
   for (const eng of (data.engines || [])) {
@@ -3147,6 +3585,8 @@ async function loadEngines() {
       voiceSel.appendChild(opt);
     }
   }
+  // 编辑表单的引擎/音色下拉也用这批数据补齐。
+  refreshEditorSelects();
 }
 
 /* ========================== 实时语音输入 ==========================
@@ -3173,11 +3613,11 @@ async function loadEngines() {
 const ASR_ENGINE_KEY = 'pilotv-asr-engine';
 const ASR_MIRROR_KEY = 'pilotv-asr-mirror';
 const ASR_ENGINES = {
-  browser: { label: '浏览器实时识别', hint: '逐字上屏 · 走系统语音服务' },
-  'qwen3-remote': { label: 'Qwen3-ASR（leo-mac）', hint: '整句出字 · 数据只在自有机器间' },
-  local: { label: '本机 SenseVoice', hint: '完全离线 · 较慢' },
+  'local-input': { label: '本地输入法', hint: '系统 IME 语音输入（豆包/微软拼音等）' },
+  'edge-tts': { label: 'Edge TTS', hint: '微软语音识别 · 逐字上屏' },
+  'qwen4-asr': { label: 'Qwen4 ASR', hint: '通义千问语音 · 整句出字' },
 };
-let asrEngine = 'browser';   // 当前引擎
+let asrEngine = 'local-input';   // 当前引擎，默认本地输入法
 let asrRunning = false;      // 是否正在采集/识别
 let asrText = '';            // 本次会话已定稿的文字（不含输入框原有内容）
 let asrBase = '';            // 开始识别时输入框里已有的内容
@@ -3204,7 +3644,7 @@ function syncAsrEngineUi() {
   const sel = $('asr-engine');
   if (sel && sel.value !== asrEngine) sel.value = asrEngine;
   const hint = $('asr-engine-hint');
-  const info = ASR_ENGINES[asrEngine] || ASR_ENGINES.browser;
+  const info = ASR_ENGINES[asrEngine] || ASR_ENGINES['local-input'];
   if (hint) hint.textContent = info.hint;
   const mirror = $('asr-mirror');
   if (mirror) mirror.checked = mirrorOn;
@@ -3277,7 +3717,7 @@ function previewAsrText(pending) {
 function setAsrUi(on) {
   const btn = $('record');
   const state = $('record-state');
-  const info = ASR_ENGINES[asrEngine] || ASR_ENGINES.browser;
+  const info = ASR_ENGINES[asrEngine] || ASR_ENGINES['local-input'];
   if (btn) {
     btn.classList.toggle('recording', on);
     btn.setAttribute('aria-pressed', String(on));
@@ -3285,7 +3725,7 @@ function setAsrUi(on) {
   }
   if (state) {
     state.textContent = on
-      ? `● 实时识别中 · ${info.label}${asrEngine === 'browser' ? '（说完直接落字）' : '（整句出字）'}`
+      ? `● 实时识别中 · ${info.label}${asrEngine === 'edge-tts' ? '（说完直接落字）' : '（整句出字）'}`
       : (asrText ? `已转写 ${asrText.length} 字` : '');
   }
   document.body.classList.toggle('asr-live', on);
@@ -3418,7 +3858,7 @@ function onSpeechError(event) {
     finishAsr(false);
     return;
   }
-  const fallback = asrEngine === 'browser' ? 'qwen3-remote' : 'local';
+  const fallback = asrEngine === 'edge-tts' ? 'qwen4-asr' : 'local-input';
   console.warn('[asr] 浏览器识别失败，降级到', fallback, kind);
   showError(new Error(`浏览器语音服务不可用（${kind}），已切到 ${ASR_ENGINES[fallback].label} 重试`));
   asrEngine = fallback;
@@ -3641,9 +4081,9 @@ async function toggleRecord() {
   // 录音前把输入框聚焦：豆包这类系统输入法要往焦点框里上屏，
   // 聚焦之后它的语音输入才会落到我们这张表单里。
   try { $('send').elements.text.focus(); } catch (e) { /* 忽略 */ }
-  if (asrEngine === 'browser') {
+  if (asrEngine === 'edge-tts') {
     if (startBrowserAsr()) return;
-    asrEngine = 'qwen3-remote';
+    asrEngine = 'qwen4-asr';
     syncAsrEngineUi();
   }
   await startVadAsr();
@@ -3711,12 +4151,23 @@ async function blobToWav16k(blob) {
   return new Blob([view], { type: 'audio/wav' });
 }
 
+// UI 下拉是给人看的，后端只认 ""（自动：本地优先、失败回远端）/ local /
+// qwen3-remote。以前把 local-input、qwen4-asr 原样上传，结果 qwen4-asr
+// 走不到远端、还把本地失败后的回退关掉，只报「FunASR 没有产出片段」。
+// 后端也做了同样的别名归一化（兼容老客户端），这里再显式翻一次，契约清楚。
+const ASR_BACKEND_ENGINE = {
+  'local-input': '',            // 默认：交给后端挑，本地不行就用远端
+  'edge-tts': '',               // 浏览器识别走前端；真上传也按自动处理
+  'qwen4-asr': 'qwen3-remote',
+};
+
 /** 把一个音频 blob 送去转写，返回文字。engine 不给就交给后端挑（本地优先）。 */
 async function transcribeBlob(blob, filename, engine) {
   const form = new FormData();
   // 字段名必须是 audio —— 后端 _read_voice_upload 认的就是这个。
   form.append('audio', blob, filename || 'room-voice.webm');
-  if (engine) form.append('engine', engine);
+  const backendEngine = ASR_BACKEND_ENGINE[engine] || '';
+  if (backendEngine) form.append('engine', backendEngine);
   const resp = await fetch('/api/artifacts/voice/transcribe', {
     method: 'POST', credentials: 'same-origin', body: form,
   });
@@ -3815,8 +4266,11 @@ onForm('create', async (data) => {
   // 不这么做，用户会停在空白房间里点「下一位」，拿到一个 409 以为房间没建成。
   setNotice(`房间「${out.room.name}」已创建。下一步：在「房间设置」里加成员`
     + `（第一个建议勾「设为主持人」），再把模型角色加入发言顺序。`);
-  // 添加角色的表单现在收在设置抽屉里：创建完直接把抽屉打开，焦点落到显示名。
+  // 添加角色的表单现在收在设置抽屉的「成员」区：创建完把抽屉和添加面板一起打开，
+  // 焦点落到显示名，让"创建完下一步加人"这条路径一步到位。
   setSettingsOpen(true);
+  const panel = $('add-member-panel');
+  if (panel) panel.open = true;
   const nameInput = $('member') && $('member').querySelector('input[name=display_name]');
   if (nameInput) nameInput.focus({ preventScroll: true });
 });
@@ -3837,13 +4291,22 @@ function syncSessionField() {
     if (!needSession) input.value = '';
   }
   if (hint) {
-    hint.textContent = needSession ? 'model 必填' : '话筒/外部音源不需要会话';
+    hint.textContent = needSession ? 'model 必填' : '话筒/外部音源/安卓 App 不需要会话';
   }
   // 外部音源才显示设备选择：线路输入/虚拟声卡/其它 app 路由进来的音源。
   const audioField = $('audio-device-field');
   if (audioField) audioField.hidden = mode !== 'external_audio';
   const audioSel = $('audio-device-select');
   if (audioSel) audioSel.required = mode === 'external_audio';
+
+  // 安卓 App 专用字段
+  const androidAppField = $('android-app-field');
+  if (androidAppField) androidAppField.hidden = mode !== 'android_app';
+  const androidAppInput = androidAppField ? androidAppField.querySelector('input[name=android_app_package]') : null;
+  if (androidAppInput) androidAppInput.required = mode === 'android_app';
+
+  const adbDeviceField = $('adb-device-field');
+  if (adbDeviceField) adbDeviceField.hidden = mode !== 'android_app';
 }
 
 if ($('member-input-mode')) {
@@ -3855,9 +4318,11 @@ if ($('member-model')) {
   syncModelField();
 }
 
-onForm('member', async (data) => {
-  if (!room) throw new Error('请先选一个房间');
-  const editing = editingMemberId;
+/** 从一张成员表单（添加表单或编辑副本）组装提交 body。
+ *  editing=true 时保留人格/背景的空串（显式清空），并沿用会话/模型旧值口径。
+ */
+function memberBodyFromForm(form, editing) {
+  const data = Object.fromEntries(new FormData(form));
   // 模型取值：下拉选的是库里的 id；选「自定义」才读文本框。
   // 空值 = 不指定（用会话默认模型），由下面的"空值删除"循环剔掉。
   const pickedModel = (data.model || '').trim();
@@ -3876,6 +4341,9 @@ onForm('member', async (data) => {
     model,
     tts_engine: (data.tts_engine || '').trim(),
     tts_voice: (data.tts_voice || '').trim(),
+    // 安卓 App 专用字段
+    android_app_package: (data.android_app_package || '').trim(),
+    adb_device_id: (data.adb_device_id || '').trim(),
   };
   // 外部音源成员把绑定的设备塞进 profile_json（后端把它当自由 JSON 字符串存取），
   // 这样不必为音源设备单开一列；编辑时即使清空设备也显式写空对象，覆盖旧绑定。
@@ -3892,6 +4360,16 @@ onForm('member', async (data) => {
   if (!editing) {
     for (const k of ['character', 'background']) if (!body[k]) delete body[k];
   }
+  return body;
+}
+
+onForm('member', async (data) => {
+  if (!room) throw new Error('请先选一个房间');
+  // 现在的 #member 表单只用于「添加角色」；编辑走各卡片里的克隆副本。
+  // editingMemberId 仍保留兼容旧入口（若外部仍调用 startEditMember 也能工作）。
+  const editing = editingMemberId;
+  const form = $('member');
+  const body = memberBodyFromForm(form, !!editing);
   if (editing) {
     await api(`/${encodeURIComponent(room)}/members/${encodeURIComponent(editing)}`,
       { method: 'PATCH', body });
@@ -3899,6 +4377,9 @@ onForm('member', async (data) => {
     await api(`/${encodeURIComponent(room)}/members`, { method: 'POST', body });
   }
   cancelEditMember(); // 清编辑态、reset 表单、恢复「添加角色」文案
+  // 添加表单收进 details：加完就合上，避免它一直占着抽屉。
+  const panel = $('add-member-panel');
+  if (panel) panel.open = false;
   await select(room);
   setNotice(editing ? '角色设置已保存。' : '角色已添加。');
 });
@@ -4034,21 +4515,70 @@ $('mic-toggle').onclick = () => {
   })();
 };
 
+/** 清屏：删掉房间全部发言历史。字幕、语音队列、点名队列一起清，
+ *  但成员/人格/发言顺序都保留 —— 主持人只是把画面和记录重新开始。 */
+if ($('clear-transcript')) {
+  $('clear-transcript').onclick = () => {
+    if (!room) { setNotice('请先选一个房间'); return; }
+    if (!window.confirm('清除本房间的全部发言历史？字幕、排队语音和点名队列都会清空；成员与设置保留。')) return;
+    const btn = $('clear-transcript');
+    btn.disabled = true;
+    (async () => {
+      try {
+        const out = await api('/' + encodeURIComponent(room) + '/messages',
+          { method: 'DELETE' });
+        // 本地立刻清，不等 SSE / 10 秒轮询，点完立刻看到干净画面。
+        revision += 1;                       // 让在途的 loadTranscript 结果作废
+        $('messages').replaceChildren();
+        $('messages-empty').hidden = false;
+        renderCaption([]);
+        clearLiveCaption();
+        asrText = '';
+        asrBase = ($('send').elements.text.value || '').trim();
+        resetVoice();
+        stopVoice();
+        if (!outputMode) {
+          speechQueue = [];
+          speechActiveId = '';
+          speechAwaitingSeen = false;
+          writeSpeechQueueState();
+        }
+        setNotice(`已清空 ${Number(out && out.removed) || 0} 条发言记录；成员与设置保留。`);
+        await loadTranscript();
+        refreshRoom().catch(showError);
+      } catch (err) {
+        showError(err);
+      } finally {
+        btn.disabled = false;
+      }
+    })();
+  };
+}
+
 /** 横屏 / 竖屏：切布局并默认打开独立输出窗口，状态记在 localStorage。 */
 $('toggle-orientation').onclick = () => {
   applyOrientation(orientationMode === 'landscape' ? 'portrait' : 'landscape',
     { openOutput: true });
 };
 
+/** 画面缩放：只改控制页这块预览（输出窗口永远整窗铺满，OBS 构图不受影响）。 */
+if ($('stage-zoom')) {
+  $('stage-zoom').onchange = () => applyStageZoom($('stage-zoom').value);
+}
+
 /** 输出窗口：控制页弹出它；窗口内按钮是全屏和关闭。 */
 $('open-output').onclick = openOutputWindow;
 
 // 自由布局开关：三块图层可拖可缩放可调前后层（位置按房间记住）。
+// 两个入口（🖥 显示菜单 / 设置 → 画面与舞台）共用同一个状态，按哪个都一样。
 if ($('toggle-free-layout')) {
   $('toggle-free-layout').onclick = () => {
     applyStageFree(!stageFree);
     closeStageMenus(null);
   };
+}
+if ($('stage-edit-settings')) {
+  $('stage-edit-settings').onclick = () => applyStageFree(!stageFree);
 }
 $('output-fullscreen').onclick = toggleOutputFullscreen;
 $('output-close').onclick = () => window.close();
@@ -4068,8 +4598,13 @@ async function refreshAudioDevices() {
     value: d.deviceId,
     label: d.label || `音频输入 ${i + 1}`,
   }));
+  audioDeviceCache = items;
   setSelectOptions($('audio-input-device'), items, '（默认设备）');
   setSelectOptions($('audio-device-select'), items, '（默认设备）');
+  // 编辑表单的音源设备下拉也补齐（外部音源成员用）。
+  for (const form of document.querySelectorAll('form.member-editor')) {
+    setSelectOptions(formField(form, 'audio_device'), items, '（默认设备）');
+  }
   if (audioInputDeviceId) {
     for (const id of ['audio-input-device', 'audio-device-select']) {
       const sel = $(id);
@@ -4090,8 +4625,17 @@ $('live-main-pin').onclick = (event) => {
 
 $('video-device').onchange = () => {
   videoDeviceId = $('video-device').value;
+  rememberVideoDevice(videoDeviceId);
+  if (!videoDeviceId) {
+    // 选回占位项 = 明确取消设备：不能让已经开着的流继续冒充"选好了"。
+    if (videoStream) stopVideo();
+    setNotice('已取消视频设备选择：打开视频前需要重新选定摄像头 / 采集卡。');
+    return;
+  }
   // 换设备要重开流：getUserMedia 不能在已开的流上切设备。
+  // 没开视频时只记住选择，等主持人从「显示 → 视频」明确启用。
   if (videoStream) startVideo().catch(showError);
+  else setNotice('视频设备已选好：现在可以从「🖥 显示 → 🎥 视频」打开画面。');
 };
 
 /* ---- 主持人画面图：按钮选图 / 直接把图拖到画面上 ----
@@ -4144,12 +4688,20 @@ if (!outputMode && $('live-main')) {
 
 // 插拔采集卡/摄像头/虚拟声卡后设备名会变，列表跟着刷新。
 if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
-  navigator.mediaDevices.addEventListener('devicechange', () => {
-    if (videoStream) loadVideoDevices().catch(() => {});
+  navigator.mediaDevices.addEventListener('devicechange', async () => {
+    const before = videoDeviceId;
+    await loadVideoDevices().catch(() => {});
+    // 选中的设备被拔掉：立刻停流，不能让"视频还开着但画面冻住"骗过主持人。
+    if (videoStream && videoDeviceId !== before) {
+      stopVideo();
+      setNotice('视频设备已断开：请重新选定摄像头 / 采集卡后再打开视频。');
+    }
     refreshAudioDevices().catch(() => {});
   });
 }
 // 首次枚举：此时麦克风可能未授权、label 为空；用户点录音授权后会再触发 devicechange。
+// 视频设备不等开视频才列 —— 设置抽屉一打开就要能看到并选择。
+loadVideoDevices().catch(() => {});
 refreshAudioDevices().catch(() => {});
 
 document.addEventListener('keydown', (event) => {

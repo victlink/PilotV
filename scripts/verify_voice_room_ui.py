@@ -226,13 +226,81 @@ def main():
         # 主题令牌：浅色默认 + html.dark
         ":root {", "html.dark {", "--panel-2", "#speak-interrupt",
         # 第三轮（直播形态）：舞台解剖 + 横竖屏 + 禁言态
-        ".live-main", ".live-tile", ".live-controls", ".live-rail",
+        ".live-main", ".live-tile", ".stage-scroll", ".live-rail",
         "html.orient-landscape", "html.orient-portrait",
         'data-status="muted"',
         # 独立输出窗口：只留画面，隐藏聊天/控制条，工具条 hover 才显现
         "html.room-output", "body.output #messages-wrap",
-        "body.output .live-controls", "#output-bar",
+        "body.output .stage-scroll", "#output-bar",
     ])
+    # 第七轮：对话框上方的"成员/图层"两个框撤掉、设置项收进设置抽屉；
+    # 画布预览与独立输出窗口一致（默认锁布局），可调缩放比例、可切横竖屏；
+    # 点头像 = 三态开关（未发言→请他发言 / 有人在说→排队 / 已在说或在排→取消）。
+    check("rooms.html", text["html"], [
+        'id="stage-scroll"', 'id="stage-zoom"', "画面与舞台",
+        'value="1">适应窗口',
+    ])
+    check("rooms.js", text["js"], [
+        "function toggleSpeech", "function enqueueSpeech",
+        "function cancelQueuedSpeech", "function cancelSpeakingSpeech",
+        "function speakingMemberId", "function applyStageZoom",
+        "STAGE_ZOOM_KEY", "pilotv-stage-zoom-v1",
+        "speak/interrupt",
+    ])
+    check("rooms.css", text["css"], [
+        ".stage-scroll", ".stage-menu-panel .menu-field", ".stage-settings-row",
+    ])
+    # 视频设备先选后开：设置里给占位项，startVideo 必须有 exact deviceId 闸门。
+    # video:true 的"浏览器自己挑默认设备"会挑中笔记本摄像头而不是采集卡。
+    check("rooms.js", text["js"], [
+        "请选择摄像头 / 采集卡…",
+        "video: { deviceId: { exact: videoDeviceId } }",
+        "VIDEO_DEVICE_KEY",
+        "请先到「设置 → 主持人 → 摄像头 / 采集卡」选定视频设备",
+    ])
+    if "video: true" in text["js"]:
+        failures.append("rooms.js: 视频开关又退回 video:true（没选设备也会开默认摄像头）")
+    # 主画面拖动/缩放的显式入口在设置里；输出窗口强制只读。
+    check("html", text["html"], ['id="stage-edit-settings"'])
+    check("js", text["js"], [
+        "stage-edit-settings", "stageFree && !outputMode",
+        "data-layer-grip", "data-layer-resize",
+    ])
+    # 清屏：只删消息会让 seq 归零但 last_input_seq 留着，房间从此不再投递。
+    check("html", text["html"], ['id="clear-transcript"'])
+    check("js", text["js"], [
+        "room.messages_cleared",
+        "'/messages'", "method: 'DELETE'",
+        "speechQueue = []", "resetVoice()",
+    ])
+    check("console", text["console"], [
+        'r.add_delete("/api/artifacts/rooms/{rid}/messages", api_room_clear_messages)',
+    ])
+    check("store", text["store"], [
+        "def clear_room_messages",
+        "UPDATE room_members SET last_input_seq=0",
+        "room.messages_cleared",
+    ])
+    # 回归闸门：图层条与成员/媒体控件必须待在设置抽屉里 —— 回到对话框上方
+    # 就等于把这轮删掉的两条框又加回来了。
+    html_text = text["html"]
+    drawer_at = html_text.find('id="settings-drawer"')
+    for needle, label in (('id="stage-layerbar"', "图层条"),
+                          ('id="capacity-badge"', "成员数"),
+                          ('id="video-device"', "视频设备"),
+                          ('id="host-image-btn"', "主持人画面")):
+        at = html_text.find(needle)
+        if at < 0:
+            failures.append(f"rooms.html: 找不到 {needle}")
+        elif drawer_at < 0 or at < drawer_at:
+            failures.append(
+                f"rooms.html: {label} ({needle}) 又跑到了设置抽屉外面"
+                "（会在对话框上方多出一条框）")
+    # 回归闸门：点图标必须是三态开关，不能回到"无脑 push 一条"
+    if "speechQueue.push({ memberId: m.member_id, text });" in js_text \
+            and "function toggleSpeech" not in js_text:
+        failures.append("rooms.js: 点头像又变回无条件入队（连点两下会重复点名）")
+
     # 主题桥：子侧必须校验同源
     if "event.origin !== location.origin" not in js_text:
         failures.append("rooms.js: postMessage 必须校验 event.origin === location.origin")
@@ -308,7 +376,7 @@ def main():
         "@media (max-width: 899px)", "@media (max-width: 600px)",
         "@media (min-width: 900px) and (max-width: 1180px)",
         "@media (max-height: 500px) and (max-width: 899px)",
-        "env(safe-area-inset-bottom)", "touch-action: pan-y",
+        "env(safe-area-inset-bottom)", "touch-action: pan-x pan-y",
     ])
     # 回归闸门：语音只在输出窗口放 —— 控制页一旦也播，两边就是双份声音。
     if "voiceEnabled && autoplayAgent && !outputMode" in text["js"]:

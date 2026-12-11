@@ -2915,6 +2915,31 @@ async def api_room_messages(request):
                   "has_more": has_more, "woke": woke})
 
 
+@_guard
+async def api_room_clear_messages(request):
+    """DELETE /api/artifacts/rooms/{rid}/messages —— 清屏 / 清除发言历史。
+
+    只删消息会留下两个幽灵：成员 last_input_seq 还停在旧高水位（清空后
+    seq 从 1 重来，从此没人再被投递），以及正在跑的 turn 会把清掉的内容
+    回写成"新"消息。所以先让编排器收尾，再由 store 一次性清库 + 清游标。
+    """
+    store = _store_of(request)
+    rid = request.match_info["rid"]
+    if not store.get_room(rid):
+        return _err("房间不存在", 404)
+    orch = request.app.get("artifacts_room_orchestrator")
+    if orch is not None:
+        try:
+            await orch.clear_room_state(rid)
+        except Exception as exc:
+            # 收尾失败不阻止清屏：用户点了清屏就是要立刻干净，
+            # 编排器那边的问题如实带在响应里，别做成静默 500。
+            print(f"[artifacts] 清屏前停止在途发言失败 {rid}: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+    removed = store.clear_room_messages(rid)
+    return _json({"ok": True, "removed": removed, "latest_seq": 0})
+
+
 async def _wait_room_message(store, rid, after_seq, timeout):
     """等这个房间出现 seq > after_seq 的新消息。
 
@@ -3171,6 +3196,48 @@ def voice_asr_status() -> dict:
 # 否则用户会以为自己麦克风坏了。
 _LOCAL_ASR_FORMATS = {".wav", ".mp3", ".flac"}
 
+# 前端下拉是 UI 语义（本地输入法 / Edge TTS / Qwen4 ASR），后端只认三种：
+#   ""            自动：本地优先，本地失败再试远端
+#   "local"       严格本地（API 调用者明确要求不偷换引擎）
+#   "qwen3-remote" 严格远端
+# 以前前端把 UI 值原样上传：qwen4-asr 既走不到远端，又把本地失败后的回退
+# 关掉，用户只看到「FunASR 跑完了但没有产出任何片段」。这里统一归一化，
+# 后端也兼容老客户端直接传 UI 值。
+_VOICE_ASR_ENGINE_ALIASES = {
+    "": "",
+    "auto": "",
+    "local-input": "",
+    "edge-tts": "",
+    "local": "local",
+    "funasr": "local",
+    "qwen4-asr": "qwen3-remote",
+    "qwen3-remote": "qwen3-remote",
+}
+
+
+def normalize_asr_engine(raw) -> str:
+    """把前端 UI 引擎名 / 老客户端的别名翻成后端 ASR 语义。未知值原样返回。"""
+    key = str(raw or "").strip().lower()
+    return _VOICE_ASR_ENGINE_ALIASES.get(key, key)
+
+
+def asr_failure_message(exc, audio_path, remote_tried=False) -> str:
+    """把 FunASR 的内部报错翻成用户能照着做的一句话。
+
+    "FunASR 跑完了但没有产出任何片段" 对主持人毫无指导意义：到底是没说话、
+    音频太短还是格式不对？分开说清楚，避免用户对着一个正常工作的引擎反复点。
+    """
+    text = str(exc)
+    if "没有产出任何片段" in text:
+        text = "这段音频没有识别出文字（可能静音、声音太小或这句话太短）"
+    ext = os.path.splitext(audio_path or "")[1].lower()
+    if ext and ext not in _LOCAL_ASR_FORMATS:
+        text += (f"；本地引擎只支持 {'/'.join(sorted(_LOCAL_ASR_FORMATS))}，"
+                 f"当前是 {ext}")
+    if remote_tried:
+        text += "；远端引擎也没能识别出文字"
+    return text + "。请确认麦克风有声后再试，或在输入框下方换一个识别引擎。"
+
 # 语音上传目录保留多少个文件。
 # 句级流式转写（VAD 分句，一句一个请求）在场时，uploads 每分钟能进十几个文件：
 # 不设上限，一天就是几千个。这里只保留最近的若干个，够复现问题就行 ——
@@ -3217,17 +3284,20 @@ def _prune_voice_uploads(out_dir: str, keep: int = 0) -> int:
         return 0
 
 
-def _voice_error(exc, fallback_status=502):
+def _voice_error(exc, fallback_status=502, message=None):
     """把 ASR/TTS 的 kind 翻成 HTTP 状态码。
 
     unavailable → 503（服务缺东西，重试没用，要先装）
     timeout     → 504
     其它        → 502
     这个映射是对外的：前端按状态码决定是提示用户"去装"还是"再试一次"。
+    message 用来替换面向用户的文案（比如把引擎内部术语翻成人话），状态码
+    仍从 exc.kind 推，前端据它做的判断不受影响。
     """
     kind = getattr(exc, "kind", "")
     status = {"unavailable": 503, "timeout": 504}.get(kind, fallback_status)
-    return _err(str(exc), status, kind=kind or "failed")
+    return _err(str(exc) if message is None else message,
+                status, kind=kind or "failed")
 
 
 @_guard
@@ -3261,7 +3331,9 @@ async def api_voice_transcribe(request):
       · multipart/form-data 带 audio 字段（浏览器录音直接 POST 文件）
       · JSON 带 audio_path（已经落盘的文件，比如 agent 侧生成的）
 
-    engine 字段可选："local"（默认，FunASR）或 "qwen3-remote"。
+    engine 字段可选（见 normalize_asr_engine）：留空 = 本地优先失败回远端；
+    "local" = 严格本地；"qwen3-remote" = 严格远端。房间页下拉的
+    local-input / edge-tts / qwen4-asr 都会归一化到这三种语义。
     转写结果**不直接落库**：落哪条房间消息、署名谁，是调用方的决定。
     这里只回文字，前端拿到后填进输入框，用户确认了再发。
     """
@@ -3271,30 +3343,31 @@ async def api_voice_transcribe(request):
     audio_path, filename, fields = data
     # engine 选择：multipart 的 engine 字段与 JSON 的 body.engine 等价，
     # 都由 _read_voice_upload 一并取出（顺序无关，见该函数的说明）。
-    engine = str(fields.get("engine") or "").strip()
+    engine = normalize_asr_engine(fields.get("engine"))
     if engine == "qwen3-remote":
         import voice_qwen3_remote
         try:
             result = await voice_qwen3_remote.transcribe_remote(audio_path)
         except Exception as exc:
-            return _voice_error(exc, 502)
+            return _voice_error(
+                exc, 502,
+                message=f"远端语音识别失败：{exc}。请检查网络/远端服务后再试，"
+                        "或在输入框下方换用本地引擎。")
         return _json({"ok": True, "source_name": filename, **result})
     import voice_asr
-    local_exc = None
     try:
         result = await voice_asr.transcribe(audio_path)
     except voice_asr.AsrError as exc:
-        # 本地 FunASR 挂了（exit 5 / 模型缺失）且**没**指定引擎时回退远端：
+        # 自动模式（房间页默认选项归一化后就是 ""）本地失败要回退远端：
         # 跟 TTS 的默认回退同一哲学 —— 没指定引擎就要"有字"，有字比
-        # "用哪个引擎转出来的字"重要。指定了 local 就尊重选择，不偷换。
-        # 例外变量在 except 块结束时会被 Python 清掉，先存一份普通名字再往下用。
-        local_exc = exc
+        # "用哪个引擎转出来的字"重要。显式 local 才尊重选择、不偷换。
         if engine:
-            return _voice_error(exc)
+            return _voice_error(
+                exc, message=asr_failure_message(exc, audio_path))
         try:
             import voice_qwen3_remote
             result = await voice_qwen3_remote.transcribe_remote(audio_path)
-        except Exception as remote_exc:
+        except Exception:
             # 两边都不行时，**格式**最可能是真凶：本地引擎只吃 wav/mp3/flac，
             # 浏览器 MediaRecorder 默认吐 webm/opus。这时把上游那串带 exe
             # 路径的日志原样丢给用户没有意义，换成一句能照做的中文。
@@ -3305,7 +3378,9 @@ async def api_voice_transcribe(request):
                     + "/".join(sorted(_LOCAL_ASR_FORMATS))
                     + "）：浏览器录音请先在页面上转成 WAV 再上传",
                     415, code="asr-format-unsupported")
-            return _voice_error(local_exc)  # 报本地那个更有用的错
+            return _voice_error(
+                exc, message=asr_failure_message(exc, audio_path,
+                                                  remote_tried=True))
     except Exception as exc:
         return _err(f"转写失败：{exc}", 502, kind="failed")
     return _json({"ok": True, "source_name": filename, **result})
@@ -3920,6 +3995,7 @@ def mount(app, console_root=None):
     r.add_delete("/api/artifacts/rooms/{rid}/members/{mid}", api_room_delete_member)
     r.add_post("/api/artifacts/rooms/{rid}/messages", api_room_post_message)
     r.add_get("/api/artifacts/rooms/{rid}/messages", api_room_messages)
+    r.add_delete("/api/artifacts/rooms/{rid}/messages", api_room_clear_messages)
     r.add_get("/api/artifacts/rooms/{rid}/deliveries", api_room_deliveries)
     r.add_get("/api/artifacts/rooms/{rid}/events", api_room_events)
     r.add_post("/api/artifacts/rooms/{rid}/speak/next", api_room_speak_next)

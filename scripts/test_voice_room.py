@@ -896,5 +896,48 @@ class Qwen3RemoteTests(unittest.TestCase):
         self.assertEqual(ctx.exception.kind, asr.ERR_FAILED)
 
 
+class ClearTranscriptTests(unittest.TestCase):
+    """清屏必须连游标一起清，否则清空后房间再也不发言。"""
+
+    def setUp(self):
+        self.store = make_store()
+        self.room = self.store.create_room(
+            {"name": "清屏测试", "respond_policy": "rollcall"})
+        self.rid = self.room["id"]
+        self.host = self.store.add_room_member(
+            self.rid, {"display_name": "主持人", "role": "host",
+                       "input_mode": "microphone"})
+        self.agent = self.store.add_room_member(
+            self.rid, {"display_name": "小助手", "input_mode": "model",
+                       "session_key": "sk-clear-test"})
+
+    def tearDown(self):
+        self.store.close()
+
+    def test_clear_resets_messages_cursors_and_speak_state(self):
+        self.store.post_room_message(self.rid, {"text": "第一句", "role": "user"})
+        self.store.post_room_message(self.rid, {"text": "第二句", "role": "user"})
+        self.store.record_delivery(self.rid, 1,
+                                   self.agent["member_id"], "completed")
+        self.store.set_member_input_seq(self.rid, self.agent["member_id"], 2)
+        self.store.set_speak_cursor(self.rid, 1)
+
+        removed = self.store.clear_room_messages(self.rid)
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(self.store.room_messages(self.rid), [])
+        self.assertEqual(self.store.room_next_seq(self.rid), 0)
+        self.assertEqual(self.store.room_deliveries(self.rid), [])
+        room = self.store.get_room(self.rid)
+        self.assertEqual(room["speak_cursor"], 0)
+        self.assertEqual(room["speak_state"], "idle")
+        members = {m["member_id"]: m for m in room["members"]}
+        self.assertEqual(
+            members[self.agent["member_id"]]["last_input_seq"], 0)
+
+    def test_clear_is_noop_on_empty_room(self):
+        self.assertEqual(self.store.clear_room_messages(self.rid), 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

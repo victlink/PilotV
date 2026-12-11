@@ -62,7 +62,8 @@ ROOM_ROLES = ("worker", "reviewer", "human", "host")
 #   microphone     人对着话筒说，ASR 转文字落库
 #   external_audio 外部音源（只做枚举，本轮不采集）
 #   model          模型控制，由编排器下发指令让 agent 自己说
-ROOM_INPUT_MODES = ("microphone", "external_audio", "model")
+#   android_app    安卓 App 控制，通过 ADB 操作手机/平板上的 AI App
+ROOM_INPUT_MODES = ("microphone", "external_audio", "model", "android_app")
 # 消息来源盖章：agent=agent 自己回写，human=网页上的人，api=脚本/MCP 调用。
 ROOM_SOURCES = ("agent", "human", "api")
 # 已废弃：会话键要求改由 input_mode 决定（input_mode == 'model' 才必须有会话），
@@ -322,6 +323,34 @@ class EventBus:
 
 
 # --------------------------------------------------------------------- 存储
+
+
+def _member_profile_json(payload: dict, existing=None) -> str | None:
+    """把安卓 App / 音源设备这类成员专属字段并进 profile_json。
+
+    这些字段没有独立列：新增和编辑必须共用同一套合并逻辑。以前只有新增
+    会写，编辑成员时前端明明带了 android_app_package，后端却整包忽略，
+    于是"改了包名"永远不生效，android_app 成员一直退回默认 App。
+    """
+    raw = payload.get("profile_json")
+    if raw is None:
+        raw = existing
+    data = {}
+    if raw:
+        try:
+            data = json.loads(raw) or {}
+        except (json.JSONDecodeError, TypeError):
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    for field in ("android_app_package", "adb_device_id", "audio_device"):
+        if field in payload:
+            value = str(payload.get(field) or "").strip()
+            if value:
+                data[field] = value
+            else:
+                data.pop(field, None)
+    return json.dumps(data, ensure_ascii=False) if data else None
 
 
 class ArtifactStore:
@@ -1435,6 +1464,10 @@ class ArtifactStore:
                 "模型控制（input_mode=model）的成员必须给一个自己的 session_key")
         if input_mode != "model":
             session_key = None
+
+        # 安卓 App / 音源设备字段没有独立列，统一并进 profile_json。
+        profile_json = _member_profile_json(p)
+
         mid = p.get("member_id") or f"m_{uuid.uuid4().hex[:10]}"
         role_mirror = _role_mirror(is_host, input_mode)
         ts = now_iso()
@@ -1488,7 +1521,7 @@ class ArtifactStore:
                  input_mode, is_host,
                  (p.get("character") or "").strip() or None,
                  (p.get("background") or "").strip() or None,
-                 (p.get("profile_json") or "").strip() or None, ts))
+                 profile_json, ts))
             self._db.commit()
         self._audit("room.member_added", artifact_id=room_id, actor=name,
                     payload={"member_id": mid, "role": role_mirror,
@@ -1594,8 +1627,8 @@ class ArtifactStore:
                   else (row["character"] if "character" in keys else None)),
                  (p.get("background") if p.get("background") is not None
                   else (row["background"] if "background" in keys else None)),
-                 (p.get("profile_json") if p.get("profile_json") is not None
-                  else (row["profile_json"] if "profile_json" in keys else None)),
+                 _member_profile_json(
+                     p, row["profile_json"] if "profile_json" in keys else None),
                  muted,
                  room_id, member_id))
             self._db.commit()
@@ -2092,6 +2125,38 @@ class ArtifactStore:
                                         "reason": reason or "host_interrupt"})
         return True
 
+    def clear_room_messages(self, room_id: str) -> int:
+        """清屏：删掉本房间所有发言记录，并把增量游标一起归零。
+
+        只 DELETE room_messages 是不够的：新消息会从 seq=1 重新开始，但
+        room_members.last_input_seq 还停在旧的高水位，编排器的增量裁窗会
+        把清空后的所有消息当成"已经读过"，从此谁都不再发言。投递状态也
+        一并清掉，否则界面上还挂着上一次的记录，看着像没清干净。
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COUNT(*) FROM room_messages WHERE room_id=?",
+                (room_id,)).fetchone()
+            count = int(row[0] or 0) if row else 0
+            self._db.execute(
+                "DELETE FROM room_messages WHERE room_id=?", (room_id,))
+            self._db.execute(
+                "DELETE FROM room_deliveries WHERE room_id=?", (room_id,))
+            self._db.execute(
+                "UPDATE room_members SET last_input_seq=0 WHERE room_id=?",
+                (room_id,))
+            self._db.execute(
+                "UPDATE rooms SET speak_cursor=0, speak_state='idle',"
+                " speak_awaiting_member_id=NULL, speak_awaiting_seq=NULL,"
+                " speak_awaiting_consumed_seq=NULL, speak_awaiting_since=NULL,"
+                " updated_at=? WHERE id=?", (now_iso(), room_id))
+            self._db.commit()
+        self._audit("room.messages_cleared", artifact_id=room_id,
+                    payload={"count": count})
+        self.bus.publish("room.messages_cleared",
+                         {"room_id": room_id, "count": count})
+        return count
+
     def reset_speak_round(self, room_id: str) -> dict:
         """主持人显式「再来一轮」：cursor=0、state=idle、清 awaiting；
         不动任何成员的 last_input_seq，也不自动投递。"""
@@ -2475,6 +2540,17 @@ class ArtifactStore:
             (row["background"] if "background" in keys else None) or "")
         out["profile_json"] = (
             (row["profile_json"] if "profile_json" in keys else None) or "")
+        # 把成员专属字段从 profile_json 摊平成顶层字段：编辑表单要回填它们，
+        # 否则"改包名"界面上永远显示空，用户以为没保存成功。
+        profile = {}
+        try:
+            profile = json.loads(out["profile_json"] or "{}") or {}
+        except (json.JSONDecodeError, TypeError):
+            profile = {}
+        if not isinstance(profile, dict):
+            profile = {}
+        for field in ("android_app_package", "adb_device_id", "audio_device"):
+            out[field] = str(profile.get(field) or "")
         # 禁言：老行/缺列按 0（不禁言）。归一成 int 0/1，前端直接当布尔用。
         out["muted"] = 1 if int(
             (row["muted"] if "muted" in keys else 0) or 0) else 0

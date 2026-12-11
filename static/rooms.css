@@ -163,6 +163,15 @@ button.link {
   padding: 0 4px;
   text-decoration: underline;
 }
+/* 清屏是不可逆操作，视觉上和"保存设置"拉开距离，但也别做成吓人的大红块。 */
+button.danger {
+  background: color-mix(in srgb, #d0453f 12%, var(--panel));
+  border-color: color-mix(in srgb, #d0453f 42%, var(--line));
+  color: #b32c27;
+}
+html.dark button.danger { color: #ff9c96; }
+.danger-row { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.danger-row .muted { font-size: 12px; }
 
 :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 
@@ -446,6 +455,31 @@ a { color: var(--link); }
  * 同类功能收进一个下拉，避免一整排按钮挤在标题栏。
  * 面板绝对定位到触发按钮下方，点外部/切换其它菜单时由 JS 关闭。 */
 .stage-menu { position: relative; }
+/* 下拉里的 select 行（画面缩放）：和按钮同宽，样式保持一致。 */
+.stage-menu-panel .menu-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.stage-menu-panel .menu-field select {
+  max-width: 120px;
+  font-size: 12px;
+  padding: 4px 6px;
+}
+/* 设置抽屉「画面与舞台」里的两行挤在一起的小控件。 */
+.stage-settings-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 6px 0 10px;
+}
+
 .stage-menu-panel {
   position: absolute;
   top: calc(100% + 6px);
@@ -504,6 +538,72 @@ a { color: var(--link); }
   font-weight: 600;
 }
 
+/* ---- 设置抽屉：分区 + 可独立展开的成员卡片 ---- */
+/* 三个大区共用一个紧凑的小标题，跟卡片正文拉开层次；不用手风琴，
+   每个 <details> 各自开合，互不牵连。 */
+.settings-subhead {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  color: var(--muted);
+  margin: 14px 0 0;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+#settings-drawer [data-settings-group] > h4 { color: var(--brand); }
+/* 加入按钮收进 details：默认只有一行"＋ 添加角色"，点开才铺开表单。 */
+.add-member-panel { border: 1px dashed var(--line); border-radius: 10px; padding: 8px 10px; }
+.add-member-panel > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--brand);
+  list-style: none;
+}
+.add-member-panel > summary::-webkit-details-marker { display: none; }
+.add-member-panel[open] > summary { margin-bottom: 8px; }
+
+/* 成员卡片：一行摘要（谁/什么状态），点开才是他自己的设置表单。
+   编辑表单是 #member 的副本，克隆时所有 name 保留、id 改为带后缀。 */
+.member-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.member-card-wrap + .member-card-wrap { margin-top: 6px; }
+.member-card > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.member-card > summary::-webkit-details-marker { display: none; }
+.member-card > summary:hover { background: color-mix(in srgb, var(--brand) 6%, transparent); }
+/* 展开箭头：用现成的强调色，不引额外图标资源。 */
+.member-card > summary::before {
+  content: '▸';
+  color: var(--muted);
+  font-size: 11px;
+  transition: transform .12s ease;
+}
+.member-card[open] > summary::before { transform: rotate(90deg); }
+.member-card .member-card-name { font-weight: 600; }
+.member-card .member-card-spacer { flex: 1 1 auto; }
+.member-card .member-card-body {
+  padding: 4px 10px 12px;
+  border-top: 1px solid var(--line);
+}
+/* 卡片里的表单紧凑一点：它是二级内容，不该比摘要还抢眼。 */
+.member-card .member-editor { display: grid; gap: 8px; }
+.member-card .member-editor h5 { margin: 4px 0 0; }
+/* agent-slot（主持人区）与 members 列表同款卡片，复用上面样式。 */
+.agent-slot:empty { display: none; }
+
 /* 成员表单的提交/取消编辑同一行，取消按钮低调一点。 */
 .member-form-actions { display: flex; align-items: center; gap: 10px; }
 
@@ -521,15 +621,36 @@ a { color: var(--link); }
    百分比）由 rooms.js 写内联样式，控制页与独立输出窗口读同一份。
    画布按横竖屏给出真实播出比例：竖屏 9:16、横屏 16:9。
    ========================================================================== */
+/* 画布外面的滚动容器。画布尺寸由 fitStage() 写内联（含缩放比例）：
+   放大到超过「适应窗口」时在这里滚，不会把整页撑宽。 */
+.stage-scroll {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  width: 100%;
+  flex: 0 0 auto;
+  padding: 4px 0 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.stage-scroll > #stage { flex: 0 0 auto; }
+body.output .stage-scroll {
+  display: block;
+  width: 100vw;
+  height: 100vh;
+  padding: 0;
+  overflow: visible;
+}
+
 #stage {
-  /* 画布高度：给页头 + 图层条 + 输入框留出位置，同时保证右下角缩放手柄
+  /* 画布高度：给页头 + 输入框留出位置，同时保证右下角缩放手柄
      一定落在视口内（用纯 vh 算的时候手柄会掉到视口外，点都点不到）。 */
   --stage-h: min(70vh, calc(100vh - 280px));
   position: relative;
   display: block;
   width: min(100%, calc(var(--stage-h) * 9 / 16));
   height: var(--stage-h);
-  margin: 10px auto 12px;
+  margin: 0;
   border: 1px solid var(--line);
   border-radius: 14px;
   overflow: hidden;
@@ -1034,22 +1155,6 @@ html.mic-live #stage .live-main::after { opacity: 1; }
 .live-tile.is-main .tile-name::after { content: ' · 主位'; font-weight: 400; color: var(--muted); }
 
 /* 主持控制条：话筒 / 横竖屏 / 人数 / 视频设备。 */
-.live-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--panel);
-}
-.live-controls select {
-  max-width: 220px;
-  font-size: 12px;
-  padding: 4px 8px;
-}
-.live-controls .muted { font-size: 12px; }
 .capacity-badge {
   font-size: 12px;
   padding: 2px 10px;
@@ -1291,6 +1396,35 @@ html.stage-free .stage-caption.is-empty::before {
 .composer-send:disabled { opacity: 0.4; cursor: not-allowed; }
 .audio-device-pick select { max-width: 240px; font-size: 12px; }
 
+/* ---- STT 引擎选择栏（常显在输入框下方） ---- */
+.composer-stt-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px 8px;
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.stt-engine-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.stt-engine-label select {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  max-width: 220px;
+}
+#asr-engine-hint {
+  font-size: 11px;
+  opacity: 0.7;
+}
+
 /* ---- 房间设置抽屉 ---- */
 #settings-drawer {
   position: fixed;
@@ -1382,17 +1516,6 @@ html.room-transparent .live-tile {
   border-color: rgba(255, 255, 255, .18);
   color: #fff;
 }
-html.room-transparent .live-controls {
-  background: rgba(0, 0, 0, .42);
-  border-color: rgba(255, 255, 255, .16);
-  backdrop-filter: blur(2px);
-}
-html.room-transparent .live-controls select {
-  background: rgba(255, 255, 255, .10);
-  border-color: rgba(255, 255, 255, .22);
-  color: #fff;
-}
-html.room-transparent .live-controls .muted,
 html.room-transparent .live-rail-empty { color: rgba(255, 255, 255, .75); }
 html.room-transparent .tile-name { color: #fff; }
 html.room-transparent .tile-status { color: rgba(255, 255, 255, .75); }
@@ -1479,6 +1602,11 @@ html.room-transparent .drawer-section h5,
 html.room-transparent .drawer-head h3,
 html.room-transparent #settings-drawer label { color: rgba(255, 255, 255, .85); }
 html.room-transparent .member { color: #fff; }
+html.room-transparent .member-card { background: rgba(255, 255, 255, .06); border-color: rgba(255, 255, 255, .18); }
+html.room-transparent .member-card > summary { color: #fff; }
+html.room-transparent .member-card .member-card-body { border-color: rgba(255, 255, 255, .14); }
+html.room-transparent .add-member-panel { border-color: rgba(255, 255, 255, .28); }
+html.room-transparent .settings-subhead { border-top-color: rgba(255, 255, 255, .2); color: rgba(255, 255, 255, .7); }
 html.room-transparent .speak-order-item { background: rgba(255, 255, 255, .10); border-color: rgba(255, 255, 255, .18); color: #fff; }
 html.room-transparent .badge,
 html.room-transparent .member-status { background: rgba(255, 255, 255, .12); border-color: rgba(255, 255, 255, .2); color: rgba(255, 255, 255, .85); }
@@ -1508,7 +1636,6 @@ body.output #send,
 body.output #settings-drawer,
 body.output #stage-switches,
 body.output .room-head,
-body.output .live-controls,
 body.output .live-main-bar {
   display: none !important;
 }
@@ -1739,16 +1866,13 @@ body.output #stage-layerbar { display: none !important; }
 body.output .stage-caption.is-empty { display: none !important; }
 
 /* ---- 图层条 ---- */
+/* 图层顺序是设置项（在「设置 → 画面与舞台」里），不再横在画布上方。 */
 .stage-layerbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: center;
-  margin: 0 0 12px;
-  padding: 8px 12px;
-  border: 1px dashed var(--line);
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
   border-radius: 10px;
-  background: var(--panel);
+  background: var(--panel-2);
   font-size: 12px;
 }
 .stage-layerbar[hidden] { display: none !important; }
@@ -1801,10 +1925,10 @@ body.embed #toggle-rooms,
 body.embed #close-rooms { display: none !important; }
 #rooms-scrim { display: none; }
 
-/* 默认允许纵向 swipe 滚页面：原来 #stage 写死 touch-action: none，手机上
-   手指按在舞台上就再也滚不动页面（舞台几乎占满一屏）。
+/* 默认允许 swipe 滚页面 / 滚缩放后的预览：原来 #stage 写死 touch-action: none，
+   手机上手指按在舞台上就再也滚不动页面（舞台几乎占满一屏）。
    拖动只从几个小抓手开始，所以把 none 收到抓手自己身上就够了。 */
-#stage { touch-action: pan-y; }
+#stage { touch-action: pan-x pan-y; }
 .layer-grip,
 .layer-pan,
 .layer-resize { touch-action: none; }
@@ -1885,7 +2009,8 @@ body.embed #close-rooms { display: none !important; }
   .stage-switches .switch { padding: 4px 8px; font-size: 11px; }
 
   /* 画布：尺寸由 fitStage() 写内联，这里只收紧留白/圆角。 */
-  #stage { margin: 6px auto 8px; border-radius: 10px; }
+  #stage { margin: 0; border-radius: 10px; }
+  .stage-scroll { padding: 6px 0 8px; }
 
   /* 图层条：窄屏改成横向滚动一行，别折成三行吃掉画布高度。
      标题那行字（"图层（层号越大越靠前）"）在手机上纯属占地方，藏掉。 */
@@ -1964,7 +2089,16 @@ body.embed #close-rooms { display: none !important; }
   .live-controls { display: none; }     /* 视频设备/成员数：横屏手机上不常用 */
   /* 水平 margin 必须写 0：基样式的 `margin: ... auto ...` 在 flex 里会吃掉
      全部剩余空间，把舞台和输入框推到屏幕两头（中间空一大片）。 */
-  #stage { flex: 0 0 auto; margin: 4px 0 6px; }
+  #stage { flex: 0 0 auto; margin: 0; }
+  /* 画布外面多了一层滚动容器：分栏时它得按内容宽度当 flex 项，
+     基样式的 width:100% 会把输入框挤到第二行（看着像分栏没生效）。 */
+  .stage-scroll {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+    padding: 2px 0;
+  }
   #send {
     /* 宽度写死 300px 并且 min-width: 0：flex 的自动最小尺寸会用输入框的
        max-content（约 414px），一撑就把整列挤到第二行去了。 */
@@ -1980,6 +2114,11 @@ body.embed #close-rooms { display: none !important; }
   }
   #send .composer-text,
   #send .composer-box { min-width: 0; }
+  /* 输入框下方的「语音识别引擎」条：窄列里那行 nowrap 的 label + 220px 的
+     select 会把 300px 宽的输入框撑出屏幕（844×390 实测溢出 19px）。 */
+  #send .composer-stt-bar { padding: 2px 0 0; font-size: 11px; gap: 6px; }
+  #send .stt-engine-label { white-space: normal; min-width: 0; gap: 4px; }
+  #send .stt-engine-label select { max-width: 100%; font-size: 11px; padding: 2px 4px; }
   #mic-hint { flex: 1 1 100%; margin: 0; }
 
   /* 输入框从"上下两行"压成"左右一行"，否则它会吃掉 150px

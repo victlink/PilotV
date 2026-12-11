@@ -56,6 +56,10 @@ $Files = @(
     'service/pilotv_gateway.test.mjs',
     'artifacts_store.py',
     'artifacts_console.py',
+    # room_orchestrator 现在会 import 它：漏同步 = 编排器整体加载失败（所有
+    # speak/* 与 /models 直接 409），而界面上只看到「实时连接已建立」。
+    # 前缀 ? = 可选：这份文件可能还在别人手上没入库，缺了就跳过而不是整体中断。
+    '?android_app_adapter.py',
     'room_orchestrator.py',
     'artifacts-mcp.mjs',
     'static/rooms.html',
@@ -63,6 +67,10 @@ $Files = @(
     'static/rooms.css',
     'scripts/test_voice_room.py',
     'scripts/test_voice_room_speak.py',
+    # 新模块/新行为的单测也要跟过去：否则运行副本跑 QA 时用的是旧测试，
+    # 开发树全绿而运行副本一团红，双树差异会把自己人骗一遍。
+    'scripts/test_voice_uploads.py',
+    'scripts/test_android_app_adapter.py',
     'scripts/verify_voice_room_ui.py',
     'scripts/verify_voice_room_e2e.py'
 )
@@ -70,9 +78,15 @@ $Files = @(
 if (-not $OnlyMcp) {
 Write-Host "=== 1/4 白名单同步（开发树 → 运行副本）==="
 foreach ($f in $Files) {
+    # 前缀 ? = 可选文件（比如别人还没入库的新模块）：缺了就跳过，不中断整次部署。
+    $optional = $f.StartsWith('?')
+    if ($optional) { $f = $f.Substring(1) }
     $src = Join-Path $Dev $f
     $dst = Join-Path $Run $f
-    if (-not (Test-Path $src)) { throw "开发树缺少：$src" }
+    if (-not (Test-Path $src)) {
+        if ($optional) { Write-Host "  跳过（开发树还没有）：$f"; continue }
+        throw "开发树缺少：$src"
+    }
     $parent = Split-Path $dst -Parent
     if (-not (Test-Path $parent)) {
         if ($DryRun) { Write-Host "[DryRun] 建目录 $parent" }

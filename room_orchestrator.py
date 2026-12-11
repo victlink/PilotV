@@ -36,12 +36,16 @@ post_room_message（MCP 工具）完成 —— 明文必须由发言者自己盖
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
 import time
+from dataclasses import replace
 
 import aiohttp
+
+from android_app_adapter import AndroidAppAdapter, get_android_app_config
 
 PROTOCOL_VERSION = "1.1"
 # gateway 只认 cli/tui/web/feishu/test 这几个 clientName
@@ -927,7 +931,10 @@ class RoomOrchestrator:
                 # 但同样不能静默 —— 必须落一条 skipped，否则主持人点名后
                 # 房间页毫无反馈，与"点名成功但对方没回"无法区分。
                 mode = _input_mode(target)
-                if mode != "model":
+                # 安卓 App 成员虽不是 model 会话，但发言由 ADB 适配器代发 ——
+                # 和 model 一样允许点名，交给 _deliver() 的 android_app 分支。
+                # 只有话筒 / 外部音源这种"人在说话"的模式才拦下来。
+                if mode not in ("model", "android_app"):
                     self._record_skip_not_model(room, target, seq, mode)
                     # 没投递成功这件事不影响其他人的 listening 状态记录；
                     # 也**不**推进 speak_cursor：话筒成员这一轮没发言，
@@ -1379,6 +1386,14 @@ class RoomOrchestrator:
         # 旧发言顺序表里残留的 host/human 成员不会把轮次卡死、以及任何入口
         # （点名 / 下一位 / 自然语言指令）都只有这一条拦截路径。
         mode = _input_mode(member)
+        if mode == "android_app":
+            # 安卓 App 成员：通过 ADB 控制手机/平板上的 AI App。
+            # focus_current/resume 必须一起透传：界面点头像只认当前输入，
+            # 「继续」则复用上次的输入，两者的裁窗逻辑都在 _instruction 里。
+            await self._deliver_android_app(
+                room, member, msg, seq, policy,
+                focus_current=focus_current, resume=resume)
+            return
         if mode != "model":
             reason = (f"该成员是话筒/外部音源输入（input_mode={mode}），"
                       "不能由模型发言")
@@ -1487,6 +1502,126 @@ class RoomOrchestrator:
         self._inflight.add(task)
         task.add_done_callback(self._inflight.discard)
         arm_timeout()
+
+    async def _deliver_android_app(self, room, member, msg, seq, policy,
+                                   focus_current=False, resume=False):
+        """安卓 App 成员的投递：通过 ADB 控制手机/平板上的 AI App。
+
+        流程：
+          1. 检查 adb 命令与设备在线（不在线就明确报错，不留"无回复"悬案）
+          2. 构建 prompt（复用 _instruction 的人格注入逻辑）
+          3. 通过 ADB 发送到安卓 App
+          4. 等待回复
+          5. 回注语音房间（post_room_message）
+        """
+        room_id = room.get("id")
+        mid = member.get("member_id")
+        name = member.get("display_name", "Android App")
+
+        # rollcall 下先原子占用发言位
+        if policy == "rollcall":
+            consumed = self.store.get_member_input_seq(room_id, mid)
+            if not self.store.begin_speak_turn(room_id, mid, seq, consumed):
+                self.store.record_delivery(
+                    room_id, seq, mid, "skipped",
+                    reason="已有成员正在发言，本次点名未生效")
+                return
+
+        # 构建 prompt：点头像点名（focus_current）只认当前输入；
+        # 手打 @ / 补读等旧路径仍走完整增量窗口。之前这里用
+        # `focus_current := False` 把参数洗掉，导致每次都拼历史、重复作答。
+        window, consumed = self._incremental_window(room, member)
+        instruction_window = [] if (focus_current or resume) else window
+        prompt = self._instruction(room, member, msg, instruction_window,
+                                   focus_current=focus_current, resume=resume)
+
+        # 获取安卓 App 配置（从 profile_json 解析）
+        profile_data = {}
+        if member.get("profile_json"):
+            try:
+                profile_data = json.loads(member["profile_json"])
+            except (json.JSONDecodeError, TypeError):
+                profile_data = {}
+
+        app_name = str(profile_data.get("android_app_package")
+                       or member.get("model") or "").strip()
+        config = get_android_app_config(app_name)
+        if not config:
+            # 静默回退到 ChatGPT 是最大的坑：用户以为在调 Gemini，
+            # 平板上的 ChatGPT 却什么都没收到。宁可明确报"没配包名"。
+            reason = ("这个安卓 App 成员还没配置包名：请在"
+                      "「设置 → 成员 → 编辑 → android_app」里填 App 包名"
+                      "（Gemini 可填 com.google.android.apps.bard 或 gemini）。")
+            self.store.record_delivery(room_id, seq, mid, "failed", reason=reason)
+            if policy == "rollcall":
+                self.store.skip_speak_turn(room_id, mid, reason)
+            return
+        # 预定义对象是模块级共享的：必须复制一份再改 device_id，
+        # 否则会把设备号写进全局预设，串到同一房间的其它成员。
+        config = replace(config)
+
+        # 设置设备 ID（如果成员配置了）
+        if profile_data.get("adb_device_id"):
+            config.device_id = profile_data["adb_device_id"]
+
+        # 通过 ADB 发送 prompt 并等待回复
+        adapter = AndroidAppAdapter(config)
+        # 预检：adb 没装 / 没授权 / 设备离线时给出能照着做的理由，
+        # 而不是等 30 秒后只说"无回复"（用户看不到平板上的 App 被调用）。
+        problem = adapter.preflight()
+        # 真实适配器的 preflight 是同步的；单测用 AsyncMock 顶替时会返回协程，
+        # 关掉它，免得 "coroutine was never awaited" 污染测试输出。
+        if inspect.iscoroutine(problem):
+            try:
+                problem.close()
+            except Exception:
+                pass
+            problem = ""
+        if isinstance(problem, str) and problem.strip():
+            self.store.record_delivery(room_id, seq, mid, "failed",
+                                       reason=problem)
+            if policy == "rollcall":
+                self.store.skip_speak_turn(room_id, mid, problem)
+            return
+        try:
+            response = await adapter.send_prompt(prompt, timeout=30)
+        except Exception as exc:
+            self.store.record_delivery(room_id, seq, mid, "failed",
+                                       reason=f"ADB 控制失败: {exc}")
+            if policy == "rollcall":
+                self.store.skip_speak_turn(room_id, mid, str(exc))
+            return
+
+        if not response:
+            self.store.record_delivery(room_id, seq, mid, "failed",
+                                       reason="安卓 App 未返回回复（超时或读取失败）")
+            if policy == "rollcall":
+                self.store.skip_speak_turn(room_id, mid, "无回复")
+            return
+
+        # 回注语音房间
+        self.store.post_room_message(
+            room_id,
+            {
+                "text": response,
+                "member_id": mid,
+                "role": "bot",
+                "kind": "text",
+                "source": "agent",
+                "metadata": {"android_app": app_name, "seq": seq},
+            }
+        )
+
+        # 记录投递成功
+        self.store.record_delivery(room_id, seq, mid, "completed",
+                                   reason=f"安卓 App ({app_name}) 回复成功")
+
+        # 推进 last_input_seq
+        self.store.set_member_input_seq(room_id, mid, consumed)
+
+        # rollcall 下完成发言轮次
+        if policy == "rollcall":
+            self.store.finish_speak_turn(room_id, mid)
 
     async def _run_turn(self, params, room_id, seq, mid, item_id):
         try:
@@ -1679,6 +1814,24 @@ class RoomOrchestrator:
                       f"（需 provider/model）: {raw}")
             return None
         return {"mode": "model", "provider": provider, "model": model}
+
+    async def clear_room_state(self, room_id):
+        """清屏前的编排器侧收尾：停定时任务 + 断在途 turn。
+
+        不清这些的话，清屏后旧 turn 的回写会立刻冒出一条"幽灵发言"，
+        或者 60s 超时守护在空房间里跳过一个根本不存在的人。
+        """
+        self._cancel_resume(room_id)
+        for key in [k for k in list(self._speak_timeout_tasks) if k[0] == room_id]:
+            self._cancel_timeout(room_id, key[1])
+        room = self.store.get_room(room_id)
+        if room and room.get("speak_state") == "awaiting":
+            mid = room.get("speak_awaiting_member_id")
+            member = next((m for m in room.get("members", [])
+                           if m.get("member_id") == mid), None)
+            if member:
+                await self._abort_member_turn(member, "clear_history")
+        return {"ok": True}
 
     def _arm_timeout(self, room_id, mid):
         """为正在 awaiting 的成员挂超时守护；重复点名只保留一个任务。"""

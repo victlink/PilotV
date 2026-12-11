@@ -102,7 +102,17 @@
           <div id="layout-menu" class="stage-menu-panel" role="menu" hidden>
             <button id="toggle-orientation" type="button" class="switch" aria-pressed="false"
                     title="横屏 / 竖屏：切换会默认打开独立输出窗口，方便拖进 OBS">⇋ 横屏</button>
-            <button id="toggle-free-layout" type="button" class="switch" aria-pressed="true"
+            <!-- 缩放比例：只影响控制页这块预览的大小（OBS 输出窗口永远铺满窗口）。 -->
+            <label class="menu-field">画面缩放
+              <select id="stage-zoom" aria-label="画面缩放比例">
+                <option value="1">适应窗口</option>
+                <option value="1.25">125%</option>
+                <option value="1.5">150%</option>
+                <option value="0.75">75%</option>
+                <option value="0.5">50%</option>
+              </select>
+            </label>
+            <button id="toggle-free-layout" type="button" class="switch" aria-pressed="false"
                     title="布局编辑：勾选后画面 / 对话窗 / 图标都能直接拖、拉角缩放；不勾则锁住，防止直播时误碰">🧩 布局编辑</button>
             <button id="open-output" type="button" class="switch" aria-pressed="false"
                     title="弹出独立的直播画面窗口（无聊天与控制条），拖进 OBS 当窗口源；已打开时显示勾选">📺 独立窗口</button>
@@ -126,6 +136,9 @@
              · 横屏 / 竖屏由 <html> 上的 orient-landscape / orient-portrait 决定，
                样式全在 CSS，JS 只切类 + 记住选择。
            保留 id=stage-roster 挂在图标栏上：旧样式/校验仍引用它。 -->
+      <!-- 画布外面只留这一层滚动容器：缩放比例超过「适应窗口」时在这里滚动，
+           不把页面撑宽。正常情况下它就是个普通的外框，和独立输出窗口看到的一致。 -->
+      <div id="stage-scroll" class="stage-scroll">
       <div id="stage" class="stage-live">
         <!-- 舞台是**一块画布**，不是三个区域：摄像头 / 对话文字 / 发言人图标
              三块图层都绝对定位叠在同一块画布上，几何信息（left/top/width/height/
@@ -205,49 +218,8 @@
              还排了几位"。主页面与独立输出窗口都渲染同一份队列状态。 -->
         <div id="speak-queue-hint" class="speak-queue-hint" hidden></div>
       </div>
+      </div><!-- /#stage-scroll -->
 
-      <!-- 主持控制条：设备/人数/媒体状态。它不是画面，放在画布外面，
-           直播输出窗口里整条隐藏（OBS 采集不到控件）。 -->
-      <div class="live-controls">
-        <span id="capacity-badge" class="capacity-badge">成员 0/6</span>
-        <select id="video-device" aria-label="视频设备"></select>
-        <!-- 主持人画面图：没有摄像头时用一张图铺满画面（也可直接把图片拖到画面上）。
-             只在控制页出现，输出窗口里不显示任何控件。 -->
-        <button id="host-image-btn" type="button" class="switch" hidden
-                title="给主持人设一张全屏画面图：没开摄像头时铺满画面（也可以把图片直接拖到画面上）">🖼 主持人画面</button>
-        <button id="host-image-clear" type="button" class="switch" hidden
-                title="清除主持人画面图，回到名字占位">✕ 清除画面图</button>
-        <input id="host-image-file" type="file" accept="image/*" hidden>
-        <span id="stage-media-state" class="muted" role="status" aria-live="polite"></span>
-      </div>
-
-      <!-- 图层条：三块叠在同一块画布上的图层，层号越大越靠前。
-           默认就是「画面在最底 → 对话窗 → 图标」，只有需要压住别人时才调。 -->
-      <div id="stage-layerbar" class="stage-layerbar" hidden>
-        <span class="muted">图层（层号越大越靠前）</span>
-        <div class="layerbar-rows">
-          <div class="layerbar-row" data-layer-row="roster">
-            <span class="layerbar-name">图标</span>
-            <span class="layerbar-z">层 3</span>
-            <button type="button" data-layer-z="roster" data-dir="1" title="图标栏往上移一层">↑</button>
-            <button type="button" data-layer-z="roster" data-dir="-1" title="图标栏往下移一层">↓</button>
-          </div>
-          <div class="layerbar-row" data-layer-row="main">
-            <span class="layerbar-name">画面</span>
-            <span class="layerbar-z">层 1</span>
-            <button type="button" data-layer-z="main" data-dir="1" title="画面往上移一层">↑</button>
-            <button type="button" data-layer-z="main" data-dir="-1" title="画面往下移一层">↓</button>
-          </div>
-          <div class="layerbar-row" data-layer-row="caption">
-            <span class="layerbar-name">对话</span>
-            <span class="layerbar-z">层 2</span>
-            <button type="button" data-layer-z="caption" data-dir="1" title="对话窗往上移一层">↑</button>
-            <button type="button" data-layer-z="caption" data-dir="-1" title="对话窗往下移一层">↓</button>
-          </div>
-          <button type="button" id="layer-reset" class="link"
-                  title="把画面 / 对话窗 / 图标的位置、大小、取景与层号恢复成默认">复位布局</button>
-        </div>
-      </div>
 
       <!-- 转录区不再单独显示：对话文字直接叠在上方直播舞台上（#stage-caption），
            这里保留 DOM（隐藏）只为承载 TTS 音频播放器与打断定位，不能删。 -->
@@ -262,7 +234,7 @@
            不在对话框里选；右侧只留一个话筒（点一下语音输入）+ 发送。 -->
       <form id="send" class="composer">
         <div class="composer-box">
-          <label class="composer-text">主持人发言（点上方头像点名；连点多个按顺序依次发言）
+          <label class="composer-text">主持人发言（点画面上头像请他发言；已排队 / 发言中的头像再点一次 = 取消）
             <textarea name="text" required maxlength="20000" rows="2"></textarea>
           </label>
           <div class="composer-actions">
@@ -274,6 +246,18 @@
             <button type="submit" class="composer-send" title="发送">➤</button>
           </div>
         </div>
+        <!-- STT 引擎选择：常显在输入框下方，不依赖话筒是否打开 -->
+        <div class="composer-stt-bar">
+          <label class="stt-engine-label">
+            语音识别引擎
+            <select id="asr-engine">
+              <option value="local-input">本地输入法（系统 IME 语音输入）</option>
+              <option value="edge-tts">Edge TTS（微软语音）</option>
+              <option value="qwen4-asr">Qwen4 ASR（通义千问语音）</option>
+            </select>
+          </label>
+          <span id="asr-engine-hint" class="muted"></span>
+        </div>
       </form>
 
       <!-- 房间设置抽屉：成员、发言顺序、房间信息都收在这里，
@@ -284,13 +268,11 @@
           <button id="close-settings" type="button">关闭</button>
         </header>
 
-        <section class="drawer-section">
-          <h4>房间信息</h4>
+        <!-- ① 房间功能：整间房共用的开关，跟"某个人怎么发言"无关。 -->
+        <section class="drawer-section" data-settings-group="room">
+          <h4>房间功能</h4>
           <form id="room-settings">
-            <label>名称<input name="name" maxlength="160" autocomplete="off"></label>
-            <label>主持人名称（你自己的名字，对话输入与直播字幕都用它署名）
-              <input name="host_name" maxlength="80" autocomplete="off" placeholder="例如：小明">
-            </label>
+            <label>房间名称<input name="name" maxlength="160" autocomplete="off"></label>
             <label>公告<textarea name="bulletin" rows="2" maxlength="2000"></textarea></label>
             <label>路由策略
               <select name="respond_policy">
@@ -311,41 +293,100 @@
                 <option value="9">9</option>
               </select>
             </label>
-            <button type="submit">保存房间信息</button>
+            <button type="submit">保存房间设置</button>
           </form>
-          <!-- 话筒静音开关：不是发言控件，是房间状态，收在设置里。
-               对话框就是主持发言，常开；要临时静音到这里关。 -->
+
+          <div class="danger-row">
+            <button id="clear-transcript" type="button" class="danger"
+                    title="删除本房间全部发言记录，字幕与排队的语音一起清空；成员和设置保留">🧹 清除发言历史 / 清屏</button>
+            <span class="muted">只清文字记录、字幕和排队的语音；成员、人格、发言顺序都保留。</span>
+          </div>
+
+          <h5 class="settings-subhead">语音输入</h5>
+          <label class="inline">
+            <input type="checkbox" id="asr-mirror" checked>
+            输入框实时上屏（任何输入法，含豆包输入法）
+          </label>
+          <p class="muted">点对话框的话筒开始：说的话实时叠在直播字幕上，定稿部分落进输入框，点「发送」才写进房间记录。</p>
+
+          <h5 class="settings-subhead">画面与舞台</h5>
+          <div class="stage-settings-row">
+            <span id="capacity-badge" class="capacity-badge">成员 0/6</span>
+            <span id="stage-media-state" class="muted" role="status" aria-live="polite"></span>
+          </div>
+          <div class="stage-settings-row">
+            <button id="stage-edit-settings" type="button" class="switch" aria-pressed="false"
+                    title="开启后可在主界面直接拖动画面 / 对话窗 / 图标、拉四角缩放；独立输出窗口永远没有这些控件">🧩 布局编辑（拖动 / 缩放画面）</button>
+            <span class="muted">开启后拖画面上的 ✥ 移动、拉四角缩放，✂ 调取景；输出窗口只显示画面，不带任何控件。</span>
+          </div>
+          <p class="muted">图层（层号越大越靠前）：默认就是「画面在最底 → 对话窗 → 图标」，
+            只有需要把某一块压到别人上面时才调。</p>
+          <div id="stage-layerbar" class="stage-layerbar">
+            <div class="layerbar-rows">
+              <div class="layerbar-row" data-layer-row="roster">
+                <span class="layerbar-name">图标</span>
+                <span class="layerbar-z">层 3</span>
+                <button type="button" data-layer-z="roster" data-dir="1" title="图标栏往上移一层">↑</button>
+                <button type="button" data-layer-z="roster" data-dir="-1" title="图标栏往下移一层">↓</button>
+              </div>
+              <div class="layerbar-row" data-layer-row="main">
+                <span class="layerbar-name">画面</span>
+                <span class="layerbar-z">层 1</span>
+                <button type="button" data-layer-z="main" data-dir="1" title="画面往上移一层">↑</button>
+                <button type="button" data-layer-z="main" data-dir="-1" title="画面往下移一层">↓</button>
+              </div>
+              <div class="layerbar-row" data-layer-row="caption">
+                <span class="layerbar-name">对话</span>
+                <span class="layerbar-z">层 2</span>
+                <button type="button" data-layer-z="caption" data-dir="1" title="对话窗往上移一层">↑</button>
+                <button type="button" data-layer-z="caption" data-dir="-1" title="对话窗往下移一层">↓</button>
+              </div>
+              <button type="button" id="layer-reset" class="link"
+                      title="把画面 / 对话窗 / 图标的位置、大小、取景与层号恢复成默认">复位布局</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ② 主持人：只跟"你自己 / 主位上那个人"有关，跟 agent 分开。
+             主持人名称用 form="room-settings" 关联：DOM 在这，提交仍走房间表单，
+             后端的 host_mic_on 等语义不变。 -->
+        <section class="drawer-section" data-settings-group="host">
+          <h4>主持人</h4>
+          <label>主持人名称（你自己的名字，对话输入与直播字幕都用它署名）
+            <input name="host_name" form="room-settings" maxlength="80" autocomplete="off" placeholder="例如：小明">
+          </label>
+          <!-- 话筒静音开关：不是发言控件，是主持人状态，收在主持人区。 -->
           <div class="mic-setting-row">
             <button id="mic-toggle" type="button" class="switch" aria-pressed="true"
                     title="话筒静音：关闭后主持人发不出任何内容">🎙 话筒开</button>
             <span class="muted">主持人话筒，默认开启；静音后对话框发言会被拦住。</span>
           </div>
+          <label>摄像头 / 采集卡
+            <select id="video-device" aria-label="视频设备"></select>
+            <span class="muted">先在这里选定设备，才能打开视频；开 / 关在右上角「🖥 显示 → 🎥 视频」，它只是启用开关，不会替你猜设备。</span>
+          </label>
+          <div class="stage-settings-row">
+            <button id="host-image-btn" type="button" class="switch" hidden
+                    title="给主持人设一张全屏画面图：没开摄像头时铺满画面（也可以把图片直接拖到画面上）">🖼 主持人画面</button>
+            <button id="host-image-clear" type="button" class="switch" hidden
+                    title="清除主持人画面图，回到名字占位">✕ 清除画面图</button>
+            <input id="host-image-file" type="file" accept="image/*" hidden>
+          </div>
+          <!-- 主持人若本身是模型角色，它的性格/音色/模型设置在这里展开（JS 注入）。 -->
+          <div id="host-agent-slot" class="agent-slot"></div>
         </section>
 
-        <section class="drawer-section">
-          <h4>语音输入</h4>
-          <label>识别引擎
-            <select id="asr-engine">
-              <option value="browser">浏览器实时识别（逐字上屏，默认）</option>
-              <option value="qwen3-remote">Qwen3-ASR · leo-mac（整句出字）</option>
-              <option value="local">本机 SenseVoice（完全离线，较慢）</option>
-            </select>
-            <span id="asr-engine-hint" class="muted"></span>
-          </label>
-          <label class="inline">
-            <input type="checkbox" id="asr-mirror" checked>
-            输入框实时上屏（任何输入法，含豆包输入法）
-          </label>
-          <p class="muted">点对话框的话筒开始：说的话实时叠在直播字幕上，定稿部分落进输入框，点「发送」才写进房间记录。用系统输入法（豆包 / 微软拼音）说话时，「实时上屏」会把上屏的文字同步到直播字幕 —— 系统输入法只能往焦点输入框写字，网页拿不到它的语音流。</p>
-        </section>
-
-        <section class="drawer-section">
-          <h4>成员</h4>
+        <!-- ③ 成员 / Agent：每个 agent 一张卡片，点开各自展开设置；
+             这里的"添加角色"表单 (#member) 是新增用的模板，编辑走每张卡片里的副本。 -->
+        <section class="drawer-section" data-settings-group="agents">
+          <h4>成员 / Agent</h4>
           <ul id="members" class="members"></ul>
-          <p id="members-empty" class="empty" hidden>这个房间还没有角色。模型角色要给一个独占的会话；话筒角色是人对着麦说话，不需要会话。</p>
-          <p id="members-full" class="empty" hidden>房间人数已满：先在「房间信息」里调大上限，或移除成员。</p>
+          <p id="members-empty" class="empty" hidden>这个房间还没有 agent。把模型角色加进来，给它独占的会话；话筒角色是人对着麦说话，不需要会话。</p>
+          <p id="members-full" class="empty" hidden>房间人数已满：先在「房间功能 → 人数上限」里调大上限，或移除成员。</p>
 
-          <form id="member">
+          <details id="add-member-panel" class="add-member-panel">
+            <summary>＋ 添加角色</summary>
+            <form id="member">
             <h5 id="member-form-title">添加角色</h5>
             <label>显示名（点头像点名时用）<input name="display_name" required maxlength="80" autocomplete="off"></label>
 
@@ -354,15 +395,31 @@
                 <option value="model">model — 模型生成，由主持人点名后发言</option>
                 <option value="microphone">microphone — 话筒输入（人说话，经 ASR 转写）</option>
                 <option value="external_audio">external_audio — 外部音源（线路输入/虚拟声卡/其他 app 语音输出，经 ASR 转写）</option>
+                <option value="android_app">android_app — 安卓 App（通过 ADB 控制手机/平板上的 AI App）</option>
               </select>
             </label>
 
-            <label id="audio-device-field" hidden>音源设备（外部音源专用）
+            <label id="audio-device-field" data-f="audio-field" hidden>音源设备（外部音源专用）
               <select name="audio_device" id="audio-device-select"></select>
               <span class="muted">枚举本机所有音频输入：线路输入、虚拟声卡（如 VB-Cable）、其它 app 的语音输出（把它路由到虚拟声卡）。</span>
             </label>
 
-            <label class="inline">
+            <label id="android-app-field" data-f="android-field" hidden>安卓 App 包名（android_app 专用）
+              <input name="android_app_package" list="android-apps" maxlength="200" autocomplete="off" placeholder="如 com.openai.chatgpt">
+              <datalist id="android-apps">
+                <option value="com.openai.chatgpt">ChatGPT</option>
+                <option value="com.google.android.apps.bard">Gemini</option>
+                <option value="ai.x.grok">Grok</option>
+              </datalist>
+              <span class="muted">留空则用默认 ChatGPT。需提前在手机上安装 App 并开启 USB 调试。</span>
+            </label>
+
+            <label id="adb-device-field" data-f="adb-field" hidden>ADB 设备 ID（留空 = 第一个设备）
+              <input name="adb_device_id" maxlength="100" autocomplete="off" placeholder="如 emulator-5554">
+              <span class="muted">多设备时指定，单设备可留空。</span>
+            </label>
+
+            <label class="inline" data-f="host-field">
               <input type="checkbox" name="is_host" value="1"> 设为主持人（整个房间至多 1 个）
             </label>
 
@@ -384,7 +441,7 @@
               </select>
             </label>
 
-            <label id="session-field">会话 session key（<span id="session-hint">model 必填</span>，且不能和别人共用）
+            <label id="session-field" data-f="session-field">会话 session key（<span id="session-hint" data-f="session-hint">model 必填</span>，且不能和别人共用）
               <input name="session_key" maxlength="200" autocomplete="off">
             </label>
             <!-- 模型：从 PilotV 已配置的模型库（pilotdeck.yaml 的 model.providers）
@@ -397,7 +454,7 @@
               </select>
               <span id="member-model-hint" class="muted"></span>
             </label>
-            <label id="model-custom-field" hidden>自定义模型（provider/model）
+            <label id="model-custom-field" data-f="model-custom-field" hidden>自定义模型（provider/model）
               <input name="model_custom" list="model-options" maxlength="120" autocomplete="off">
             </label>
             <datalist id="model-options"></datalist>
@@ -406,10 +463,10 @@
               <button type="button" id="member-cancel-edit" class="link" hidden>取消编辑</button>
             </div>
           </form>
-        </section>
+          </details>
 
-        <section id="speak-controls" class="drawer-section" hidden>
-          <h4>发言顺序（点名制）</h4>
+          <h5 class="settings-subhead">发言顺序（点名制）</h5>
+          <section id="speak-controls" hidden>
           <div class="speak-add-row">
             <select id="speak-order-add" aria-label="选择要加入顺序的成员"></select>
             <button id="speak-order-add-btn" type="button">加入顺序</button>
@@ -424,6 +481,7 @@
             <button id="speak-interrupt" type="button" title="让正在发言的角色立刻停下（游标不动，可直接说「继续」）">打断</button>
             <span id="speak-state" class="muted" role="status" aria-live="polite"></span>
           </div>
+          </section>
         </section>
       </aside>
     </div>

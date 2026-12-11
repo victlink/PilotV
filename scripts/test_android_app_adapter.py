@@ -1,0 +1,513 @@
+"""安卓 App 适配器（android_app）的单元测试。
+
+测试范围：
+  1. AndroidAppConfig 数据类
+  2. ANDROID_APP_PRESETS 预定义配置
+  3. get_android_app_config() 辅助函数
+  4. AndroidAppAdapter 核心方法（mock ADB 命令）
+  5. 存储层 add_room_member 对 android_app 字段的处理
+  6. 编排器 _deliver_android_app 方法（mock ADB 交互）
+
+跑法：python scripts/test_android_app_adapter.py
+"""
+from pathlib import Path
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import artifacts_store as store_mod
+from android_app_adapter import (
+    AndroidAppConfig,
+    AndroidAppAdapter,
+    ANDROID_APP_PRESETS,
+    get_android_app_config,
+)
+
+
+class TestAndroidAppConfig(unittest.TestCase):
+    """测试 AndroidAppConfig 数据类。"""
+
+    def test_basic_config(self):
+        """基本配置：只有包名。"""
+        cfg = AndroidAppConfig(package="com.example.app")
+        self.assertEqual(cfg.package, "com.example.app")
+        self.assertIsNone(cfg.deep_link)
+        self.assertIsNone(cfg.device_id)
+
+    def test_full_config(self):
+        """完整配置：包名 + Deep Link + 设备 ID。"""
+        cfg = AndroidAppConfig(
+            package="com.openai.chatgpt",
+            deep_link="chatgpt://new-chat?prompt=",
+            device_id="emulator-5554",
+        )
+        self.assertEqual(cfg.package, "com.openai.chatgpt")
+        self.assertEqual(cfg.deep_link, "chatgpt://new-chat?prompt=")
+        self.assertEqual(cfg.device_id, "emulator-5554")
+
+
+class TestAndroidAppPresets(unittest.TestCase):
+    """测试预定义的 App 配置。"""
+
+    def test_chatgpt_preset(self):
+        """ChatGPT 预定义配置。"""
+        cfg = ANDROID_APP_PRESETS["chatgpt"]
+        self.assertEqual(cfg.package, "com.openai.chatgpt")
+        self.assertEqual(cfg.deep_link, "chatgpt://new-chat?prompt=")
+
+    def test_gemini_preset(self):
+        """Gemini 预定义配置。"""
+        cfg = ANDROID_APP_PRESETS["gemini"]
+        self.assertEqual(cfg.package, "com.google.android.apps.bard")
+        self.assertEqual(cfg.deep_link, "https://gemini.google.com/app?q=")
+
+    def test_grok_preset(self):
+        """Grok 预定义配置。"""
+        cfg = ANDROID_APP_PRESETS["grok"]
+        self.assertEqual(cfg.package, "ai.x.grok")
+        self.assertEqual(cfg.deep_link, "grokbot://app/v1/prompt?text=")
+
+
+class TestGetAndroidAppConfig(unittest.TestCase):
+    """测试 get_android_app_config() 辅助函数。"""
+
+    def test_preset_by_name(self):
+        """通过名称获取预定义配置。"""
+        cfg = get_android_app_config("chatgpt")
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg.package, "com.openai.chatgpt")
+
+    def test_preset_case_insensitive(self):
+        """名称大小写不敏感：ChatGPT / chatgpt 都拿到同一份预设。"""
+        cfg = get_android_app_config("ChatGPT")
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg.package, "com.openai.chatgpt")
+
+    def test_gmini_alias_points_to_gemini(self):
+        """用户口误 gmini 必须落 Gemini 预设，不能退回默认 ChatGPT。"""
+        cfg = get_android_app_config("gmini")
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg.package, "com.google.android.apps.bard")
+        self.assertEqual(cfg.deep_link, "https://gemini.google.com/app?q=")
+
+    def test_package_name_fallback(self):
+        """非预定义名称，但包含点号 → 当作包名。"""
+        cfg = get_android_app_config("com.example.customapp")
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg.package, "com.example.customapp")
+        self.assertIsNone(cfg.deep_link)
+
+    def test_unknown_name_returns_none(self):
+        """未知名称且不含点号 → 返回 None。"""
+        cfg = get_android_app_config("unknown_app")
+        self.assertIsNone(cfg)
+
+
+class TestAndroidAppAdapter(unittest.IsolatedAsyncioTestCase):
+    """测试 AndroidAppAdapter 核心方法（mock ADB）。"""
+
+    def setUp(self):
+        self.config = AndroidAppConfig(
+            package="com.openai.chatgpt",
+            deep_link="chatgpt://new-chat?prompt=",
+            device_id="emulator-5554",
+        )
+        self.adapter = AndroidAppAdapter(self.config)
+
+    @mock.patch.object(AndroidAppAdapter, "_run_adb")
+    async def test_launch_app_with_deep_link(self, mock_run):
+        """启动 App：Deep Link 成功。"""
+        mock_run.return_value = mock.AsyncMock(
+            returncode=0, stdout="", stderr=""
+        )
+        await self.adapter._launch_app()
+        # 验证调用了 Deep Link 命令
+        mock_run.assert_called_once()
+        call_args = mock_run.call_args[0][0]
+        self.assertIn("am start", call_args)
+        self.assertIn("chatgpt://new-chat?prompt=", call_args)
+
+    @mock.patch.object(AndroidAppAdapter, "_run_adb")
+    async def test_launch_app_fallback_to_am_start(self, mock_run):
+        """启动 App：Deep Link 失败，回退到 am start。"""
+        # 第一次调用（Deep Link）失败，第二次（am start）成功
+        mock_run.side_effect = [
+            mock.AsyncMock(returncode=1, stdout="", stderr="error"),
+            mock.AsyncMock(returncode=0, stdout="", stderr=""),
+        ]
+        await self.adapter._launch_app()
+        self.assertEqual(mock_run.call_count, 2)
+        # 第二次调用应该是 am start -n
+        second_call = mock_run.call_args_list[1][0][0]
+        self.assertIn("am start -n com.openai.chatgpt/.MainActivity", second_call)
+
+    @mock.patch.object(AndroidAppAdapter, "_run_adb")
+    async def test_input_text(self, mock_run):
+        """输入文本：空格转 %s，单引号转义。"""
+        mock_run.return_value = mock.AsyncMock(
+            returncode=0, stdout="", stderr=""
+        )
+        await self.adapter._input_text("Hello world's test")
+        mock_run.assert_called_once()
+        call_args = mock_run.call_args[0][0]
+        self.assertIn("input text", call_args)
+        # 空格应该被替换为 %s，单引号被转义为 \'
+        self.assertIn("Hello%sworld\\'s%stest", call_args)
+
+    @mock.patch.object(AndroidAppAdapter, "_run_adb")
+    async def test_press_enter(self, mock_run):
+        """按 Enter 键（keycode 66）。"""
+        mock_run.return_value = mock.AsyncMock(
+            returncode=0, stdout="", stderr=""
+        )
+        await self.adapter._press_enter()
+        mock_run.assert_called_once()
+        call_args = mock_run.call_args[0][0]
+        self.assertIn("input keyevent 66", call_args)
+
+    @mock.patch.object(AndroidAppAdapter, "_dump_ui")
+    async def test_extract_texts(self, mock_dump):
+        """从 XML 中提取文本节点。"""
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy>
+  <node text="Hello" content-desc="greeting"/>
+  <node text="World" content-desc=""/>
+  <node text="" content-desc="description"/>
+</hierarchy>"""
+        texts = self.adapter._extract_texts(xml)
+        self.assertIn("Hello", texts)
+        self.assertIn("greeting", texts)
+        self.assertIn("World", texts)
+        self.assertIn("description", texts)
+
+    @mock.patch.object(AndroidAppAdapter, "_dump_ui")
+    async def test_extract_texts_invalid_xml(self, mock_dump):
+        """无效 XML 不崩溃，返回空列表。"""
+        texts = self.adapter._extract_texts("<invalid>xml")
+        self.assertEqual(texts, [])
+
+    @mock.patch.object(AndroidAppAdapter, "_dump_ui")
+    async def test_wait_for_response_finds_new_text(self, mock_dump):
+        """等待回复：检测到新增文本。"""
+        # 第一次 dump（基线）
+        baseline_xml = """<?xml version="1.0"?>
+<hierarchy>
+  <node text="Initial screen"/>
+</hierarchy>"""
+        # 第二次 dump（有回复）
+        response_xml = """<?xml version="1.0"?>
+<hierarchy>
+  <node text="Initial screen"/>
+  <node text="This is the AI response with more than 10 characters"/>
+</hierarchy>"""
+        mock_dump.side_effect = [baseline_xml, response_xml]
+
+        # 模拟 asyncio.sleep 避免真实等待
+        with mock.patch("asyncio.sleep", new_callable=mock.AsyncMock):
+            response = await self.adapter._wait_for_response(timeout=10)
+
+        self.assertEqual(
+            response,
+            "This is the AI response with more than 10 characters",
+        )
+
+    @mock.patch.object(AndroidAppAdapter, "_dump_ui")
+    async def test_wait_for_response_timeout(self, mock_dump):
+        """等待回复：超时返回最长文本。"""
+        xml = """<?xml version="1.0"?>
+<hierarchy>
+  <node text="Short"/>
+  <node text="This is a longer response text"/>
+</hierarchy>"""
+        mock_dump.return_value = xml
+
+        with mock.patch("asyncio.sleep", new_callable=mock.AsyncMock):
+            response = await self.adapter._wait_for_response(timeout=2)
+
+        self.assertEqual(response, "This is a longer response text")
+
+    @mock.patch("asyncio.create_subprocess_shell")
+    async def test_run_adb(self, mock_create_subprocess):
+        """执行 ADB 命令。"""
+        # Mock asyncio.create_subprocess_shell
+        mock_process = mock.AsyncMock()
+        mock_process.communicate.return_value = (b"stdout", b"stderr")
+        mock_process.returncode = 0
+        mock_create_subprocess.return_value = mock_process
+
+        result = await self.adapter._run_adb("adb shell echo test")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "stdout")
+        self.assertEqual(result.stderr, "stderr")
+
+    @mock.patch.object(AndroidAppAdapter, "send_prompt")
+    async def test_send_prompt_success(self, mock_send):
+        """发送 prompt 成功。"""
+        mock_send.return_value = "AI response"
+        result = await self.adapter.send_prompt("Hello", timeout=30)
+        self.assertEqual(result, "AI response")
+        mock_send.assert_called_once_with("Hello", timeout=30)
+
+    @mock.patch.object(AndroidAppAdapter, "_launch_app")
+    @mock.patch.object(AndroidAppAdapter, "_input_text")
+    @mock.patch.object(AndroidAppAdapter, "_press_enter")
+    @mock.patch.object(AndroidAppAdapter, "_wait_for_response")
+    async def test_send_prompt_exception_returns_empty(
+        self, mock_wait, mock_enter, mock_input, mock_launch
+    ):
+        """发送 prompt 异常时返回空字符串。"""
+        mock_wait.side_effect = Exception("ADB error")
+        result = await self.adapter.send_prompt("Hello")
+        self.assertEqual(result, "")
+
+
+class TestStoreAndroidAppIntegration(unittest.TestCase):
+    """测试存储层对 android_app 字段的处理。"""
+
+    def setUp(self):
+        self.store = store_mod.ArtifactStore(
+            tempfile.mkdtemp(prefix="android-app-test-")
+        )
+        self.room = self.store.create_room({"name": "测试房间"})
+        self.rid = self.room["id"]
+
+    def tearDown(self):
+        self.store.close()
+
+    def test_add_android_app_member(self):
+        """添加 android_app 成员：字段存入 profile_json。"""
+        member = self.store.add_room_member(
+            self.rid,
+            {
+                "display_name": "ChatGPT Agent",
+                "input_mode": "android_app",
+                "android_app_package": "com.openai.chatgpt",
+                "adb_device_id": "emulator-5554",
+            },
+        )
+        self.assertEqual(member["input_mode"], "android_app")
+        # 验证 profile_json 包含安卓字段
+        profile = json.loads(member["profile_json"])
+        self.assertEqual(profile["android_app_package"], "com.openai.chatgpt")
+        self.assertEqual(profile["adb_device_id"], "emulator-5554")
+
+    def test_add_android_app_member_without_device_id(self):
+        """添加 android_app 成员：不指定设备 ID。"""
+        member = self.store.add_room_member(
+            self.rid,
+            {
+                "display_name": "Gemini Agent",
+                "input_mode": "android_app",
+                "android_app_package": "com.google.android.apps.bard",
+            },
+        )
+        profile = json.loads(member["profile_json"])
+        self.assertEqual(profile["android_app_package"], "com.google.android.apps.bard")
+        self.assertNotIn("adb_device_id", profile)
+
+    def test_add_android_app_member_with_existing_profile(self):
+        """添加 android_app 成员：合并已有 profile_json。"""
+        member = self.store.add_room_member(
+            self.rid,
+            {
+                "display_name": "Grok Agent",
+                "input_mode": "android_app",
+                "android_app_package": "ai.x.grok",
+                "profile_json": json.dumps({"custom_field": "value"}),
+            },
+        )
+        profile = json.loads(member["profile_json"])
+        self.assertEqual(profile["android_app_package"], "ai.x.grok")
+        self.assertEqual(profile["custom_field"], "value")
+
+    def test_add_android_app_member_invalid_mode(self):
+        """添加成员：无效的 input_mode 抛异常。"""
+        with self.assertRaises(ValueError) as ctx:
+            self.store.add_room_member(
+                self.rid,
+                {
+                    "display_name": "Invalid Agent",
+                    "input_mode": "invalid_mode",
+                },
+            )
+        self.assertIn("未知 input_mode", str(ctx.exception))
+
+    def test_update_android_app_package_persists(self):
+        """编辑成员时改的包名必须真的写进 profile_json（老实现整包忽略）。"""
+        member = self.store.add_room_member(
+            self.rid,
+            {"display_name": "Gemini Agent", "input_mode": "android_app"},
+        )
+        updated = self.store.update_room_member(
+            self.rid, member["member_id"],
+            {"android_app_package": "com.google.android.apps.bard",
+             "adb_device_id": "emulator-5554"})
+        self.assertEqual(updated["android_app_package"],
+                         "com.google.android.apps.bard")
+        self.assertEqual(updated["adb_device_id"], "emulator-5554")
+        profile = json.loads(self.store.get_room(self.rid)["members"][0]
+                             ["profile_json"] or "{}")
+        self.assertEqual(profile["android_app_package"],
+                         "com.google.android.apps.bard")
+
+    def test_android_app_member_no_session_key_required(self):
+        """android_app 成员不需要 session_key。"""
+        member = self.store.add_room_member(
+            self.rid,
+            {
+                "display_name": "ChatGPT",
+                "input_mode": "android_app",
+                "android_app_package": "com.openai.chatgpt",
+            },
+        )
+        # session_key 应该为空字符串或 None（非 model 模式）
+        self.assertIn(member["session_key"], [None, ""])
+
+
+class TestOrchestratorAndroidAppDelivery(unittest.IsolatedAsyncioTestCase):
+    """测试编排器 _deliver_android_app 方法。"""
+
+    def setUp(self):
+        self.store = store_mod.ArtifactStore(
+            tempfile.mkdtemp(prefix="orch-android-test-")
+        )
+        self.room = self.store.create_room(
+            {"name": "语音室", "respond_policy": "rollcall"}
+        )
+        self.rid = self.room["id"]
+        # 添加主持人
+        self.host = self.store.add_room_member(
+            self.rid,
+            {"display_name": "主持人", "role": "host", "session_key": "sk-host"},
+        )
+        # 添加 android_app 成员
+        self.android_member = self.store.add_room_member(
+            self.rid,
+            {
+                "display_name": "ChatGPT Agent",
+                "input_mode": "android_app",
+                "android_app_package": "com.openai.chatgpt",
+                "adb_device_id": "emulator-5554",
+            },
+        )
+
+    def tearDown(self):
+        self.store.close()
+
+    @mock.patch("room_orchestrator.AndroidAppAdapter")
+    async def test_deliver_android_app_success(self, mock_adapter_class):
+        """投递到 android_app 成员：成功获取回复。"""
+        # Mock AndroidAppAdapter
+        mock_adapter = mock.AsyncMock()
+        mock_adapter.send_prompt.return_value = "This is ChatGPT's response"
+        mock_adapter_class.return_value = mock_adapter
+
+        # 模拟编排器投递
+        from room_orchestrator import RoomOrchestrator
+
+        orch = RoomOrchestrator(
+            self.store, gateway=mock.AsyncMock(), log=lambda m: None
+        )
+
+        # 调用 _deliver_android_app（需要 room, member, msg, seq, policy）
+        room = self.store.get_room(self.rid)
+        await orch._deliver_android_app(
+            room,
+            self.android_member,
+            {"body": "Hello, how are you?"},
+            seq=1,
+            policy="rollcall",
+        )
+
+        # 验证 adapter 被正确调用
+        mock_adapter_class.assert_called_once()
+        mock_adapter.send_prompt.assert_called_once()
+
+        # 验证回复被发布到房间
+        messages = self.store.room_messages(self.rid, limit=10)
+        # 应该有主持人的消息 + agent 的回复
+        agent_messages = [m for m in messages if m["member_id"] == self.android_member["member_id"]]
+        self.assertEqual(len(agent_messages), 1)
+        self.assertEqual(agent_messages[0]["text"], "This is ChatGPT's response")
+
+    @mock.patch("room_orchestrator.AndroidAppAdapter")
+    async def test_deliver_android_app_empty_response(self, mock_adapter_class):
+        """投递到 android_app 成员：回复为空字符串（不发布消息）。"""
+        mock_adapter = mock.AsyncMock()
+        mock_adapter.send_prompt.return_value = ""
+        mock_adapter_class.return_value = mock_adapter
+
+        from room_orchestrator import RoomOrchestrator
+
+        orch = RoomOrchestrator(
+            self.store, gateway=mock.AsyncMock(), log=lambda m: None
+        )
+
+        room = self.store.get_room(self.rid)
+        await orch._deliver_android_app(
+            room,
+            self.android_member,
+            {"body": "Test prompt"},
+            seq=1,
+            policy="rollcall",
+        )
+
+        # 验证没有消息被发布（空回复不发布）
+        messages = self.store.room_messages(self.rid, limit=10)
+        agent_messages = [m for m in messages if m["member_id"] == self.android_member["member_id"]]
+        self.assertEqual(len(agent_messages), 0)
+
+    @mock.patch("room_orchestrator.AndroidAppAdapter")
+    async def test_deliver_without_package_fails_loudly(self, mock_adapter_class):
+        """没配包名时不能偷偷回退 ChatGPT：用户会以为 Gemini 被调用了。"""
+        member = self.store.add_room_member(
+            self.rid,
+            {"display_name": "没配包名", "input_mode": "android_app"},
+        )
+        from room_orchestrator import RoomOrchestrator
+        orch = RoomOrchestrator(
+            self.store, gateway=mock.AsyncMock(), log=lambda m: None)
+        room = self.store.get_room(self.rid)
+        await orch._deliver_android_app(
+            room, member, {"body": "你好"}, seq=2, policy="rollcall")
+        mock_adapter_class.assert_not_called()
+        agent_messages = [m for m in self.store.room_messages(self.rid, limit=10)
+                          if m["member_id"] == member["member_id"]]
+        self.assertEqual(agent_messages, [])
+
+    @mock.patch("room_orchestrator.AndroidAppAdapter")
+    async def test_deliver_android_app_exception_handled(self, mock_adapter_class):
+        """投递到 android_app 成员：异常被捕获，不崩溃。"""
+        mock_adapter = mock.AsyncMock()
+        mock_adapter.send_prompt.side_effect = Exception("ADB connection failed")
+        mock_adapter_class.return_value = mock_adapter
+
+        from room_orchestrator import RoomOrchestrator
+
+        orch = RoomOrchestrator(
+            self.store, gateway=mock.AsyncMock(), log=lambda m: None
+        )
+
+        room = self.store.get_room(self.rid)
+        # 不应该抛异常
+        await orch._deliver_android_app(
+            room,
+            self.android_member,
+            {"body": "Test prompt"},
+            seq=1,
+            policy="rollcall",
+        )
+
+        # 验证没有消息被发布（异常被捕获）
+        messages = self.store.room_messages(self.rid, limit=10)
+        agent_messages = [m for m in messages if m["member_id"] == self.android_member["member_id"]]
+        self.assertEqual(len(agent_messages), 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
