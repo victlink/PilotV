@@ -289,15 +289,24 @@ class AndroidAppAdapter:
             return True
         return False
 
-    async def _wait_for_response(self, timeout: int) -> str:
-        """轮询等待回复出现：对比文本变化，取新增且非免责声明的文本。
+    # Gemini 只在**回复生成完成后**才显示这句免责声明，是可靠的"生成完毕"信号。
+    _DONE_MARKERS = ("Gemini 是一款 AI 工具", "回答未必正确无误")
 
-        回复可能很短（"2"），所以不再用 len>10 硬过滤；改为剔除已知的系统
-        文案，再优先取屏幕上最后一条新增文本（越靠后 = 越新的消息）。
+    async def _wait_for_response(self, timeout: int) -> str:
+        """轮询等待回复：直到出现"生成完毕"信号或候选文本连续两轮稳定。
+
+        两个现实坑：
+          · Gemini 回复是一段段流式吐出的，抓早了只拿到半句；
+          · 发送后界面会切换/刷新，状态栏时间、黄历卡片等无关文本会变成
+            "新增文本"，抓早了就返回"16:45"这种垃圾（实测踩过）。
+        所以：要么等到免责声明出现（生成完成），要么候选文本连续两轮不变
+        （界面稳定），才认定它是回复。
         """
         baseline_xml = await self._dump_ui()
         baseline_texts = self._extract_texts(baseline_xml)
         texts = list(baseline_texts)  # 兜底：timeout<=0 或一次都没轮询时也有值
+        last_candidate = None
+        stable_count = 0
 
         elapsed = 0
         interval = 2
@@ -307,14 +316,26 @@ class AndroidAppAdapter:
 
             xml = await self._dump_ui()
             texts = self._extract_texts(xml)
+            done = any(any(m in t for m in self._DONE_MARKERS) for t in texts)
 
             new_texts = [t for t in texts
                          if t not in baseline_texts and not self._is_boilerplate(t)]
-            if new_texts:
-                # 最后一条新增文本 = 最新消息（如"2"），比"最长文本"准确。
-                return new_texts[-1]
+            candidate = new_texts[-1] if new_texts else None
 
-        # 超时：取屏幕上最后一条非免责声明文本；再不行退回最长的。
+            if candidate:
+                if done:
+                    # 生成完成信号出现，候选就是最终回复。
+                    return candidate
+                # 无完成信号（其它 App）时，要求候选连续两轮一致才算稳定。
+                if candidate == last_candidate:
+                    stable_count += 1
+                    if stable_count >= 2:
+                        return candidate
+                else:
+                    stable_count = 0
+                    last_candidate = candidate
+
+        # 超时：取最后一条非免责声明文本；再不行退回最长的。
         clean = [t for t in texts if not self._is_boilerplate(t)]
         return (clean[-1] if clean else (max(texts, key=len) if texts else ""))
 

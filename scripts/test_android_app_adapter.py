@@ -245,11 +245,12 @@ class TestAndroidAppAdapter(unittest.IsolatedAsyncioTestCase):
 <hierarchy>
   <node text="Initial screen"/>
 </hierarchy>"""
-        # 第二次 dump（有回复）
+        # 第二次 dump（有回复 + Gemini 生成完毕的免责声明）
         response_xml = """<?xml version="1.0"?>
 <hierarchy>
   <node text="Initial screen"/>
   <node text="This is the AI response with more than 10 characters"/>
+  <node text="Gemini 是一款 AI 工具，其回答未必正确无误"/>
 </hierarchy>"""
         mock_dump.side_effect = [baseline_xml, response_xml]
 
@@ -261,6 +262,21 @@ class TestAndroidAppAdapter(unittest.IsolatedAsyncioTestCase):
             response,
             "This is the AI response with more than 10 characters",
         )
+
+    @mock.patch.object(AndroidAppAdapter, "_dump_ui")
+    async def test_wait_for_response_stability(self, mock_dump):
+        """没有完成信号时，候选文本连续两轮一致才返回（防抓流式半句/无关卡片）。"""
+        baseline_xml = '<hierarchy><node text="Initial"/></hierarchy>'
+        r1 = ('<hierarchy><node text="Initial"/>'
+              '<node text="黄历卡片干扰"/></hierarchy>')
+        r2 = ('<hierarchy><node text="Initial"/>'
+              '<node text="真正的回复内容"/></hierarchy>')
+        r3 = ('<hierarchy><node text="Initial"/>'
+              '<node text="真正的回复内容"/></hierarchy>')
+        mock_dump.side_effect = [baseline_xml, r1, r2, r3, r3, r3]
+        with mock.patch("asyncio.sleep", new_callable=mock.AsyncMock):
+            response = await self.adapter._wait_for_response(timeout=10)
+        self.assertEqual(response, "真正的回复内容")
 
     @mock.patch.object(AndroidAppAdapter, "_dump_ui")
     async def test_wait_for_response_timeout(self, mock_dump):
