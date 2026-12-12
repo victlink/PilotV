@@ -188,6 +188,12 @@ function Start-ArtifactsConsole {
     $envs = @('set "PILOTV_ROOM_ORCHESTRATOR=1"',
               'set "PILOTV_ROOM_GATEWAY_WS=ws://127.0.0.1:18789/ws"',
               'set "PILOTV_ROOM_DELIVERY_BUDGET=20"')
+    # adb 绝对路径：android_app 成员的 ADB 预检/调用都靠它。WMI Create 不继承
+    # 用户 PATH 的新值，所以这里显式 set；找不到文件时留空让适配器回退 PATH。
+    $adbExe = Join-Path $env:LOCALAPPDATA 'Android\platform-tools\adb.exe'
+    if (Test-Path -LiteralPath $adbExe) {
+        $envs += 'set "PILOTV_ADB_BIN=' + $adbExe + '"'
+    }
     if (Test-Path -LiteralPath $tokenFile) {
         $token = (Get-Content -LiteralPath $tokenFile -Raw).Trim()
         if ($token) { $envs += 'set "PILOTV_ARTIFACTS_TOKEN=' + $token + '"' }

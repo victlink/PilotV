@@ -154,6 +154,9 @@ if (Test-Path -LiteralPath $ArtifactsTokenFile) {
 $env:PILOTV_ROOM_ORCHESTRATOR = '1'
 $env:PILOTV_ROOM_GATEWAY_WS = "ws://127.0.0.1:$AgentPort/ws"
 $env:PILOTV_ROOM_DELIVERY_BUDGET = '20'
+# adb 绝对路径：android_app 成员点名时由 ADB 适配器调用（存在才设，否则回退 PATH）
+$adbExe = Join-Path $env:LOCALAPPDATA 'Android\platform-tools\adb.exe'
+if (Test-Path -LiteralPath $adbExe) { $env:PILOTV_ADB_BIN = $adbExe }
 $env:SERVER_PORT = "$WebPort"
 $env:HOST = '0.0.0.0'
 $env:PILOTDECK_DISABLE_LOCAL_AUTH = '0'
