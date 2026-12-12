@@ -331,10 +331,13 @@ class AndroidAppAdapter:
                          if t not in baseline_texts and not self._is_boilerplate(t)]
             candidate = new_texts[-1] if new_texts else None
 
-            if candidate:
-                if done:
-                    # 生成完成信号出现，候选就是最终回复。
-                    return candidate
+            if done:
+                # 生成完成：优先取"回复正文"节点（Gemini 的 assistant_robin_text），
+                # 它比"最后一条新增文本"精确得多（后者可能是 TTS 按钮/TTS 状态）。
+                reply = self._extract_reply_text(xml)
+                if reply or candidate:
+                    return reply or candidate
+            elif candidate:
                 # 无完成信号（其它 App）时，要求候选连续两轮一致才算稳定。
                 if candidate == last_candidate:
                     stable_count += 1
@@ -360,22 +363,47 @@ class AndroidAppAdapter:
         )
         return result.stdout
 
+    # 无障碍辅助节点（流式状态、按钮描述）会被 _extract_texts 当成正文，
+    # 实测 content-desc="Response complete" 被误回注成 App 的回复。按
+    # resource-id 直接跳过这类 1x1 像素的状态节点。
+    _NOISE_ID_PARTS = ("streaming_status", "a11y", "mode_boundary_note")
+
     def _extract_texts(self, xml: str) -> list[str]:
-        """从 XML 中提取所有文本节点。"""
+        """从 XML 中提取所有文本节点（跳过辅助状态节点）。"""
         texts = []
         try:
             root = ET.fromstring(xml)
             for elem in root.iter():
+                rid = elem.get("resource-id", "") or ""
+                if any(part in rid for part in self._NOISE_ID_PARTS):
+                    continue
                 text = elem.get("text", "").strip()
                 if text:
                     texts.append(text)
-                # 也提取 content-desc
                 desc = elem.get("content-desc", "").strip()
                 if desc:
                     texts.append(desc)
         except ET.ParseError:
             pass
         return texts
+
+    # Gemini 的回复正文节点（实测 resource-id），按其取值最可靠；
+    # 其它 App 没有这个 id 时回退到通用的"新增文本"策略。
+    _REPLY_ID_PARTS = ("assistant_robin_text", "response_text", "markdown_view")
+
+    def _extract_reply_text(self, xml: str) -> str:
+        """优先从"回复正文"节点取文本，取不到返回空串。"""
+        try:
+            root = ET.fromstring(xml)
+            for elem in root.iter():
+                rid = elem.get("resource-id", "") or ""
+                if any(part in rid for part in self._REPLY_ID_PARTS):
+                    text = elem.get("text", "").strip()
+                    if text and not self._is_boilerplate(text):
+                        return text
+        except ET.ParseError:
+            pass
+        return ""
 
     async def _run_adb(self, cmd: str) -> subprocess.CompletedProcess:
         """执行 ADB 命令。"""

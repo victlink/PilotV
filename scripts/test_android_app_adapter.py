@@ -177,6 +177,21 @@ class TestAndroidAppAdapter(unittest.IsolatedAsyncioTestCase):
         expected = base64.b64encode("你好，请简短回复".encode("utf-8")).decode("ascii")
         self.assertTrue(any(expected in a for a in all_args))
 
+    def test_extract_reply_text_prefers_assistant_node(self):
+        """回复正文从 assistant_robin_text 节点取，TTS 状态 desc 不算回复。"""
+        xml = """<?xml version="1.0"?>
+<hierarchy>
+  <node text="" content-desc="Response complete"
+        resource-id="com.google.android.googlequicksearchbox:id/assistant_robin_response_streaming_status_a11y"/>
+  <node text="太阳从东方升起。"
+        resource-id="com.google.android.googlequicksearchbox:id/assistant_robin_text"/>
+  <node text="Gemini 是一款 AI 工具，其回答未必正确无误。"
+        resource-id="com.google.android.googlequicksearchbox:id/assistant_robin_mode_boundary_note_body"/>
+</hierarchy>"""
+        self.assertEqual(self.adapter._extract_reply_text(xml), "太阳从东方升起。")
+        # 通用文本提取应跳过 a11y/状态节点，不含 "Response complete"
+        self.assertNotIn("Response complete", self.adapter._extract_texts(xml))
+
     def test_boilerplate_filters_timestamp(self):
         """状态栏时间/日期不能当成 App 回复（实测返回过 '16:45'）。"""
         self.assertTrue(self.adapter._is_boilerplate("16:45"))
