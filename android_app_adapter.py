@@ -279,8 +279,15 @@ class AndroidAppAdapter:
     @classmethod
     def _is_boilerplate(cls, text: str) -> bool:
         t = text.strip()
-        return (not t or any(b in t for b in cls._BOILERPLATE)
-                or t.startswith("&#"))
+        if not t or any(b in t for b in cls._BOILERPLATE) or t.startswith("&#"):
+            return True
+        # 状态栏时间/日期会随分钟跳动，每次 dump 都是"新增文本"，
+        # 但它绝不是 App 的回复（实测被误当成回复返回过 "16:45"）。
+        if re.fullmatch(r'\d{1,2}:\d{2}(:\d{2})?', t):
+            return True
+        if re.fullmatch(r'\d{1,2}[-/.]\d{1,2}([-/.]\d{2,4})?', t):
+            return True
+        return False
 
     async def _wait_for_response(self, timeout: int) -> str:
         """轮询等待回复出现：对比文本变化，取新增且非免责声明的文本。

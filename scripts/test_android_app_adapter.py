@@ -178,6 +178,16 @@ class TestAndroidAppAdapter(unittest.IsolatedAsyncioTestCase):
         expected = base64.b64encode("你好，请简短回复".encode("utf-8")).decode("ascii")
         self.assertTrue(any(expected in a for a in all_args))
 
+    def test_boilerplate_filters_timestamp(self):
+        """状态栏时间/日期不能当成 App 回复（实测返回过 '16:45'）。"""
+        self.assertTrue(self.adapter._is_boilerplate("16:45"))
+        self.assertTrue(self.adapter._is_boilerplate("9:05:30"))
+        self.assertTrue(self.adapter._is_boilerplate("12/06"))
+        self.assertTrue(self.adapter._is_boilerplate("Gemini 是一款 AI 工具，回答未必正确"))
+        # 正常回复不该被误杀
+        self.assertFalse(self.adapter._is_boilerplate("2"))
+        self.assertFalse(self.adapter._is_boilerplate("你好，答案是 42"))
+
     @mock.patch.object(AndroidAppAdapter, "_dump_ui")
     @mock.patch.object(AndroidAppAdapter, "_run_adb")
     async def test_press_enter_fallback(self, mock_run, mock_dump):
