@@ -162,24 +162,33 @@ class AndroidAppAdapter:
                 pass
 
     async def _launch_app(self):
-        """启动 App（优先用 Deep Link，失败回退到 am start）。"""
+        """启动 App 到主界面。
+
+        Gemini 的 https://gemini.google.com/app?q= Deep Link 会被系统浏览器/
+        Google Assistant 拦截，经常开不到对话页（实测停在 Assistant 或桌面），
+        所以改为**优先按包名 monkey 启动 LAUNCHER Activity**（最稳，实测能进
+        对话界面），失败再试 Deep Link，最后兜 am start 已知入口。
+        Deep Link 里的 q= 参数 Gemini 本来也忽略，丢了不亏。
+        """
+        # 1) 按包名启动主 Activity（monkey 会挑 LAUNCHER，绕开被拦截的 Deep Link）
+        r = await self._run_adb(
+            f"adb {self._device_prefix} shell monkey -p {self.config.package} "
+            f"-c android.intent.category.LAUNCHER 1")
+        if r.returncode == 0 and "monkey aborted" not in (r.stderr or "").lower():
+            return
+
+        # 2) 回退：Deep Link（对 ChatGPT/Grok 这类原生 scheme 有效）
         if self.config.deep_link:
-            # 尝试用 Deep Link 启动
-            cmd = (
-                f"adb {self._device_prefix} shell am start "
-                f"-a android.intent.action.VIEW "
-                f"-d '{self.config.deep_link}'"
-            )
+            cmd = (f"adb {self._device_prefix} shell am start "
+                   f"-a android.intent.action.VIEW -d '{self.config.deep_link}'")
             result = await self._run_adb(cmd)
             if result.returncode == 0:
                 return
 
-        # 回退到 am start
-        cmd = (
+        # 3) 最后兜底：显式 MainActivity
+        await self._run_adb(
             f"adb {self._device_prefix} shell am start "
-            f"-n {self.config.package}/.MainActivity"
-        )
-        await self._run_adb(cmd)
+            f"-n {self.config.package}/.MainActivity")
 
     async def _focus_input(self):
         """从无障碍树找到 EditText，点它中心把焦点落到输入框。

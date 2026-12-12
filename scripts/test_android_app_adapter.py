@@ -120,31 +120,30 @@ class TestAndroidAppAdapter(unittest.IsolatedAsyncioTestCase):
         self.adapter = AndroidAppAdapter(self.config)
 
     @mock.patch.object(AndroidAppAdapter, "_run_adb")
-    async def test_launch_app_with_deep_link(self, mock_run):
-        """启动 App：Deep Link 成功。"""
+    async def test_launch_app_prefers_package_monkey(self, mock_run):
+        """启动 App：优先按包名 monkey 启动 LAUNCHER（绕开被拦截的 Deep Link）。"""
         mock_run.return_value = mock.AsyncMock(
             returncode=0, stdout="", stderr=""
         )
         await self.adapter._launch_app()
-        # 验证调用了 Deep Link 命令
         mock_run.assert_called_once()
         call_args = mock_run.call_args[0][0]
-        self.assertIn("am start", call_args)
-        self.assertIn("chatgpt://new-chat?prompt=", call_args)
+        self.assertIn("monkey -p com.openai.chatgpt", call_args)
 
     @mock.patch.object(AndroidAppAdapter, "_run_adb")
-    async def test_launch_app_fallback_to_am_start(self, mock_run):
-        """启动 App：Deep Link 失败，回退到 am start。"""
-        # 第一次调用（Deep Link）失败，第二次（am start）成功
+    async def test_launch_app_fallback_chain(self, mock_run):
+        """启动 App：monkey 失败 → Deep Link → am start 逐级回退。"""
         mock_run.side_effect = [
-            mock.AsyncMock(returncode=1, stdout="", stderr="error"),
-            mock.AsyncMock(returncode=0, stdout="", stderr=""),
+            mock.AsyncMock(returncode=1, stdout="", stderr="error"),  # monkey
+            mock.AsyncMock(returncode=1, stdout="", stderr="error"),  # deep link
+            mock.AsyncMock(returncode=0, stdout="", stderr=""),       # am start
         ]
         await self.adapter._launch_app()
-        self.assertEqual(mock_run.call_count, 2)
-        # 第二次调用应该是 am start -n
-        second_call = mock_run.call_args_list[1][0][0]
-        self.assertIn("am start -n com.openai.chatgpt/.MainActivity", second_call)
+        self.assertEqual(mock_run.call_count, 3)
+        calls = [c[0][0] for c in mock_run.call_args_list]
+        self.assertIn("monkey -p com.openai.chatgpt", calls[0])
+        self.assertIn("chatgpt://new-chat?prompt=", calls[1])
+        self.assertIn("am start -n com.openai.chatgpt/.MainActivity", calls[2])
 
     @mock.patch.object(AndroidAppAdapter, "_run_adb")
     async def test_input_text(self, mock_run):
