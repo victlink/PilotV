@@ -1457,11 +1457,12 @@ class ArtifactStore:
             is_host = 1 if legacy_host else 0
         else:
             is_host = 1 if _as_bool(p.get("is_host")) else 0
-        # 会话只属于模型成员：话筒/外部音源是"人说话"，留一个没用的会话键
-        # 只会去和真正的 agent 抢唯一性，所以直接置空。
+        # 会话只属于模型成员：话筒/外部音源/安卓 App 不是"模型在说话"，
+        # 留一个没用的会话键只会去和真正的 agent 抢唯一性，所以直接置空。
+        # 模型成员的 session_key 由后端自动生成：用户只需给显示名/人格/模型，
+        # 不必理解"每个 agent 要一个独占会话"这种内部概念。
         if input_mode == "model" and not session_key:
-            raise ValueError(
-                "模型控制（input_mode=model）的成员必须给一个自己的 session_key")
+            session_key = f"pilotv-{room_id}-{uuid.uuid4().hex[:12]}"
         if input_mode != "model":
             session_key = None
 
@@ -1570,8 +1571,9 @@ class ArtifactStore:
             else:
                 is_host = 1 if _as_bool(p.get("is_host")) else 0
             if input_mode == "model" and not session_key:
-                raise ValueError(
-                    "模型控制（input_mode=model）的成员必须给一个自己的 session_key")
+                # 新成员由 add 时生成；这里兜底：老数据/改成 model 的成员
+                # 若一直没有会话键，补一个，绝不因为"没填"就报错卡住用户。
+                session_key = f"pilotv-{room_id}-{uuid.uuid4().hex[:12]}"
             if input_mode != "model":
                 session_key = None
             other = self._db.execute(
@@ -1875,9 +1877,11 @@ class ArtifactStore:
                 if not row:
                     raise ValueError(f"成员不属于该房间: {mid}")
                 mode = (row["input_mode"] if "input_mode" in row.keys() else None) or "model"
-                if mode != "model":
+                # 安卓 App 成员由后端 ADB 适配器代发（和模型一样能被点名），
+                # 必须能排进发言顺序；只有"人在说话"的话筒/外部音源不能排。
+                if mode not in ("model", "android_app"):
                     raise ValueError(
-                        f"只有模型控制（input_mode=model）的成员能排入发言顺序: {mid}")
+                        f"只有模型控制或安卓 App 成员能排入发言顺序: {mid}")
                 seen.add(mid)
                 clean.append(mid)
             self._db.execute(
@@ -1912,9 +1916,10 @@ class ArtifactStore:
             if not m:
                 raise ValueError(f"成员不属于该房间: {member_id}")
             mode = (m["input_mode"] if "input_mode" in m.keys() else None) or "model"
-            if mode != "model":
+            # 同 set_speak_order：安卓 App 由 ADB 适配器代发，可点名、可入顺序表。
+            if mode not in ("model", "android_app"):
                 raise ValueError(
-                    f"只有模型控制（input_mode=model）的成员能排入发言顺序: {member_id}")
+                    f"只有模型控制或安卓 App 成员能排入发言顺序: {member_id}")
             order.append(member_id)
             self._db.execute(
                 "UPDATE rooms SET speak_order_json=?, updated_at=? WHERE id=?",

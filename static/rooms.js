@@ -2247,15 +2247,34 @@ let lastSpeechText = '';       // 连点多个头像时复用同一段当前输�
 let stageFree = false;
 let stageLayout = null;         // { main:{x,y,w,h,z,px,py}, caption:{...}, roster:{...}, icons:{mid:{x,y,w,z}} }
 
+let errorTimer = null;
+/** 错误横幅：fixed 浮层会盖住右上角的按钮，所以点一下或 12 秒后自动收起。
+ *  和 #notice 一样可自动消失，只是留得更久一点（错误比引导更值得看完）。 */
 function showError(err) {
   const box = $('error');
+  if (errorTimer) { clearTimeout(errorTimer); errorTimer = null; }
   const text = String((err && err.message) || err || '');
   if (!text) { box.hidden = true; box.textContent = ''; return; }
   box.hidden = false;
   box.textContent = text;
+  errorTimer = setTimeout(() => {
+    box.hidden = true;
+    box.textContent = '';
+    errorTimer = null;
+  }, 12000);
 }
 
 function clearError() { showError(''); }
+// 点横幅本身立刻关掉（它挡住了下面的按钮，用户得能一键让开）。
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('DOMContentLoaded', () => {
+    const box = $('error');
+    if (box) {
+      box.title = '点一下关闭';
+      box.addEventListener('click', clearError);
+    }
+  });
+}
 
 let noticeTimer = null;
 /** 引导提示（绿色，会自动消失）。
@@ -2565,21 +2584,22 @@ function formPart(form, key) {
   return form ? form.querySelector(`[data-f="${key}"]`) : null;
 }
 
-/** form-scoped 输入方式联动：会话/音源/安卓字段的显隐与必填。 */
+/** form-scoped 输入方式联动：会话/模型/音源/安卓字段的显隐与必填。
+ *  设置界面只留用户真正要选的：只有 model 才显示模型下拉；session key 由
+ *  后端自动生成，字段始终隐藏（保留 hidden input 仅为回填旧值、编辑不抹掉）。 */
 function syncSessionFieldIn(form) {
   if (!form) return;
   const modeSel = formField(form, 'input_mode');
   const mode = modeSel ? modeSel.value : 'model';
-  const needSession = mode === 'model';
+  // 模型选择只有 model 成员需要；话筒/外部音源/安卓 App 都不是"模型在说话"。
+  const modelField = formPart(form, 'model-field');
+  if (modelField) modelField.hidden = mode !== 'model';
+  const customField = formPart(form, 'model-custom-field');
+  if (customField && mode !== 'model') customField.hidden = true;
   const sessionField = formPart(form, 'session-field');
-  if (sessionField) sessionField.hidden = !needSession;
+  if (sessionField) sessionField.hidden = true; // 后端自动生成，界面永不显示
   const sessionInput = formField(form, 'session_key');
-  if (sessionInput) {
-    sessionInput.required = needSession;
-    if (!needSession) sessionInput.value = '';
-  }
-  const hint = formPart(form, 'session-hint');
-  if (hint) hint.textContent = needSession ? 'model 必填' : '话筒/外部音源/安卓 App 不需要会话';
+  if (sessionInput) sessionInput.required = false;
   const audioField = formPart(form, 'audio-field');
   if (audioField) audioField.hidden = mode !== 'external_audio';
   const audioSel = formField(form, 'audio_device');
@@ -4275,24 +4295,23 @@ onForm('create', async (data) => {
   if (nameInput) nameInput.focus({ preventScroll: true });
 });
 
-/** 输入方式与"会话是否必填"的联动。
- *  model 必须有会话（模型要一个自己独占的 sessionKey）；
- *  话筒/外部音源是人在说话，没有会话，也**不能**把必填校验压在他们头上。
+/** 输入方式与表单字段的联动。
+ *  设置界面只留用户要选的：模型下拉只有 model 成员显示；session key 由后端
+ *  自动生成（字段始终隐藏）；话筒/外部音源不背"会话必填"的校验。
  */
 function syncSessionField() {
   const mode = ($('member-input-mode') || {}).value || 'model';
+  // 模型选择只有 model 成员需要。
+  const modelLabel = document.querySelector('#member [data-f="model-field"]');
+  if (modelLabel) modelLabel.hidden = mode !== 'model';
+  if (mode !== 'model') {
+    const custom = $('model-custom-field');
+    if (custom) custom.hidden = true;
+  }
   const field = $('session-field');
+  if (field) field.hidden = true; // 后端自动生成，界面永不显示
   const input = field ? field.querySelector('input[name=session_key]') : null;
-  const hint = $('session-hint');
-  const needSession = mode === 'model';
-  if (field) field.hidden = !needSession;
-  if (input) {
-    input.required = needSession;
-    if (!needSession) input.value = '';
-  }
-  if (hint) {
-    hint.textContent = needSession ? 'model 必填' : '话筒/外部音源/安卓 App 不需要会话';
-  }
+  if (input) input.required = false;
   // 外部音源才显示设备选择：线路输入/虚拟声卡/其它 app 路由进来的音源。
   const audioField = $('audio-device-field');
   if (audioField) audioField.hidden = mode !== 'external_audio';

@@ -441,14 +441,17 @@
               </select>
             </label>
 
-            <label id="session-field" data-f="session-field">会话 session key（<span id="session-hint" data-f="session-hint">model 必填</span>，且不能和别人共用）
-              <input name="session_key" maxlength="200" autocomplete="off">
+            <!-- session key 由后端为每个模型成员自动生成，用户不需要也不应该手动配：
+                 留一个隐藏 input 只为兼容既有编辑逻辑（回填旧值、编辑时不抹掉），
+                 字段不再出现在设置界面。 -->
+            <label id="session-field" data-f="session-field" hidden>
+              <input type="hidden" name="session_key">
             </label>
-            <!-- 模型：从 PilotV 已配置的模型库（pilotdeck.yaml 的 model.providers）
-                 下拉选择，id 原样透传给 submit_turn 的 modelOverride。
-                 选项由 /api/artifacts/models 填（gateway 的 model_catalog_list）。
-                 选「自定义…」时才露出文本框，兼容库里还没有的模型。 -->
-            <label>模型（从 PilotV 已配置的模型库选）
+            <!-- 模型：只有 input_mode=model 的成员才需要选模型（话筒/外部音源/
+                 安卓 App 都不是模型在说话）。从 PilotV 已配置的模型库下拉选，
+                 id 原样透传给 submit_turn 的 modelOverride；选项由
+                 /api/artifacts/models 填。选「自定义…」才露文本框。 -->
+            <label data-f="model-field">模型（从 PilotV 已配置的模型库选）
               <select name="model" id="member-model">
                 <option value="">（不指定：用该会话自己的默认模型）</option>
               </select>

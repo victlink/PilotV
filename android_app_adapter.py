@@ -39,13 +39,35 @@ class AndroidAppConfig:
 class AndroidAppAdapter:
     """ADB 安卓 App 适配器。"""
 
+    # ADBKeyboard：ADB 广播输入 Unicode 的专用输入法。中文 prompt 必须先切到它，
+    # 否则 `input text` 遇非 ASCII 直接失败；设备没装就只能在 preflight 里提示。
+    ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
+
     def __init__(self, config: AndroidAppConfig):
         self.config = config
         self._device_prefix = f"-s {config.device_id}" if config.device_id else ""
+        self._prev_ime = None  # send_prompt 期间临时切换的输入法，结束要还原
 
     def adb_bin(self) -> str:
         """adb 可执行文件：优先环境变量 PILOTV_ADB_BIN（可写绝对路径），否则 PATH。"""
         return (os.environ.get("PILOTV_ADB_BIN") or "").strip() or "adb"
+
+    async def _switch_to_adb_keyboard(self):
+        """记录当前输入法并切到 ADBKeyboard（中文 prompt 需要它）。
+        设备没装 ADBKeyboard 时静默跳过 —— 后续广播会失败，由 send_prompt 的
+        空回复兜底，preflight 也会提前提示。"""
+        r = await self._run_adb(
+            f"adb {self._device_prefix} shell settings get secure default_input_method")
+        self._prev_ime = (r.stdout or "").strip() or None
+        await self._run_adb(
+            f"adb {self._device_prefix} shell ime set {self.ADB_KEYBOARD_IME}")
+
+    async def _restore_ime(self):
+        """还原 send_prompt 前用户的输入法，不影响平板上的其它使用。"""
+        if self._prev_ime and self._prev_ime != self.ADB_KEYBOARD_IME:
+            await self._run_adb(
+                f"adb {self._device_prefix} shell ime set '{self._prev_ime}'")
+            self._prev_ime = None
 
     def preflight(self) -> str:
         """同步预检，返回可读的问题描述；没问题返回空串。
@@ -82,6 +104,17 @@ class AndroidAppAdapter:
         elif not devices:
             return ("没有已授权的 ADB 设备：请在平板上打开 USB 调试并点「允许」，"
                     "或先运行 `adb connect <设备IP>:5555`。")
+        # 中文 prompt 要靠 ADBKeyboard 输入：设备没装就提前说清楚，
+        # 否则 `input text` 遇中文直接失败，最后只看到"无回复"。
+        target = self.config.device_id or devices[0]
+        proc = subprocess.run(
+            [adb, "-s", target, "shell", "pm", "list", "packages",
+             "com.android.adbkeyboard"],
+            capture_output=True, text=True, timeout=8)
+        if "com.android.adbkeyboard" not in (proc.stdout or ""):
+            return ("平板缺少 ADBKeyboard 输入法：中文 prompt 无法输入。"
+                    "请在平板上安装 ADBKeyboard（com.android.adbkeyboard）"
+                    "并启用该输入法后再试。")
         return ""
 
     async def send_prompt(self, prompt: str, timeout: int = 30) -> str:
@@ -99,14 +132,21 @@ class AndroidAppAdapter:
             await self._launch_app()
             await asyncio.sleep(2)  # 等 App 加载
 
-            # 2. 输入 prompt
+            # 2. 切到 ADBKeyboard：中文 prompt 必须靠它广播输入（末尾 finally 还原）
+            await self._switch_to_adb_keyboard()
+
+            # 3. 显式把焦点落到输入框：Deep Link 常被系统浏览器/助手拦下，
+            #    回来后焦点不一定在输入框。从无障碍树找 EditText 点一下最稳。
+            await self._focus_input()
+
+            # 4. 输入 prompt
             await self._input_text(prompt)
             await asyncio.sleep(0.5)
 
-            # 3. 点击发送（按 Enter）
+            # 5. 点击发送按钮（ADBKeyboard 下 Enter 是换行，不能按 Enter）
             await self._press_enter()
 
-            # 4. 等待回复
+            # 6. 等待回复
             response = await self._wait_for_response(timeout)
             return response
 
@@ -114,6 +154,12 @@ class AndroidAppAdapter:
             # 容错：任何异常都返回空字符串，不抛异常
             print(f"[AndroidAppAdapter] 发送失败: {exc}")
             return ""
+        finally:
+            # 无论成功失败都还原输入法，别把用户的平板留在 ADBKeyboard 上。
+            try:
+                await self._restore_ime()
+            except Exception:
+                pass
 
     async def _launch_app(self):
         """启动 App（优先用 Deep Link，失败回退到 am start）。"""
@@ -135,29 +181,117 @@ class AndroidAppAdapter:
         )
         await self._run_adb(cmd)
 
+    async def _focus_input(self):
+        """从无障碍树找到 EditText，点它中心把焦点落到输入框。
+
+        Deep Link 经常被系统浏览器/Google Assistant 拦截（Gemini 的
+        https://gemini.google.com/app?q= 就会），App 打开后当前焦点不一定
+        在输入框；显式点一下能保证后续 ADB_INPUT_TEXT 广播落到正确位置。
+        找不到输入框也不算失败（某些 App 用 WebView 自定义输入），只是跳过。
+        """
+        xml = await self._dump_ui()
+        m = re.search(
+            r'<node[^>]*class="android.widget.EditText"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',
+            xml)
+        if not m:
+            return
+        x1, y1, x2, y2 = (int(m.group(i)) for i in range(1, 5))
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        await self._run_adb(
+            f"adb {self._device_prefix} shell input tap {cx} {cy}")
+
     async def _input_text(self, text: str):
-        """输入文本到当前焦点输入框。"""
-        # ADB input text 不支持空格，用 %s 替代
-        escaped = text.replace(" ", "%s").replace("'", "\\'")
-        cmd = f"adb {self._device_prefix} shell input text '{escaped}'"
-        await self._run_adb(cmd)
+        """输入文本到当前焦点输入框。
+
+        `adb shell input text` 只吃 ASCII：中文/emoji 会直接抛
+        NullPointerException，输入失败但退出码仍是 0，最后只看到"无回复"。
+        非 ASCII 一律走 ADBKeyboard 的 ADB_INPUT_TEXT 广播（Unicode 通吃）；
+        设备上没装 ADBKeyboard 时回退到 `input text` 的 %s 转义写法。
+        """
+        # 先清空输入框：ADBKeyboard 广播是"追加"，不清会把上一轮的残留
+        # 文本和新 prompt 拼在一起（实测输入框里出现"旧句新句"串起来的脏数据）。
+        # 光标移到末尾后连发 DEL（keycode 67），200 次足够覆盖任何正常输入。
+        await self._run_adb(
+            f"adb {self._device_prefix} shell input keyevent KEYCODE_MOVE_END")
+        await self._run_adb(
+            f"adb {self._device_prefix} shell input keyevent "
+            + " ".join(["67"] * 200))
+
+        # 纯 ASCII：沿用最通用的 input text（空格 %s、单引号转义）。
+        if text.isascii():
+            escaped = text.replace(" ", "%s").replace("'", "\\'")
+            cmd = f"adb {self._device_prefix} shell input text '{escaped}'"
+            await self._run_adb(cmd)
+            return
+
+        # 非 ASCII（中文 prompt 的典型情况）：用 ADBKeyboard 广播原文。
+        # --es msg 里的文本用 base64 传递，避开 shell 引号/空格的转义地狱。
+        import base64
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        cmd = (f"adb {self._device_prefix} shell am broadcast "
+               f"-a ADB_INPUT_B64 --es msg '{b64}'")
+        result = await self._run_adb(cmd)
+        # 新版 ADBKeyboard 认 ADB_INPUT_TEXT + --es msg（直接 Unicode），
+        # 但 shell 单引号里的中文/引号易碎，仅当 B64 广播明显失败时才兜。
+        if result.returncode != 0 and "'" not in text:
+            cmd = (f"adb {self._device_prefix} shell am broadcast "
+                   f"-a ADB_INPUT_TEXT --es msg '{text}'")
+            await self._run_adb(cmd)
 
     async def _press_enter(self):
-        """按 Enter 键（keycode 66）。"""
-        cmd = f"adb {self._device_prefix} shell input keyevent 66"
-        await self._run_adb(cmd)
+        """提交输入：优先点 UI 上 content-desc=发送 的按钮，回退按 Enter（keycode 66）。
+
+        为什么不能只按 Enter：ADBKeyboard 输入法下 keyevent 66 被当成"换行"
+        插进输入框（实测文本尾部多出 &#10;），消息根本发不出去。Gemini 这类
+        App 有一个明确的发送按钮（content-desc="发送"），点它才真的提交。
+        找不到发送按钮时（ChatGPT 等按 Enter 提交的 App）仍回退 keyevent 66。
+        """
+        xml = await self._dump_ui()
+        # content-desc 或 resource-id 里带 send/发送 的可点击节点；
+        # 从命中的整段 node 里再抠 bounds（避免捕获组错位）。
+        node = None
+        for pattern in (
+            r'<node[^>]*content-desc="(?:发送|Send|send)"[^>]*/>',
+            r'<node[^>]*resource-id="[^"]*send_button[^"]*"[^>]*/>',
+        ):
+            m = re.search(pattern, xml, re.IGNORECASE)
+            if m:
+                node = m.group(0)
+                break
+        if node:
+            bounds = re.search(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', node)
+            if bounds:
+                x1, y1, x2, y2 = (int(bounds.group(i)) for i in range(1, 5))
+                await self._run_adb(
+                    f"adb {self._device_prefix} shell input tap "
+                    f"{(x1 + x2) // 2} {(y1 + y2) // 2}")
+                return
+        # 回退：Enter（对按 Enter 提交的 App 有效）
+        await self._run_adb(
+            f"adb {self._device_prefix} shell input keyevent 66")
+
+    # Gemini/助手在回复下方附加的免责声明/状态词，不算回复正文。
+    _BOILERPLATE = (
+        "Gemini 是一款 AI 工具", "回答未必正确无误", "Gemini 自动",
+        "问问 Gemini", "发送", "麦克风", "输入 @",
+    )
+
+    @classmethod
+    def _is_boilerplate(cls, text: str) -> bool:
+        t = text.strip()
+        return (not t or any(b in t for b in cls._BOILERPLATE)
+                or t.startswith("&#"))
 
     async def _wait_for_response(self, timeout: int) -> str:
-        """轮询等待回复出现。
+        """轮询等待回复出现：对比文本变化，取新增且非免责声明的文本。
 
-        策略：每 2 秒 dump 一次 UI，对比文本变化，
-        找出新增的文本节点作为回复。
+        回复可能很短（"2"），所以不再用 len>10 硬过滤；改为剔除已知的系统
+        文案，再优先取屏幕上最后一条新增文本（越靠后 = 越新的消息）。
         """
-        # 先 dump 一次作为基线
         baseline_xml = await self._dump_ui()
         baseline_texts = self._extract_texts(baseline_xml)
+        texts = list(baseline_texts)  # 兜底：timeout<=0 或一次都没轮询时也有值
 
-        # 轮询等待
         elapsed = 0
         interval = 2
         while elapsed < timeout:
@@ -167,14 +301,15 @@ class AndroidAppAdapter:
             xml = await self._dump_ui()
             texts = self._extract_texts(xml)
 
-            # 找出新增的文本
-            new_texts = [t for t in texts if t not in baseline_texts and len(t) > 10]
+            new_texts = [t for t in texts
+                         if t not in baseline_texts and not self._is_boilerplate(t)]
             if new_texts:
-                # 返回最长的文本（通常是回复内容）
-                return max(new_texts, key=len)
+                # 最后一条新增文本 = 最新消息（如"2"），比"最长文本"准确。
+                return new_texts[-1]
 
-        # 超时：返回当前屏幕上的最长文本
-        return max(texts, key=len) if texts else ""
+        # 超时：取屏幕上最后一条非免责声明文本；再不行退回最长的。
+        clean = [t for t in texts if not self._is_boilerplate(t)]
+        return (clean[-1] if clean else (max(texts, key=len) if texts else ""))
 
     async def _dump_ui(self) -> str:
         """导出当前屏幕的无障碍树（XML）。"""

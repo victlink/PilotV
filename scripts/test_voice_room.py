@@ -32,21 +32,19 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("voice", store_mod.ROOM_KINDS)
 
     def test_host_member_requires_session_key(self):
-        """模型控制的主持人必须独占会话；话筒主持人没有会话是合法形态。
+        """模型成员（含主持人）的 session_key 由后端自动生成；话筒主持人没有会话是合法形态。
 
         v2 起「主持人」是身份、不是职能：同为主持人，可以是模型自动执行
-        （input_mode=model，必须有会话），也可以是人在话筒后面说
-        （input_mode=microphone，不该有会话）。旧断言默认 host 一定吃会话，
-        在 v2 下已不成立，这里按新语义重写。
+        （input_mode=model），也可以是人在话筒后面说（input_mode=microphone）。
+        会话键不要求用户手填 —— 后端给每个模型成员生成一个独占键。
         """
         s = make_store()
         rid = s.create_room({"name": "r"})["id"]
-        # 模型控制但没会话 → 仍然是错的
-        with self.assertRaises(ValueError):
-            s.add_room_member(rid, {"display_name": "h",
+        # 模型主持人没传会话键 → 自动生成，不再报错
+        m = s.add_room_member(rid, {"display_name": "h",
                                     "input_mode": "model", "is_host": 1})
-        m = s.add_room_member(rid, {"display_name": "h", "role": "host",
-                                    "session_key": "sk-h"})
+        self.assertTrue(m["session_key"])
+        self.assertTrue(m["session_key"].startswith("pilotv-"))
         self.assertEqual(m["role"], "host")
         self.assertEqual(m["is_host"], 1)
         self.assertEqual(m["input_mode"], "model")
@@ -342,11 +340,19 @@ class IdentityValidationTests(unittest.TestCase):
         self.assertEqual(m["session_key"], "")
         s.close()
 
-    def test_add_member_model_requires_session(self):
+    def test_add_member_model_auto_session(self):
         s = make_store()
         rid = s.create_room({"name": "r"})["id"]
-        with self.assertRaises(ValueError):
-            s.add_room_member(rid, {"display_name": "m", "input_mode": "model"})
+        # 模型成员不填会话键 → 后端自动生成独占键；两次生成不能撞车
+        a = s.add_room_member(rid, {"display_name": "a", "input_mode": "model"})
+        b = s.add_room_member(rid, {"display_name": "b", "input_mode": "model"})
+        self.assertTrue(a["session_key"])
+        self.assertTrue(b["session_key"])
+        self.assertNotEqual(a["session_key"], b["session_key"])
+        # 用户显式指定仍然尊重（老数据/外部客户端兼容）
+        c = s.add_room_member(rid, {"display_name": "c", "input_mode": "model",
+                                    "session_key": "sk-custom"})
+        self.assertEqual(c["session_key"], "sk-custom")
         # 话筒成员就算误传了会话也要落成 NULL：人的嘴没有 sessionKey
         m = s.add_room_member(rid, {"display_name": "人", "input_mode": "microphone",
                                     "session_key": "sk-ignore"})
@@ -464,6 +470,22 @@ class SpeakOrderFilterTests(unittest.TestCase):
             self.s.append_speak_member(self.rid, self.mic["member_id"])
         order = self.s.append_speak_member(self.rid, self.model["member_id"])
         self.assertEqual(order, [self.model["member_id"]])
+
+    def test_speak_order_accepts_android_app(self):
+        """安卓 App 成员由 ADB 适配器代发，和模型一样能排入发言顺序。"""
+        app = self.s.add_room_member(
+            self.rid, {"display_name": "小平板", "input_mode": "android_app",
+                       "android_app_package": "com.google.android.apps.bard"})
+        self.s.set_speak_order(self.rid, [app["member_id"],
+                                          self.model["member_id"]])
+        self.assertEqual(self.s.get_room(self.rid)["speak_order"],
+                         [app["member_id"], self.model["member_id"]])
+
+    def test_append_speak_member_accepts_android_app(self):
+        app = self.s.add_room_member(
+            self.rid, {"display_name": "小平板2", "input_mode": "android_app"})
+        order = self.s.append_speak_member(self.rid, app["member_id"])
+        self.assertEqual(order, [app["member_id"]])
 
 
 class InterruptStoreTests(unittest.TestCase):

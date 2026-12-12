@@ -210,6 +210,28 @@ def main():
         "host-mic-muted", "speak-all-muted", "speak-budget-exhausted",
         "console.warn",
     ])
+    # 错误横幅可关闭：fixed 浮层会挡住右上角按钮，必须点一下即关 + 定时自动收。
+    check("rooms.js", text["js"], [
+        "box.addEventListener('click', clearError)",
+        "errorTimer = setTimeout(",
+    ])
+    # 成员设置只留用户要选的：session key 后端自动生成（界面隐藏），
+    # 模型下拉只有 model 成员显示（form-scoped 与顶层入口都要联动）。
+    check("rooms.html", text["html"], [
+        'data-f="model-field"',
+        'type="hidden" name="session_key"',
+    ])
+    check("rooms.js", text["js"], [
+        "formPart(form, 'model-field')",
+        "modelField.hidden = mode !== 'model'",
+        "modelLabel.hidden = mode !== 'model'",
+        "sessionField.hidden = true",
+    ])
+    # 存储层：session key 自动生成 + 安卓 App 能排入发言顺序。
+    check("store", text["store"], [
+        'session_key = f"pilotv-{room_id}-{uuid.uuid4().hex[:12]}"',
+        'if mode not in ("model", "android_app")',
+    ])
     # is_host 必须恒发 0/1：不能进"空值删除"循环
     js_text = text["js"]
     if "is_host: data.is_host ? 1 : 0" not in js_text:

@@ -153,22 +153,58 @@ class TestAndroidAppAdapter(unittest.IsolatedAsyncioTestCase):
             returncode=0, stdout="", stderr=""
         )
         await self.adapter._input_text("Hello world's test")
-        mock_run.assert_called_once()
-        call_args = mock_run.call_args[0][0]
-        self.assertIn("input text", call_args)
+        # 最后一次调用才是真正的输入（前面是先清空输入框的 DEL 序列）
+        all_args = [c[0][0] for c in mock_run.call_args_list]
+        self.assertTrue(any("input text" in a for a in all_args))
+        call_args = all_args[-1]
         # 空格应该被替换为 %s，单引号被转义为 \'
         self.assertIn("Hello%sworld\\'s%stest", call_args)
+        # 清空步骤：光标移到末尾 + 连发 DEL
+        self.assertTrue(any("KEYCODE_MOVE_END" in a for a in all_args))
 
     @mock.patch.object(AndroidAppAdapter, "_run_adb")
-    async def test_press_enter(self, mock_run):
-        """按 Enter 键（keycode 66）。"""
+    async def test_input_text_chinese_uses_adbkeyboard(self, mock_run):
+        """中文 prompt 必须走 ADBKeyboard 的 B64 广播，不能送进 input text
+        （后者遇非 ASCII 直接 NullPointerException，平板上什么都不会出现）。"""
+        mock_run.return_value = mock.AsyncMock(
+            returncode=0, stdout="", stderr=""
+        )
+        await self.adapter._input_text("你好，请简短回复")
+        all_args = [c[0][0] for c in mock_run.call_args_list]
+        self.assertTrue(any("ADB_INPUT_B64" in a for a in all_args))
+        self.assertFalse(any("input text" in a for a in all_args))
+        # B64 载荷是纯 base64（ASCII），不含原始中文
+        import base64
+        expected = base64.b64encode("你好，请简短回复".encode("utf-8")).decode("ascii")
+        self.assertTrue(any(expected in a for a in all_args))
+
+    @mock.patch.object(AndroidAppAdapter, "_dump_ui")
+    @mock.patch.object(AndroidAppAdapter, "_run_adb")
+    async def test_press_enter_fallback(self, mock_run, mock_dump):
+        """没有发送按钮时回退到 Enter（keycode 66）。"""
+        mock_dump.return_value = "<hierarchy></hierarchy>"  # UI 里没有发送按钮
         mock_run.return_value = mock.AsyncMock(
             returncode=0, stdout="", stderr=""
         )
         await self.adapter._press_enter()
-        mock_run.assert_called_once()
         call_args = mock_run.call_args[0][0]
         self.assertIn("input keyevent 66", call_args)
+
+    @mock.patch.object(AndroidAppAdapter, "_dump_ui")
+    @mock.patch.object(AndroidAppAdapter, "_run_adb")
+    async def test_press_enter_taps_send_button(self, mock_run, mock_dump):
+        """有"发送"按钮时点它，而不是按 Enter（ADBKeyboard 下 Enter 是换行）。"""
+        mock_dump.return_value = (
+            '<hierarchy><node content-desc="发送" '
+            'bounds="[1452,2294][1508,2350]"/></hierarchy>')
+        mock_run.return_value = mock.AsyncMock(
+            returncode=0, stdout="", stderr=""
+        )
+        await self.adapter._press_enter()
+        call_args = mock_run.call_args[0][0]
+        self.assertIn("input tap", call_args)
+        self.assertIn("1480 2322", call_args)  # 按钮中心
+        self.assertNotIn("keyevent 66", call_args)
 
     @mock.patch.object(AndroidAppAdapter, "_dump_ui")
     async def test_extract_texts(self, mock_dump):
@@ -254,16 +290,21 @@ class TestAndroidAppAdapter(unittest.IsolatedAsyncioTestCase):
         mock_send.assert_called_once_with("Hello", timeout=30)
 
     @mock.patch.object(AndroidAppAdapter, "_launch_app")
+    @mock.patch.object(AndroidAppAdapter, "_switch_to_adb_keyboard")
+    @mock.patch.object(AndroidAppAdapter, "_focus_input")
     @mock.patch.object(AndroidAppAdapter, "_input_text")
     @mock.patch.object(AndroidAppAdapter, "_press_enter")
     @mock.patch.object(AndroidAppAdapter, "_wait_for_response")
+    @mock.patch.object(AndroidAppAdapter, "_restore_ime")
     async def test_send_prompt_exception_returns_empty(
-        self, mock_wait, mock_enter, mock_input, mock_launch
+        self, mock_restore, mock_wait, mock_enter, mock_input, mock_focus,
+        mock_switch, mock_launch
     ):
-        """发送 prompt 异常时返回空字符串。"""
+        """发送 prompt 异常时返回空字符串，且始终还原输入法。"""
         mock_wait.side_effect = Exception("ADB error")
         result = await self.adapter.send_prompt("Hello")
         self.assertEqual(result, "")
+        mock_restore.assert_called_once()
 
 
 class TestStoreAndroidAppIntegration(unittest.TestCase):

@@ -93,6 +93,7 @@ header h1 { font-size: 15px; font-weight: 600; line-height: 1.35; margin: 0; }
   border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
   border-radius: var(--radius);
   white-space: pre-wrap;
+  cursor: pointer; /* 点一下就关：这层 fixed 浮层会挡住右上角按钮 */
 }
 
 /* 引导提示（房间刚建好该做什么）：绿色、会自动消失，
