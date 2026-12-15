@@ -24,7 +24,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getWorkBuddyEffectiveModel, runWorkBuddyPrompt } from "./workbuddyDesktop.js";
@@ -46,6 +46,10 @@ const MODEL_MAP: Record<string, Record<string, string>> = {
   workbuddy: {
     "MiniMax/MiniMax-M3.1-Flash": "minimax-m3.1-flash",
     "oMlx/Qwen3.8-27B": "custom-local:Qwen3.8-27B",
+    // Keep in sync with executor-mcp.mjs: pilotdeck.yaml 当前默认 oMlx/Qwen4（oMLX 服务实测在列）。
+    "oMlx/Qwen4": "custom-local:Qwen4",
+    "omlx/Qwen4": "custom-local:Qwen4",
+    "custom-local:Qwen4": "custom-local:Qwen4",
     "custom-local:MiniMax-M3.1-Flash": "custom-local:MiniMax-M3.1-Flash",
     "minimax-m3.1-flash": "minimax-m3.1-flash",
   },
@@ -54,6 +58,9 @@ const MODEL_MAP: Record<string, Record<string, string>> = {
     "minimax-cn/MiniMax-M3.1-Flash": "minimax-cn/MiniMax-M3.1-Flash",
     "oMlx/Qwen3.8-27B": "omlx/Qwen3.8-27B",
     "omlx/Qwen3.8-27B": "omlx/Qwen3.8-27B",
+    // Keep in sync with executor-mcp.mjs: pilotdeck.yaml 当前默认 oMlx/Qwen4（oMLX 服务实测在列）。
+    "oMlx/Qwen4": "omlx/Qwen4",
+    "omlx/Qwen4": "omlx/Qwen4",
   },
 };
 
@@ -61,8 +68,29 @@ export function isDirectExecutor(provider: string): boolean {
   return provider === DIRECT_PROVIDER;
 }
 
+// WorkBuddy 桌面版自动更新把 CLI 装进版本化目录（versions/<ver>/...），
+// 无版本段的默认路径在升级后不存在。env 覆盖存在时优先，否则扫 versions/* 取最高版本。
+// Kept in sync with executor-mcp.mjs.
+function discoverWorkBuddyBin(): string | null {
+  const root = "C:/Program Files/WorkBuddy/versions";
+  let names: string[];
+  try { names = readdirSync(root); } catch { return null; }
+  let best: string | null = null;
+  for (const name of names) {
+    const candidate = `${root}/${name}/resources/app.asar.unpacked/cli/bin/codebuddy`;
+    if (!existsSync(candidate)) continue;
+    if (!best || name.localeCompare(best, undefined, { numeric: true }) > 0) best = name;
+  }
+  return best ? `${root}/${best}/resources/app.asar.unpacked/cli/bin/codebuddy` : null;
+}
+
 function resolveBin(kind: string, env: NodeJS.ProcessEnv): string {
   const override = kind === "opencode" ? env.PILOTV_OPENCODE_BIN : env.PILOTV_WORKBUDDY_BIN;
+  if (override && existsSync(override)) return override;
+  if (kind === "workbuddy") {
+    const discovered = discoverWorkBuddyBin();
+    if (discovered) return discovered;
+  }
   return override || DEFAULT_BINS[kind] || "";
 }
 

@@ -24,7 +24,7 @@ import { spawn } from 'node:child_process';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import {
   desktopSidecarStatus,
@@ -46,8 +46,31 @@ const DEFAULT_BINS = {
   workbuddy: 'C:/Program Files/WorkBuddy/resources/app.asar.unpacked/cli/bin/codebuddy',
 };
 
+// WorkBuddy 桌面版自动更新会把 CLI 装进版本化目录
+// （versions/<ver>/resources/app.asar.unpacked/cli/bin/codebuddy）；
+// 不带版本段的旧默认路径在升级后不存在，导致 "CLI not found"。
+// 优先用 env 覆盖（路径真实存在时），否则扫 versions/* 取最高版本，
+// 最后才落回旧默认路径（保持原报错行为）。
+function discoverWorkBuddyBin() {
+  const root = 'C:/Program Files/WorkBuddy/versions';
+  let names;
+  try { names = readdirSync(root); } catch { return null; }
+  let best = null;
+  for (const name of names) {
+    const candidate = `${root}/${name}/resources/app.asar.unpacked/cli/bin/codebuddy`;
+    if (!existsSync(candidate)) continue;
+    if (!best || name.localeCompare(best, undefined, { numeric: true }) > 0) best = name;
+  }
+  return best ? `${root}/${best}/resources/app.asar.unpacked/cli/bin/codebuddy` : null;
+}
+
 function resolveBin(kind, env = process.env) {
   const override = kind === 'opencode' ? env.PILOTV_OPENCODE_BIN : env.PILOTV_WORKBUDDY_BIN;
+  if (override && existsSync(override)) return override;
+  if (kind === 'workbuddy') {
+    const discovered = discoverWorkBuddyBin();
+    if (discovered) return discovered;
+  }
   return override || DEFAULT_BINS[kind];
 }
 
@@ -56,12 +79,20 @@ function resolveBin(kind, env = process.env) {
 // PilotV 侧模型 ID -> 各 CLI 原生模型 ID。只映射能对上的；对不上的回退时不传 --model，
 // 让 CLI 用自身默认（至少不会因为传了无效 ID 而二次失败）。
 // 来源：pilotdeck.yaml 的 router.tiers + cbc --help 支持的模型列表 + `opencode models` 列表。
-// 注意：opencode 的默认模型是它自带的免费模型（桌面版 UI / 历史会话实测 iceman-free 等），
-// opencode.jsonc 里的 omlx/Qwen3.8-27B 只是可用的 -m 选项、并非默认。正常路径不传 -m 即走免费默认。
+// 注意：opencode 自带免费模型有区域限制（实测 RegionError 403 "This model is not available in
+// your country"），已在 opencode.jsonc 把顶层默认模型设为 omlx/Qwen4（本机 oMLX 服务，/v1/models
+// 实测在列）。正常路径不传 -m 也会走本地模型；下面的映射供显式 --model 回退用。
 const MODEL_MAP = {
   workbuddy: {
     'MiniMax/MiniMax-M3.1-Flash': 'minimax-m3.1-flash',
     'oMlx/Qwen3.8-27B': 'custom-local:Qwen3.8-27B',
+    // 当前 pilotdeck.yaml 的 router.scenarios.default = oMlx/Qwen4。
+    // 缺这条映射时 mapModel() 返回 undefined，回退直接放弃，第一次调用撞上
+    // WorkBuddy 默认云端模型 hy4flash-free 的 RegionError 403 就把错误抛给用户，
+    // 不会再用本地 oMLX 重试（2026-12-07 实测）。
+    'oMlx/Qwen4': 'custom-local:Qwen4',
+    'omlx/Qwen4': 'custom-local:Qwen4',
+    'custom-local:Qwen4': 'custom-local:Qwen4',
     'custom-local:MiniMax-M3.1-Flash': 'custom-local:MiniMax-M3.1-Flash',
     'minimax-m3.1-flash': 'minimax-m3.1-flash',
   },
@@ -73,6 +104,10 @@ const MODEL_MAP = {
     'minimax-cn/MiniMax-M3.1-Flash': 'minimax-cn/MiniMax-M3.1-Flash',
     'oMlx/Qwen3.8-27B': 'omlx/Qwen3.8-27B',
     'omlx/Qwen3.8-27B': 'omlx/Qwen3.8-27B',
+    // 当前 pilotdeck.yaml 的 router.scenarios.default = oMlx/Qwen4；oMLX 服务实测在列。
+    // 缺这条映射时回退 mapModel() 返回 undefined、放弃重试，首次的区域限制错误会直接抛给用户。
+    'oMlx/Qwen4': 'omlx/Qwen4',
+    'omlx/Qwen4': 'omlx/Qwen4',
   },
 };
 
