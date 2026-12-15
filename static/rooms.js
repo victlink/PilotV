@@ -2604,8 +2604,9 @@ function syncSessionFieldIn(form) {
   if (audioField) audioField.hidden = mode !== 'external_audio';
   const audioSel = formField(form, 'audio_device');
   if (audioSel) audioSel.required = mode === 'external_audio';
-  const androidField = formPart(form, 'android-field');
-  if (androidField) androidField.hidden = mode !== 'android_app';
+  form.querySelectorAll('[data-f="android-field"]').forEach((el) => {
+    el.hidden = mode !== 'android_app';
+  });
   const androidInput = formField(form, 'android_app_package');
   if (androidInput) androidInput.required = mode === 'android_app';
   const adbField = formPart(form, 'adb-field');
@@ -2752,6 +2753,7 @@ function fillMemberEditor(form, m) {
   set('tts_voice', m.tts_voice);
   set('android_app_package', m.android_app_package);
   set('adb_device_id', m.adb_device_id);
+  set('android_app_config_json', m.android_app_config_json);
   // 模型/音色/设备可能不在当前下拉里（自定义值、引擎切换、设备被拔），补 option 再选。
   ensureOptionIn(form, 'model', m.model, `${m.model}（当前设置）`);
   ensureOptionIn(form, 'tts_engine', m.tts_engine, `${m.tts_engine}（当前设置）`);
@@ -4326,6 +4328,8 @@ function syncSessionField() {
 
   const adbDeviceField = $('adb-device-field');
   if (adbDeviceField) adbDeviceField.hidden = mode !== 'android_app';
+  const androidConfigField = $('android-config-field');
+  if (androidConfigField) androidConfigField.hidden = mode !== 'android_app';
 }
 
 if ($('member-input-mode')) {
@@ -4363,6 +4367,7 @@ function memberBodyFromForm(form, editing) {
     // 安卓 App 专用字段
     android_app_package: (data.android_app_package || '').trim(),
     adb_device_id: (data.adb_device_id || '').trim(),
+    android_app_config_json: (data.android_app_config_json || '').trim(),
   };
   // 外部音源成员把绑定的设备塞进 profile_json（后端把它当自由 JSON 字符串存取），
   // 这样不必为音源设备单开一列；编辑时即使清空设备也显式写空对象，覆盖旧绑定。

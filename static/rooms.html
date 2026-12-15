@@ -419,6 +419,11 @@
               <span class="muted">多设备时指定，单设备可留空。</span>
             </label>
 
+            <label id="android-config-field" data-f="android-field" hidden>高级选择器 / 超时（可选 · JSON）
+              <textarea name="android_app_config_json" rows="3" maxlength="4000" placeholder='{"send_desc":["发送","Send"],"reply_id_parts":["assistant_robin_text"],"poll_interval":2,"min_reply_chars":4}'></textarea>
+              <span class="muted">一般留空即可（用内置 Gemini 选择器）。要接新 App 时用它覆盖选择器/等待秒数：done_markers / reply_id_parts / noise_id_parts / boilerplate / send_desc / send_id_parts（列表可写逗号分隔字符串）、input_class、launch_wait / post_input_wait / poll_interval、min_reply_chars。列表项可用逗号分隔。写错字段会被忽略，不会导致投递失败。</span>
+            </label>
+
             <label class="inline" data-f="host-field">
               <input type="checkbox" name="is_host" value="1"> 设为主持人（整个房间至多 1 个）
             </label>

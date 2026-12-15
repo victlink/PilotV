@@ -41,7 +41,7 @@ import json
 import os
 import re
 import time
-from dataclasses import replace
+from dataclasses import replace, fields
 
 import aiohttp
 
@@ -1564,6 +1564,31 @@ class RoomOrchestrator:
         if profile_data.get("adb_device_id"):
             config.device_id = profile_data["adb_device_id"]
 
+        # P0：成员级高级配置（JSON 文本）覆盖选择器/超时/校验阈值。
+        # 只接受 AndroidAppConfig 真实存在的字段，拼错/多余键忽略，避免一个
+        # 手误让整个成员投递崩掉。列表字段允许逗号分隔字符串，便于手填。
+        raw_cfg = str(profile_data.get("android_app_config_json") or "").strip()
+        if raw_cfg:
+            try:
+                overrides = json.loads(raw_cfg)
+            except (json.JSONDecodeError, TypeError):
+                overrides = None
+            if isinstance(overrides, dict):
+                valid = {f.name for f in fields(config)}
+                list_fields = {"done_markers", "reply_id_parts", "noise_id_parts",
+                               "boilerplate", "send_desc", "send_id_parts"}
+                clean = {}
+                for k, v in overrides.items():
+                    if k not in valid or k == "package" or k == "device_id":
+                        continue  # 包名/设备有专用入口，不让 JSON 偷偷覆盖
+                    if k in list_fields and isinstance(v, str):
+                        v = tuple(x.strip() for x in v.split(",") if x.strip())
+                    elif k in list_fields and isinstance(v, list):
+                        v = tuple(str(x).strip() for x in v if str(x).strip())
+                    clean[k] = v
+                if clean:
+                    config = replace(config, **clean)
+
         # 通过 ADB 发送 prompt 并等待回复
         adapter = AndroidAppAdapter(config)
         # 预检：adb 没装 / 没授权 / 设备离线时给出能照着做的理由，
@@ -1599,6 +1624,19 @@ class RoomOrchestrator:
                 self.store.skip_speak_turn(room_id, mid, "无回复")
             return
 
+        # P0：回复完整性标记（ok / suspicious / empty）；可疑回复仍回注，
+        # 但在 metadata 与投递原因里标出来，便于前端/事后识别不可信回答。
+        # 白名单校验：单测用 AsyncMock 顶替适配器时该属性是 mock 对象，
+        # 直接塞进 metadata 会让 JSON 序列化失败。
+        quality = getattr(adapter, "last_reply_quality", "ok")
+        quality = quality if isinstance(quality, str) and quality in (
+            "ok", "suspicious", "empty", "error") else "ok"
+        source = getattr(adapter, "last_reply_source", "uidump")
+        source = source if isinstance(source, str) and source in (
+            "a11y", "uidump") else "uidump"
+        reply_meta = {"android_app": app_name, "seq": seq,
+                      "reply_quality": quality, "reply_source": source}
+
         # 回注语音房间
         self.store.post_room_message(
             room_id,
@@ -1608,13 +1646,14 @@ class RoomOrchestrator:
                 "role": "bot",
                 "kind": "text",
                 "source": "agent",
-                "metadata": {"android_app": app_name, "seq": seq},
+                "metadata": reply_meta,
             }
         )
 
         # 记录投递成功
+        quality_note = "（回复疑似不完整/误抓，请核对）" if quality == "suspicious" else ""
         self.store.record_delivery(room_id, seq, mid, "completed",
-                                   reason=f"安卓 App ({app_name}) 回复成功")
+                                   reason=f"安卓 App ({app_name}) 回复成功{quality_note}")
 
         # 推进 last_input_seq
         self.store.set_member_input_seq(room_id, mid, consumed)

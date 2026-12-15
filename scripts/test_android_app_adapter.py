@@ -590,5 +590,73 @@ class TestOrchestratorAndroidAppDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(agent_messages), 0)
 
 
+class TestP0Hardening(unittest.IsolatedAsyncioTestCase):
+    """P0 加固：配置化选择器/超时、完整性校验与重试、按设备串行锁。"""
+
+    def test_config_overrides_selectors(self):
+        """config 提供选择器时覆盖类默认，没提供的仍回退默认（向后兼容）。"""
+        cfg = AndroidAppConfig(
+            package="com.example.newapp",
+            done_markers=("DONE",),
+            reply_id_parts=("my_reply",),
+            send_desc=("Submit",),
+            poll_interval=1,
+            min_reply_chars=8,
+        )
+        a = AndroidAppAdapter(cfg)
+        self.assertEqual(a._done_markers, ("DONE",))
+        self.assertEqual(a._reply_id_parts, ("my_reply",))
+        self.assertEqual(a._send_desc, ("Submit",))
+        # 未覆盖的项（noise_id_parts）回退默认
+        self.assertEqual(a._noise_id_parts,
+                         AndroidAppAdapter._DEFAULT_NOISE_ID_PARTS)
+        self.assertEqual(a.config.poll_interval, 1)
+
+    def test_default_config_uses_gemini_selectors(self):
+        """老配置（不带新字段）行为完全不变。"""
+        a = AndroidAppAdapter(AndroidAppConfig(package="com.openai.chatgpt"))
+        self.assertEqual(a._done_markers, AndroidAppAdapter._DEFAULT_DONE_MARKERS)
+        self.assertIn("assistant_robin_text", a._reply_id_parts)
+        self.assertEqual(a.config.launch_wait, 2.0)
+
+    def test_assess_quality(self):
+        """完整性判定：空/太短/纯标点 = 可疑，正常文本 = ok。"""
+        a = AndroidAppAdapter(AndroidAppConfig(package="x.y"))
+        self.assertEqual(a._assess_quality(""), "empty")
+        self.assertEqual(a._assess_quality("ok"), "suspicious")
+        self.assertEqual(a._assess_quality("——……"), "suspicious")
+        self.assertEqual(a._assess_quality("这是一段正常回答内容"), "ok")
+
+    @mock.patch.object(AndroidAppAdapter, "_dump_ui")
+    async def test_suspicious_triggers_retry(self, mock_dump):
+        """可疑短回复会触发第二次收集，取更长的那次结果。"""
+        short = '<hierarchy><node text="嗯"/></hierarchy>'
+        good = ('<hierarchy><node text="这是一段完整得多的正常回答内容"/>'
+                '<node text="Gemini 是一款 AI 工具，回答未必正确无误"/></hierarchy>')
+        mock_dump.side_effect = [short, short, short, good, good]
+        with mock.patch("asyncio.sleep", new_callable=mock.AsyncMock):
+            result = await AndroidAppAdapter(
+                AndroidAppConfig(package="x.y")
+            )._wait_for_response(timeout=4)
+        self.assertIn("正常回答内容", result)
+
+    def test_device_lock_per_device(self):
+        """同一设备拿到同一把锁，不同设备各拿各的。"""
+        l1 = AndroidAppAdapter._device_lock("dev-A")
+        l1b = AndroidAppAdapter._device_lock("dev-A")
+        l2 = AndroidAppAdapter._device_lock("dev-B")
+        self.assertIs(l1, l1b)
+        self.assertIsNot(l1, l2)
+
+    @mock.patch.object(AndroidAppAdapter, "_collect_response")
+    async def test_quality_recorded(self, mock_collect):
+        """回复质量写入 last_reply_quality，供编排器标记 metadata。"""
+        mock_collect.return_value = "这是一段足够长的正常回答内容"
+        a = AndroidAppAdapter(AndroidAppConfig(package="x.y"))
+        with mock.patch("asyncio.sleep", new_callable=mock.AsyncMock):
+            await a._wait_for_response(timeout=2)
+        self.assertEqual(a.last_reply_quality, "ok")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

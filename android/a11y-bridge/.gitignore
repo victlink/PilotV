@@ -1,0 +1,5 @@
+# 构建产物与临时文件：APK 由 build.sh 现场生成，私钥绝不入库。
+build/
+*.jks
+*.apk
+*.idsig

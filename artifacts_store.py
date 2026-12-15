@@ -343,7 +343,8 @@ def _member_profile_json(payload: dict, existing=None) -> str | None:
             data = {}
     if not isinstance(data, dict):
         data = {}
-    for field in ("android_app_package", "adb_device_id", "audio_device"):
+    for field in ("android_app_package", "adb_device_id", "audio_device",
+                  "android_app_config_json"):
         if field in payload:
             value = str(payload.get(field) or "").strip()
             if value:
@@ -2554,7 +2555,8 @@ class ArtifactStore:
             profile = {}
         if not isinstance(profile, dict):
             profile = {}
-        for field in ("android_app_package", "adb_device_id", "audio_device"):
+        for field in ("android_app_package", "adb_device_id", "audio_device",
+                      "android_app_config_json"):
             out[field] = str(profile.get(field) or "")
         # 禁言：老行/缺列按 0（不禁言）。归一成 int 0/1，前端直接当布尔用。
         out["muted"] = 1 if int(

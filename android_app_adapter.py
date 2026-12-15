@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Optional
@@ -30,10 +31,39 @@ from typing import Optional
 
 @dataclass
 class AndroidAppConfig:
-    """安卓 App 配置。"""
+    """安卓 App 配置。
+
+    选择器/超时字段全部可选：不传就用 AndroidAppAdapter 的类级默认值
+    （即 Gemini 那套已实测的选择器）。这样每个 App / 每个成员可以只覆盖
+    自己不同的那几项，新增 App 不必再改适配器代码。
+    """
     package: str  # 包名，如 com.openai.chatgpt
     deep_link: Optional[str] = None  # Deep Link URL，如 chatgpt://new-chat?prompt=
     device_id: Optional[str] = None  # ADB 设备 ID，None = 第一个设备
+
+    # ---- P0：可按 App / 成员覆盖的选择器与时序 ----
+    # “生成完毕”标记：出现任一标记即认定回复生成完成。
+    done_markers: Optional[tuple] = None
+    # 回复正文节点的 resource-id 片段，优先级从高到低。
+    reply_id_parts: Optional[tuple] = None
+    # 需要跳过的高频噪声节点 resource-id 片段（a11y 状态等）。
+    noise_id_parts: Optional[tuple] = None
+    # 免责声明/状态词，出现即不算回复正文。
+    boilerplate: Optional[tuple] = None
+    # 发送按钮的 content-desc / resource-id 片段。
+    send_desc: Optional[tuple] = None
+    send_id_parts: Optional[tuple] = None
+    # 输入框 class（默认 android.widget.EditText）。
+    input_class: str = "android.widget.EditText"
+    # 时序（秒）：启动后等待、输入后等待、轮询间隔。
+    launch_wait: float = 2.0
+    post_input_wait: float = 0.5
+    poll_interval: float = 2.0
+    # 回复完整性：低于该字符数视为可疑，触发一次重试。
+    min_reply_chars: int = 4
+    # P1：优先用无障碍服务读回复（服务不可用/读不到会自动回退 UI dump）。
+    use_a11y: bool = True
+    a11y_token: str = "pilotv"
 
 
 class AndroidAppAdapter:
@@ -43,10 +73,69 @@ class AndroidAppAdapter:
     # 否则 `input text` 遇非 ASCII 直接失败；设备没装就只能在 preflight 里提示。
     ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
 
+    # 类级默认值：AndroidAppConfig 的对应字段为 None 时回退到这里（即 Gemini 那套
+    # 已实测的选择器）。成员/App 只要覆盖自己不同的项即可，不必改适配器代码。
+    _DEFAULT_DONE_MARKERS = ("Gemini 是一款 AI 工具", "回答未必正确无误")
+    _DEFAULT_REPLY_ID_PARTS = ("assistant_robin_text", "response_text", "markdown_view")
+    _DEFAULT_NOISE_ID_PARTS = ("streaming_status", "a11y", "mode_boundary_note")
+    _DEFAULT_BOILERPLATE = (
+        "Gemini 是一款 AI 工具", "回答未必正确无误", "Gemini 自动",
+        "问问 Gemini", "发送", "麦克风", "输入 @",
+    )
+    _DEFAULT_SEND_DESC = ("发送", "Send", "send")
+    _DEFAULT_SEND_ID_PARTS = ("send_button",)
+
+    # 按设备串行锁：同一台平板同一时刻只能跑一个 send_prompt，否则两个轮次
+    # 会同时切输入法/清输入框/输入，文本串台。不同设备互不阻塞。
+    # key = device_id（没配则用 "default"），value = asyncio.Lock。
+    _DEVICE_LOCKS = {}
+    _LOCKS_GUARD = threading.Lock()
+
     def __init__(self, config: AndroidAppConfig):
         self.config = config
         self._device_prefix = f"-s {config.device_id}" if config.device_id else ""
         self._prev_ime = None  # send_prompt 期间临时切换的输入法，结束要还原
+        # 最后一次回复的完整性判定与来源，供编排器写入 delivery metadata。
+        self.last_reply_quality = "ok"
+        self.last_reply_source = "uidump"
+
+    @classmethod
+    def _device_lock(cls, device_id) -> "asyncio.Lock":
+        key = device_id or "default"
+        with cls._LOCKS_GUARD:
+            lock = cls._DEVICE_LOCKS.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                cls._DEVICE_LOCKS[key] = lock
+            return lock
+
+    def _effective(self, value, default):
+        """config 字段有值用它，否则回退到类默认（向后兼容老配置）。"""
+        return default if value is None else value
+
+    @property
+    def _done_markers(self):
+        return self._effective(self.config.done_markers, self._DEFAULT_DONE_MARKERS)
+
+    @property
+    def _reply_id_parts(self):
+        return self._effective(self.config.reply_id_parts, self._DEFAULT_REPLY_ID_PARTS)
+
+    @property
+    def _noise_id_parts(self):
+        return self._effective(self.config.noise_id_parts, self._DEFAULT_NOISE_ID_PARTS)
+
+    @property
+    def _boilerplate(self):
+        return self._effective(self.config.boilerplate, self._DEFAULT_BOILERPLATE)
+
+    @property
+    def _send_desc(self):
+        return self._effective(self.config.send_desc, self._DEFAULT_SEND_DESC)
+
+    @property
+    def _send_id_parts(self):
+        return self._effective(self.config.send_id_parts, self._DEFAULT_SEND_ID_PARTS)
 
     def adb_bin(self) -> str:
         """adb 可执行文件：优先环境变量 PILOTV_ADB_BIN（可写绝对路径），否则 PATH。"""
@@ -127,32 +216,56 @@ class AndroidAppAdapter:
         Returns:
             App 的回复文本，失败返回空字符串
         """
+        # 同一设备串行：避免两个发言轮次同时操作同一台平板导致输入串台。
+        async with self._device_lock(self.config.device_id):
+            return await self._send_prompt_locked(prompt, timeout)
+
+    async def _send_prompt_locked(self, prompt: str, timeout: int) -> str:
+        """真正的一次发言（已持有设备锁）。"""
+        a11y = await self._make_a11y_client()
         try:
             # 1. 启动 App
             await self._launch_app()
-            await asyncio.sleep(2)  # 等 App 加载
+            await asyncio.sleep(self.config.launch_wait)  # 等 App 加载
 
             # 2. 切到 ADBKeyboard：中文 prompt 必须靠它广播输入（末尾 finally 还原）
             await self._switch_to_adb_keyboard()
 
-            # 3. 显式把焦点落到输入框：Deep Link 常被系统浏览器/助手拦下，
+            # 3. A11y 通道：先告诉服务开始新一轮（清掉上一轮 reply）。
+            #    服务不可用就记 None，后面走 UI dump 回退。
+            if a11y and await a11y.is_available():
+                await a11y.clear()
+            else:
+                a11y = None
+
+            # 4. 显式把焦点落到输入框：Deep Link 常被系统浏览器/助手拦下，
             #    回来后焦点不一定在输入框。从无障碍树找 EditText 点一下最稳。
             await self._focus_input()
 
-            # 4. 输入 prompt
+            # 5. 输入 prompt
             await self._input_text(prompt)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(self.config.post_input_wait)
 
-            # 5. 点击发送按钮（ADBKeyboard 下 Enter 是换行，不能按 Enter）
+            # 6. 点击发送按钮（ADBKeyboard 下 Enter 是换行，不能按 Enter）
             await self._press_enter()
 
-            # 6. 等待回复
+            # 7. 等待回复：A11y 优先，读不到就回退 UI dump + 完整性校验重试。
+            if a11y is not None:
+                result = await a11y.read_reply(timeout)
+                if result.get("reply"):
+                    self.last_reply_quality = result.get("quality", "ok")
+                    self.last_reply_source = "a11y"
+                    return result["reply"]
+                # A11y 开启了但没读到 → 回退 UI dump（比如服务中途被系统杀掉）
+
             response = await self._wait_for_response(timeout)
+            self.last_reply_source = "uidump"
             return response
 
         except Exception as exc:
             # 容错：任何异常都返回空字符串，不抛异常
             print(f"[AndroidAppAdapter] 发送失败: {exc}")
+            self.last_reply_quality = "error"
             return ""
         finally:
             # 无论成功失败都还原输入法，别把用户的平板留在 ADBKeyboard 上。
@@ -160,6 +273,20 @@ class AndroidAppAdapter:
                 await self._restore_ime()
             except Exception:
                 pass
+
+    async def _make_a11y_client(self):
+        """构造 A11y 客户端；开关关闭或构造失败返回 None（走 UI dump）。"""
+        if not self.config.use_a11y:
+            return None
+        try:
+            # 延迟导入，避免 a11y_bridge 与适配器循环依赖。
+            from a11y_bridge import A11yBridgeClient, A11yConfig
+            cfg = A11yConfig.from_android_config(self.config)
+            cfg.token = self.config.a11y_token
+            return A11yBridgeClient(self, cfg)
+        except Exception as exc:
+            print(f"[AndroidAppAdapter] A11y 客户端构造失败，回退 UI dump: {exc}")
+            return None
 
     async def _launch_app(self):
         """启动 App 到主界面。
@@ -199,8 +326,9 @@ class AndroidAppAdapter:
         找不到输入框也不算失败（某些 App 用 WebView 自定义输入），只是跳过。
         """
         xml = await self._dump_ui()
+        input_class = re.escape(self.config.input_class)
         m = re.search(
-            r'<node[^>]*class="android.widget.EditText"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',
+            rf'<node[^>]*class="{input_class}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',
             xml)
         if not m:
             return
@@ -258,10 +386,12 @@ class AndroidAppAdapter:
         xml = await self._dump_ui()
         # content-desc 或 resource-id 里带 send/发送 的可点击节点；
         # 从命中的整段 node 里再抠 bounds（避免捕获组错位）。
+        desc_alt = "|".join(re.escape(d) for d in self._send_desc)
+        id_alt = "|".join(re.escape(p) for p in self._send_id_parts)
         node = None
         for pattern in (
-            r'<node[^>]*content-desc="(?:发送|Send|send)"[^>]*/>',
-            r'<node[^>]*resource-id="[^"]*send_button[^"]*"[^>]*/>',
+            rf'<node[^>]*content-desc="(?:{desc_alt})"[^>]*/>',
+            rf'<node[^>]*resource-id="[^"]*(?:{id_alt})[^"]*"[^>]*/>',
         ):
             m = re.search(pattern, xml, re.IGNORECASE)
             if m:
@@ -280,15 +410,12 @@ class AndroidAppAdapter:
             f"adb {self._device_prefix} shell input keyevent 66")
 
     # Gemini/助手在回复下方附加的免责声明/状态词，不算回复正文。
-    _BOILERPLATE = (
-        "Gemini 是一款 AI 工具", "回答未必正确无误", "Gemini 自动",
-        "问问 Gemini", "发送", "麦克风", "输入 @",
-    )
+    # 运行时用 self._boilerplate（config 可覆盖）；保留类属性供文档/测试引用。
+    _BOILERPLATE = _DEFAULT_BOILERPLATE
 
-    @classmethod
-    def _is_boilerplate(cls, text: str) -> bool:
+    def _is_boilerplate(self, text: str) -> bool:
         t = text.strip()
-        if not t or any(b in t for b in cls._BOILERPLATE) or t.startswith("&#"):
+        if not t or any(b in t for b in self._boilerplate) or t.startswith("&#"):
             return True
         # 状态栏时间/日期会随分钟跳动，每次 dump 都是"新增文本"，
         # 但它绝不是 App 的回复（实测被误当成回复返回过 "16:45"）。
@@ -299,7 +426,8 @@ class AndroidAppAdapter:
         return False
 
     # Gemini 只在**回复生成完成后**才显示这句免责声明，是可靠的"生成完毕"信号。
-    _DONE_MARKERS = ("Gemini 是一款 AI 工具", "回答未必正确无误")
+    # 运行时用 self._done_markers（config 可覆盖）。
+    _DONE_MARKERS = _DEFAULT_DONE_MARKERS
 
     async def _wait_for_response(self, timeout: int) -> str:
         """轮询等待回复：直到出现"生成完毕"信号或候选文本连续两轮稳定。
@@ -311,6 +439,34 @@ class AndroidAppAdapter:
         所以：要么等到免责声明出现（生成完成），要么候选文本连续两轮不变
         （界面稳定），才认定它是回复。
         """
+        # 完整流程 = 收集候选 → 完整性校验；可疑时再 dump 一次重试（P0）。
+        # 重试仍可疑就照常返回，但把 last_reply_quality 标成 suspicious，
+        # 编排器会写进 delivery metadata，便于事后识别不可信回复。
+        response = await self._collect_response(timeout)
+        self.last_reply_quality = self._assess_quality(response)
+        if self.last_reply_quality == "suspicious":
+            await asyncio.sleep(self.config.poll_interval)
+            retry = await self._collect_response(max(2, timeout // 2))
+            quality = self._assess_quality(retry)
+            if quality == "ok" or len(retry) > len(response):
+                response, self.last_reply_quality = retry, quality
+        return response
+
+    def _assess_quality(self, text: str) -> str:
+        """回复完整性判定：太短 / 纯标点 / 像状态词 都视为 suspicious。"""
+        t = (text or "").strip()
+        if not t:
+            return "empty"
+        if len(t) < self.config.min_reply_chars:
+            return "suspicious"
+        # 纯数字/标点/单字应答（"嗯""好""ok"）也可能是一次误抓，但不是错误：
+        # 只标记不给阈值以下的短答案一票否决，交给调用方按 metadata 判断。
+        if re.fullmatch(r'[\W_]+', t, re.UNICODE):
+            return "suspicious"
+        return "ok"
+
+    async def _collect_response(self, timeout: int) -> str:
+        """单轮收集：等待完成信号或候选稳定，返回候选文本。"""
         baseline_xml = await self._dump_ui()
         baseline_texts = self._extract_texts(baseline_xml)
         texts = list(baseline_texts)  # 兜底：timeout<=0 或一次都没轮询时也有值
@@ -318,14 +474,14 @@ class AndroidAppAdapter:
         stable_count = 0
 
         elapsed = 0
-        interval = 2
+        interval = self.config.poll_interval
         while elapsed < timeout:
             await asyncio.sleep(interval)
             elapsed += interval
 
             xml = await self._dump_ui()
             texts = self._extract_texts(xml)
-            done = any(any(m in t for m in self._DONE_MARKERS) for t in texts)
+            done = any(any(m in t for m in self._done_markers) for t in texts)
 
             new_texts = [t for t in texts
                          if t not in baseline_texts and not self._is_boilerplate(t)]
@@ -366,7 +522,8 @@ class AndroidAppAdapter:
     # 无障碍辅助节点（流式状态、按钮描述）会被 _extract_texts 当成正文，
     # 实测 content-desc="Response complete" 被误回注成 App 的回复。按
     # resource-id 直接跳过这类 1x1 像素的状态节点。
-    _NOISE_ID_PARTS = ("streaming_status", "a11y", "mode_boundary_note")
+    # 运行时用 self._noise_id_parts（config 可覆盖）。
+    _NOISE_ID_PARTS = _DEFAULT_NOISE_ID_PARTS
 
     def _extract_texts(self, xml: str) -> list[str]:
         """从 XML 中提取所有文本节点（跳过辅助状态节点）。"""
@@ -375,7 +532,7 @@ class AndroidAppAdapter:
             root = ET.fromstring(xml)
             for elem in root.iter():
                 rid = elem.get("resource-id", "") or ""
-                if any(part in rid for part in self._NOISE_ID_PARTS):
+                if any(part in rid for part in self._noise_id_parts):
                     continue
                 text = elem.get("text", "").strip()
                 if text:
@@ -389,7 +546,8 @@ class AndroidAppAdapter:
 
     # Gemini 的回复正文节点（实测 resource-id），按其取值最可靠；
     # 其它 App 没有这个 id 时回退到通用的"新增文本"策略。
-    _REPLY_ID_PARTS = ("assistant_robin_text", "response_text", "markdown_view")
+    # 运行时用 self._reply_id_parts（config 可覆盖）。
+    _REPLY_ID_PARTS = _DEFAULT_REPLY_ID_PARTS
 
     def _extract_reply_text(self, xml: str) -> str:
         """优先从"回复正文"节点取文本，取不到返回空串。"""
@@ -397,7 +555,7 @@ class AndroidAppAdapter:
             root = ET.fromstring(xml)
             for elem in root.iter():
                 rid = elem.get("resource-id", "") or ""
-                if any(part in rid for part in self._REPLY_ID_PARTS):
+                if any(part in rid for part in self._reply_id_parts):
                     text = elem.get("text", "").strip()
                     if text and not self._is_boilerplate(text):
                         return text

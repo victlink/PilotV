@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PilotV A11y Bridge</string>
+    <string name="a11y_desc">读取 AI 对话 App 的回复正文，供 PilotV 语音房间使用。仅在你明确开启后工作，数据只写在本地。</string>
+    <string name="open_settings">开启无障碍服务</string>
+    <string name="status_label">服务状态：</string>
+</resources>
