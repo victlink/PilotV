@@ -479,6 +479,30 @@ function jsonMalformed(stdout) {
   try { JSON.parse(t); return false; } catch { return true; }
 }
 
+/**
+ * 把 opencode `--format json` 的 JSON Lines 事件流拼成干净文本。
+ * 事件形如 {"type":"text","part":{"type":"text","text":"..."}}，
+ * 只取 part.type === 'text' 的 part.text 顺序拼接。无法解析（或没有文本事件）
+ * 时原样返回 stdout，保持对旧版/非 JSON 输出的兼容。
+ */
+function extractOpencodeText(stdout) {
+  if (!stdout || !stdout.trim()) return stdout;
+  const chunks = [];
+  let sawJson = false;
+  for (const line of stdout.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s) continue;
+    let ev;
+    try { ev = JSON.parse(s); } catch { continue; }
+    sawJson = true;
+    const part = ev?.part;
+    if (ev?.type === 'text' && part?.type === 'text' && typeof part.text === 'string') {
+      chunks.push(part.text);
+    }
+  }
+  return sawJson && chunks.length ? chunks.join('') : stdout;
+}
+
 /* ------------------------------------------------------------------ 工具实现 */
 
 const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }] });
@@ -635,13 +659,14 @@ export function createHandlers({
     }];
 
     if (firstEval.usable) {
+      const cleanOutput = kind === 'opencode' ? extractOpencodeText(first.stdout) : first.stdout.trim();
       return text({
         ok: true,
         executor: kind,
         model: '(executor default)',
         fallbackUsed: false,
         attempts: 1,
-        output: first.stdout.trim(),
+        output: cleanOutput,
         diagnostics: { binary: bin, reasons: [] },
       });
     }
@@ -697,6 +722,8 @@ export function createHandlers({
     });
 
     const ok = secondEval.usable;
+    const rawOutput = (ok ? second.stdout : first.stdout).trim();
+    const cleanOutput = kind === 'opencode' ? extractOpencodeText(rawOutput) : rawOutput;
     const payload = {
       ok,
       executor: kind,
@@ -704,7 +731,7 @@ export function createHandlers({
       fallbackUsed: true,
       fallbackModel: { pilotV: pilotVModel || null, cli: mapped },
       attempts: 2,
-      output: (ok ? second.stdout : first.stdout).trim(),
+      output: cleanOutput,
       diagnostics: {
         binary: bin,
         firstReasons: firstEval.reasons,
