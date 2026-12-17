@@ -502,11 +502,9 @@ const EXECUTOR_UNDERLYING_MODELS: Record<string, Array<{ id: string; label: stri
     { id: "custom-local:MiniMax-M3.1-Flash", label: "custom-local:MiniMax-M3.1-Flash" },
   ],
   doubao: [
-    { id: "", label: "默认（跟随执行器/策略）" },
-    { id: "doubao-1.5-pro-256k", label: "Doubao 1.5 Pro 256K" },
-    { id: "doubao-1.5-pro", label: "Doubao 1.5 Pro" },
-    { id: "doubao-1.5-lite-128k", label: "Doubao 1.5 Lite 128K" },
-    { id: "doubao-1.5-lite", label: "Doubao 1.5 Lite" },
+    { id: "", label: "默认（跟随桌面豆包）" },
+    { id: "fast", label: "快速（豆包桌面版）" },
+    { id: "expert", label: "专家（豆包桌面版）" },
   ],
 };
 
@@ -2088,7 +2086,7 @@ export default function Composer({
                             {isExecutorModel(advancedModel) ? (
                               <div>
                                 <h2 className="mb-1 text-[12px] font-bold text-[var(--pd-ink,#454650)] dark:text-neutral-100">
-                                  {advancedModel.model === "workbuddy" ? "WorkBuddy 模型" : advancedModel.model === "doubao" ? "豆包模型" : "OpenCode 模型"}
+                                  {advancedModel.model === "workbuddy" ? "WorkBuddy 模型" : advancedModel.model === "doubao" ? "豆包桌面模式" : "OpenCode 模型"}
                                 </h2>
                                 <p className="mb-2 text-[11px] leading-relaxed text-[var(--pd-muted,#687080)] dark:text-neutral-400">
                                   选择该执行器本次使用的模型。

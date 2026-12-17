@@ -1,10 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { stringify } from "yaml";
-import { executeDirect, parseExecutorModel, resolveDoubaoProviderConfig } from "./directExecutor.js";
+import { executeDirect, parseExecutorModel } from "./directExecutor.js";
+import {
+  findDoubaoEndpoint,
+  resolveDoubaoDesktopMode,
+  setDoubaoDesktopRunnerForTests,
+  type DoubaoDesktopRunOptions,
+} from "./doubaoDesktop.js";
 
 function tempPilotHome(): string {
   return mkdtempSync(path.join(os.tmpdir(), "pilotv-executor-"));
@@ -14,12 +20,12 @@ function writeConfig(home: string, config: Record<string, unknown>): void {
   writeFileSync(path.join(home, "pilotdeck.yaml"), stringify(config), "utf8");
 }
 
-function doubaoRequest(model: string) {
+function doubaoRequest(model: string, text = "你好") {
   return {
     provider: "local-executor",
     model,
     stream: false,
-    messages: [{ role: "user", content: [{ type: "text", text: "你好" }] }],
+    messages: [{ role: "user", content: [{ type: "text", text }] }],
   } as never;
 }
 
@@ -30,145 +36,150 @@ test("parseExecutorModel supports opencode, workbuddy and doubao with forced mod
     forcedModel: "custom-local:Qwen4",
   });
   assert.deepEqual(parseExecutorModel("doubao"), { kind: "doubao", forcedModel: undefined });
-  assert.deepEqual(parseExecutorModel("doubao::doubao-1.5-pro-256k"), {
+  assert.deepEqual(parseExecutorModel("doubao::expert"), {
     kind: "doubao",
-    forcedModel: "doubao-1.5-pro-256k",
+    forcedModel: "expert",
   });
 });
 
-test("Doubao executor reads a literal provider key and URL from pilotdeck.yaml", async () => {
+test("Doubao desktop mode resolver maps the desktop modes and ignores legacy Ark model ids", () => {
+  assert.equal(resolveDoubaoDesktopMode("fast"), "快速");
+  assert.equal(resolveDoubaoDesktopMode("expert"), "专家");
+  assert.equal(resolveDoubaoDesktopMode("快速"), "快速");
+  assert.equal(resolveDoubaoDesktopMode("专家"), "专家");
+  assert.equal(resolveDoubaoDesktopMode("doubao-1.5-pro-256k"), null);
+  assert.equal(resolveDoubaoDesktopMode(""), null);
+  assert.equal(resolveDoubaoDesktopMode(undefined), null);
+});
+
+test("findDoubaoEndpoint reads the port and browser path from DevToolsActivePort", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pilotv-doubao-endpoint-"));
+  try {
+    writeFileSync(
+      path.join(dir, "DevToolsActivePort"),
+      "9222\n/devtools/browser/331de701-a79b-4c2c-bac7-9b1a9b60e3db\n",
+      "utf8",
+    );
+    const endpoint = findDoubaoEndpoint({ PILOTV_DOUBAO_USER_DATA_DIR: dir } as NodeJS.ProcessEnv);
+    assert.deepEqual(endpoint, {
+      port: 9222,
+      wsPath: "/devtools/browser/331de701-a79b-4c2c-bac7-9b1a9b60e3db",
+      url: "ws://127.0.0.1:9222/devtools/browser/331de701-a79b-4c2c-bac7-9b1a9b60e3db",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("findDoubaoEndpoint ignores missing or malformed DevToolsActivePort files", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pilotv-doubao-endpoint-"));
+  try {
+    assert.equal(findDoubaoEndpoint({ PILOTV_DOUBAO_USER_DATA_DIR: dir } as NodeJS.ProcessEnv), null);
+    writeFileSync(path.join(dir, "DevToolsActivePort"), "not-a-port\n", "utf8");
+    assert.equal(findDoubaoEndpoint({ PILOTV_DOUBAO_USER_DATA_DIR: dir } as NodeJS.ProcessEnv), null);
+    writeFileSync(path.join(dir, "DevToolsActivePort"), "9222\n/not/a/browser/path\n", "utf8");
+    assert.equal(findDoubaoEndpoint({ PILOTV_DOUBAO_USER_DATA_DIR: dir } as NodeJS.ProcessEnv), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Doubao executor drives the desktop conversation bridge instead of the Ark API", async () => {
   const home = tempPilotHome();
   const originalFetch = globalThis.fetch;
-  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  let fetchCalled = false;
+  let capturedPrompt = "";
+  let capturedModelId: string | undefined;
   try {
     writeConfig(home, {
       model: {
         providers: {
           volc_ark: {
             protocol: "openai",
-            url: "https://ark.example.test/api/v3/",
+            url: "https://ark.example.test/api/v3",
             apiKey: "literal-test-key",
-            models: { "doubao-1.5-pro-256k": {}, "doubao-1.5-pro": {} },
-          },
-        },
-      },
-    });
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      calls.push({ url: String(url), init });
-      return new Response(JSON.stringify({ choices: [{ message: { content: "豆包回复" } }] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }) as typeof fetch;
-
-    const result = await executeDirect(doubaoRequest("doubao"), { PILOTDECK_HOME: home } as NodeJS.ProcessEnv);
-    assert.equal(result.error, undefined);
-    assert.equal(result.text, "豆包回复");
-    assert.equal(result.model, "doubao-1.5-pro-256k");
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, "https://ark.example.test/api/v3/chat/completions");
-    assert.equal((calls[0].init?.headers as Record<string, string>).Authorization, "Bearer literal-test-key");
-    assert.equal(JSON.parse(String(calls[0].init?.body)).model, "doubao-1.5-pro-256k");
-  } finally {
-    globalThis.fetch = originalFetch;
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
-test("Doubao executor expands ${VOLC_ARK_API_KEY} and honors a forced UI model", async () => {
-  const home = tempPilotHome();
-  const originalFetch = globalThis.fetch;
-  let requestedModel = "";
-  let auth = "";
-  try {
-    writeConfig(home, {
-      model: {
-        providers: {
-          volc_ark: {
-            protocol: "openai",
-            url: "https://ark.example.test/api/v3",
-            apiKey: "${VOLC_ARK_API_KEY}",
-            models: { "doubao-1.5-pro": {} },
-          },
-        },
-      },
-      executorRoutes: { routes: [] },
-    });
-    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-      auth = (init?.headers as Record<string, string>).Authorization;
-      requestedModel = JSON.parse(String(init?.body)).model;
-      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }) as typeof fetch;
-
-    const result = await executeDirect(doubaoRequest("doubao::doubao-1.5-pro-256k"), {
-      PILOTDECK_HOME: home,
-      VOLC_ARK_API_KEY: "env-test-key",
-    } as NodeJS.ProcessEnv);
-    assert.equal(result.error, undefined);
-    assert.equal(result.text, "ok");
-    assert.equal(requestedModel, "doubao-1.5-pro-256k");
-    assert.equal(auth, "Bearer env-test-key");
-  } finally {
-    globalThis.fetch = originalFetch;
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
-test("Doubao executor falls back to customEnv in pilotdeck.yaml", () => {
-  const home = tempPilotHome();
-  try {
-    writeConfig(home, {
-      customEnv: { VOLC_ARK_API_KEY: "custom-env-key" },
-      model: {
-        providers: {
-          volc_ark: {
-            protocol: "openai",
-            url: "https://ark.example.test/api/v3",
-            apiKey: "${VOLC_ARK_API_KEY}",
-            models: { "doubao-1.5-pro": {} },
-          },
-        },
-      },
-    });
-    const resolved = resolveDoubaoProviderConfig({ PILOTDECK_HOME: home } as NodeJS.ProcessEnv);
-    assert.equal(resolved.apiKey, "custom-env-key");
-    assert.equal(resolved.baseUrl, "https://ark.example.test/api/v3");
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
-test("Doubao executor explains how to configure a missing key", async () => {
-  const home = tempPilotHome();
-  const originalFetch = globalThis.fetch;
-  let called = false;
-  try {
-    writeConfig(home, {
-      model: {
-        providers: {
-          volc_ark: {
-            protocol: "openai",
-            url: "https://ark.example.test/api/v3",
-            apiKey: "${VOLC_ARK_API_KEY}",
-            models: { "doubao-1.5-pro": {} },
+            models: { "doubao-1.5-pro-256k": {} },
           },
         },
       },
     });
     globalThis.fetch = (async () => {
-      called = true;
-      return new Response("{}", { status: 200 });
+      fetchCalled = true;
+      throw new Error("Doubao executor must not call the Ark API");
     }) as typeof fetch;
 
-    const result = await executeDirect(doubaoRequest("doubao"), { PILOTDECK_HOME: home } as NodeJS.ProcessEnv);
-    assert.equal(called, false);
-    assert.match(result.error || "", /volc_ark\.apiKey/);
-    assert.match(result.error || "", /VOLC_ARK_API_KEY/);
+    setDoubaoDesktopRunnerForTests(async (prompt, options, env) => {
+      capturedPrompt = prompt;
+      capturedModelId = (options as DoubaoDesktopRunOptions).modelId;
+      assert.equal(env.PILOTDECK_HOME, home);
+      return { text: "豆包桌面回复", model: "doubao-desktop:专家", mode: "专家" };
+    });
+
+    const result = await executeDirect(doubaoRequest("doubao::expert", "桌面测试"), {
+      PILOTDECK_HOME: home,
+    } as NodeJS.ProcessEnv);
+    assert.equal(result.error, undefined);
+    assert.equal(result.text, "豆包桌面回复");
+    assert.equal(result.model, "doubao-desktop:专家");
+    assert.equal(capturedPrompt, "桌面测试");
+    assert.equal(capturedModelId, "expert");
+    assert.equal(fetchCalled, false);
   } finally {
+    setDoubaoDesktopRunnerForTests(null);
     globalThis.fetch = originalFetch;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Doubao executor leaves the desktop mode to the app when no forced model is picked", async () => {
+  const home = tempPilotHome();
+  let capturedModelId: string | undefined = "unset";
+  try {
+    writeConfig(home, {
+      executorRoutes: { modelPolicy: "default", routes: [] },
+      model: {
+        providers: {
+          "local-executor": {
+            protocol: "openai",
+            url: "http://127.0.0.1:9/v1",
+            apiKey: "local-executor-placeholder",
+            models: { doubao: {} },
+          },
+        },
+      },
+    });
+    setDoubaoDesktopRunnerForTests(async (_prompt, options) => {
+      capturedModelId = options.modelId;
+      return { text: "ok", model: "doubao-desktop" };
+    });
+    const result = await executeDirect(doubaoRequest("doubao"), { PILOTDECK_HOME: home } as NodeJS.ProcessEnv);
+    assert.equal(result.error, undefined);
+    assert.equal(result.text, "ok");
+    assert.equal(result.model, "doubao-desktop");
+    assert.equal(capturedModelId, undefined);
+  } finally {
+    setDoubaoDesktopRunnerForTests(null);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Doubao executor surfaces actionable desktop bridge errors", async () => {
+  const home = tempPilotHome();
+  try {
+    writeConfig(home, { executorRoutes: { modelPolicy: "default", routes: [] } });
+    setDoubaoDesktopRunnerForTests(async () => ({
+      text: "",
+      model: "doubao-desktop",
+      error:
+        "未检测到豆包桌面版调试端口。请打开豆包桌面版，进入 doubao://inspect/#remote-debugging 勾选“Allow remote debugging for this browser instance”。",
+    }));
+    const result = await executeDirect(doubaoRequest("doubao"), { PILOTDECK_HOME: home } as NodeJS.ProcessEnv);
+    assert.equal(result.text, "");
+    assert.match(result.error || "", /Doubao desktop run failed/);
+    assert.match(result.error || "", /doubao:\/\/inspect\/#remote-debugging/);
+    assert.doesNotMatch(result.error || "", /VOLC_ARK_API_KEY|volc_ark/);
+  } finally {
+    setDoubaoDesktopRunnerForTests(null);
     rmSync(home, { recursive: true, force: true });
   }
 });

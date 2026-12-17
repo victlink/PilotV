@@ -64,6 +64,7 @@ $Files = @(
     'pilotdeck-mobile/upstream-official/src/gateway/dialog/modelCatalog.ts',
     'pilotdeck-mobile/upstream-official/src/model/executor/directExecutor.ts',
     'pilotdeck-mobile/upstream-official/src/model/executor/directExecutor.test.ts',
+    'pilotdeck-mobile/upstream-official/src/model/executor/doubaoDesktop.ts',
     'service/pilotv_gateway.mjs',
     'service/pilotv_gateway.test.mjs',
     'artifacts_store.py',
@@ -72,6 +73,9 @@ $Files = @(
     # speak/* 与 /models 直接 409），而界面上只看到「实时连接已建立」。
     # 前缀 ? = 可选：这份文件可能还在别人手上没入库，缺了就跳过而不是整体中断。
     '?android_app_adapter.py',
+    # P1 无障碍桥接客户端：适配器 use_a11y=True 时会 import 它，漏同步 = 回退
+    # 脆弱的 UI dump（抓到「更多选项」这类按钮文字），稳定通道永远不生效。
+    '?a11y_bridge.py',
     'room_orchestrator.py',
     'artifacts-mcp.mjs',
     'static/rooms.html',

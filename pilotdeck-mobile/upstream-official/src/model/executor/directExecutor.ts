@@ -27,7 +27,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseDocument } from "yaml";
+import { runDoubaoDesktopPrompt } from "./doubaoDesktop.js";
 import { getWorkBuddyEffectiveModel, runWorkBuddyPrompt } from "./workbuddyDesktop.js";
 import type {
   CanonicalModelEvent,
@@ -40,7 +40,7 @@ const DIRECT_PROVIDER = "local-executor";
 const DEFAULT_BINS: Record<string, string> = {
   opencode: "C:/Users/music/AppData/Local/Programs/ai.opencode.desktop/resources/opencode-cli.exe",
   workbuddy: "C:/Program Files/WorkBuddy/resources/app.asar.unpacked/cli/bin/codebuddy",
-  doubao: "", // API-based executor, no CLI binary needed
+  doubao: "", // desktop-app bridge (CDP), no CLI binary needed
 };
 
 export type ExecutorKind = "opencode" | "workbuddy" | "doubao";
@@ -81,14 +81,11 @@ const MODEL_MAP: Record<string, Record<string, string>> = {
     "omlx/Qwen4": "omlx/Qwen4",
   },
   doubao: {
-    "doubao-1.5-pro-256k": "doubao-1.5-pro-256k",
-    "doubao-1.5-pro": "doubao-1.5-pro",
-    "doubao-1.5-lite-128k": "doubao-1.5-lite-128k",
-    "doubao-1.5-lite": "doubao-1.5-lite",
-    "volc_ark/doubao-1.5-pro-256k": "doubao-1.5-pro-256k",
-    "volc_ark/doubao-1.5-pro": "doubao-1.5-pro",
-    "volc_ark/doubao-1.5-lite-128k": "doubao-1.5-lite-128k",
-    "volc_ark/doubao-1.5-lite": "doubao-1.5-lite",
+    // Doubao desktop app model modes (model picker in the desktop conversation UI).
+    fast: "fast",
+    "快速": "fast",
+    expert: "expert",
+    "专家": "expert",
   },
 };
 
@@ -138,50 +135,6 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
-}
-
-export type DoubaoProviderConfig = { apiKey: string; baseUrl: string; defaultModel: string };
-
-/**
- * Resolve Doubao/Volcengine Ark credentials from the same pilotdeck.yaml
- * provider that the Settings model editor writes, with environment-variable
- * fallbacks. Reading the yaml on each call lets a key saved in Settings take
- * effect without restarting the long-lived gateway process.
- */
-export function resolveDoubaoProviderConfig(env: NodeJS.ProcessEnv = process.env): DoubaoProviderConfig {
-  let root: Record<string, unknown> | undefined;
-  const cfg = pilotConfigFilePath(env);
-  if (existsSync(cfg)) {
-    try {
-      const doc = parseDocument(readFileSync(cfg, "utf8"));
-      if (doc.errors.length === 0) root = asRecord(doc.toJS());
-    } catch { /* fall through to env */ }
-  }
-  const providers = asRecord(asRecord(root?.model)?.providers);
-  const provider = asRecord(providers?.volc_ark);
-  const customEnv = asRecord(root?.customEnv);
-  const lookup = (name: string): string => {
-    const custom = customEnv?.[name];
-    if (typeof custom === "string" && custom.trim()) return custom.trim();
-    const direct = env[name];
-    return typeof direct === "string" ? direct.trim() : "";
-  };
-  const expand = (value: string): string => {
-    const trimmed = value.trim();
-    const match = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(trimmed);
-    return match ? lookup(match[1]) : trimmed;
-  };
-  const rawKey = typeof provider?.apiKey === "string" ? expand(provider.apiKey) : "";
-  const apiKey = rawKey || lookup("VOLC_ARK_API_KEY") || lookup("DOUBAO_API_KEY");
-  const rawUrl = typeof provider?.url === "string" ? provider.url.trim() : "";
-  const baseUrl = (
-    rawUrl ||
-    lookup("VOLC_ARK_BASE_URL") ||
-    "https://ark.cn-beijing.volces.com/api/v3"
-  ).replace(/\/+$/, "");
-  const models = asRecord(provider?.models);
-  const defaultModel = (models && Object.keys(models)[0]) || "doubao-1.5-pro";
-  return { apiKey, baseUrl, defaultModel };
 }
 
 /** Minimal indentation reader for the executorRoutes block in pilotdeck.yaml. */
@@ -430,81 +383,6 @@ async function runCli(bin: string, argv: string[], env: NodeJS.ProcessEnv, timeo
 
 type DirectResult = { text: string; model: string; error?: string };
 
-/**
- * Execute Doubao through the Volcengine Ark OpenAI-compatible API. Credentials
- * come from the `volc_ark` provider in pilotdeck.yaml, with VOLC_ARK_API_KEY /
- * DOUBAO_API_KEY environment fallbacks.
- */
-async function executeDoubaoViaApi(
-  prompt: string,
-  model: string | undefined,
-  env: NodeJS.ProcessEnv,
-): Promise<DirectResult> {
-  const config = resolveDoubaoProviderConfig(env);
-  const modelId = model || config.defaultModel;
-  if (!config.apiKey) {
-    return {
-      text: "",
-      model: modelId,
-      error: "Doubao API key is not configured. Set model.providers.volc_ark.apiKey in ~/.pilotdeck/pilotdeck.yaml (or VOLC_ARK_API_KEY / DOUBAO_API_KEY). Get a key from https://console.volcengine.com/ark",
-    };
-  }
-
-  try {
-    const response = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: modelId,
-        messages: [{ role: "user", content: prompt }],
-        stream: false,
-      }),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      return {
-        text: "",
-        model: modelId,
-        error: `Doubao API error ${response.status}: ${errorText}`,
-      };
-    }
-
-    const data = await response.json() as {
-      choices?: Array<{ message?: { content?: string } }>;
-      error?: { message?: string };
-    };
-
-    if (data.error) {
-      return {
-        text: "",
-        model: modelId,
-        error: `Doubao API error: ${data.error.message || "Unknown error"}`,
-      };
-    }
-
-    const text = data.choices?.[0]?.message?.content || "";
-    if (!text) {
-      return {
-        text: "",
-        model: modelId,
-        error: "Doubao API returned empty response",
-      };
-    }
-
-    return { text, model: modelId };
-  } catch (error) {
-    return {
-      text: "",
-      model: modelId,
-      error: `Doubao API request failed: ${(error as Error)?.message || String(error)}`,
-    };
-  }
-}
-
 /** Run the external CLI and return the assistant text plus a diagnostic tag. */
 export async function executeDirect(request: CanonicalModelRequest, env: NodeJS.ProcessEnv = process.env): Promise<DirectResult> {
   const { kind, forcedModel } = parseExecutorModel(request.model);
@@ -514,9 +392,20 @@ export async function executeDirect(request: CanonicalModelRequest, env: NodeJS.
   // Explicit model from the chat picker wins over route/policy selection.
   const model = forcedModel ? (mapModel(kind, forcedModel) || forcedModel) : picked;
 
-  // Doubao uses API-based execution (no CLI binary needed).
+  // Doubao drives the desktop app's own conversation window over CDP
+  // (never the Volcengine Ark HTTP API). A persistent connection is kept so
+  // the user only approves the debugging dialog when the gateway restarts or
+  // Doubao reconnects.
   if (kind === "doubao") {
-    return executeDoubaoViaApi(prompt, model, env);
+    const result = await runDoubaoDesktopPrompt(prompt, { modelId: model }, env);
+    if (result.error) {
+      return {
+        text: result.text,
+        model: result.model || model || "doubao-desktop",
+        error: `Doubao desktop run failed: ${result.error}`,
+      };
+    }
+    return { text: result.text, model: result.model || model || "doubao-desktop" };
   }
 
   // WorkBuddy first goes through the desktop app's already-authenticated CLI.
