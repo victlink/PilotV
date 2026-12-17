@@ -231,11 +231,12 @@
       <p id="mic-hint" class="muted mic-hint" hidden>话筒已静音：开启话筒后才能发言</p>
 
       <!-- 对话框：就是主持人的发言入口。署名取「设置 → 成员」里配的主持人显示名，
-           不在对话框里选；右侧只留一个话筒（点一下语音输入）+ 发送。 -->
+           不在对话框里选；右侧只留一个话筒（点一下语音输入）+ 清除历史。
+           输入即发送：打开语音或输入法输入后，消息自动发送，不需要单独的发送键。 -->
       <form id="send" class="composer">
         <div class="composer-box">
           <label class="composer-text">主持人发言（点画面上头像请他发言；已排队 / 发言中的头像再点一次 = 取消）
-            <textarea name="text" required maxlength="20000" rows="2"></textarea>
+            <textarea name="text" required maxlength="20000" rows="2" placeholder="输入即发送，无需点击发送键"></textarea>
           </label>
           <div class="composer-actions">
             <span id="record-state" class="muted" role="status" aria-live="polite"></span>
@@ -243,7 +244,7 @@
               <select id="audio-input-device" aria-label="音频输入设备（线路输入/虚拟声卡）"></select>
             </label>
             <button id="record" type="button" class="composer-icon record" title="语音输入：点一下开始录音，再点结束并转写">🎙</button>
-            <button type="submit" class="composer-send" title="发送">➤</button>
+            <button id="clear-history" type="button" class="composer-icon clear-history" title="清除对话历史">🗑</button>
           </div>
         </div>
         <!-- STT 引擎选择：常显在输入框下方，不依赖话筒是否打开 -->

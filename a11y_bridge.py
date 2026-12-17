@@ -67,8 +67,11 @@ class A11yBridgeClient:
         r = await self._adb("pm path com.pilotv.a11ybridge")
         if r.returncode != 0 or "package:" not in (r.stdout or ""):
             return False
-        # 读 status.json，确认服务曾经写过状态（说明已开启并运行过）
-        r = await self._adb(f"cat {self.STATUS_FILE} 2>/dev/null")
+        # 读 status.json，确认服务曾经写过状态（说明已开启并运行过）。
+        # 不用 `2>/dev/null`：Windows 下经 cmd.exe 执行时该重定向会把整条命令
+        # 变成「系统找不到指定的路径」，导致永远读不到（实测踩过）。文件不存在
+        # 时 adb shell cat 非零 + 空输出，本身就是我们要的判定。
+        r = await self._adb(f"cat {self.STATUS_FILE}")
         if r.returncode != 0:
             return False
         try:
@@ -99,7 +102,7 @@ class A11yBridgeClient:
         deadline = time.monotonic() + timeout
         last = {}
         while time.monotonic() < deadline:
-            r = await self._adb(f"cat {self.REPLY_FILE} 2>/dev/null")
+            r = await self._adb(f"cat {self.REPLY_FILE}")
             if r.returncode == 0 and (r.stdout or "").strip():
                 try:
                     data = json.loads(r.stdout.strip())

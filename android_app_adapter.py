@@ -569,9 +569,14 @@ class AndroidAppAdapter:
         cmd = cmd.replace("adb adb ", "adb ")
         # PILOTV_ADB_BIN 可指向绝对路径：统一替换开头的可执行名，
         # 这样环境变量对 launch/input/dump 所有路径都生效。
+        # 必须加引号：Windows 下 LOCALAPPDATA 拼出的路径是
+        # C:\Users\...\AppData\Local/Android/platform-tools/adb.exe（混合分隔符），
+        # 不加引号时 create_subprocess_shell 经 cmd.exe 会把它当成多条命令拆开，
+        # 报「系统找不到指定的路径」，所有 ADB 命令静默失效（实测踩过）。
         adb = self.adb_bin()
         if adb != "adb" and cmd.startswith("adb "):
-            cmd = adb + " " + cmd[4:]
+            quoted = f'"{adb}"' if not (adb.startswith('"') and adb.endswith('"')) else adb
+            cmd = quoted + " " + cmd[4:]
         process = await asyncio.create_subprocess_shell(
             cmd,
             stdout=asyncio.subprocess.PIPE,

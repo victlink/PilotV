@@ -2793,6 +2793,9 @@ def _is_rollcall_summary(room, msg, payload) -> bool:
     刻意**去掉**了 v1 的「主持人自己不合成」隐含排除：主持人也可以是模型自动
     执行（is_host=1 且 input_mode=model），它的自动播报同样该有声音；
     `source == 'agent'` 已经排除了人在网页上/话筒里说的话。
+
+    2026-12-15 更新：支持安卓 App 成员（input_mode='android_app'）。
+    安卓 App 成员的回复同样需要 TTS 合成，否则用户在语音房间里听不到它们的发言。
     """
     if not room or room.get("respond_policy") != "rollcall":
         return False
@@ -2806,8 +2809,10 @@ def _is_rollcall_summary(room, msg, payload) -> bool:
     mid = msg.get("member_id")
     if not mid:
         return False
+    # 支持 model 和 android_app 两种输入模式
+    valid_modes = {"model", "android_app"}
     for m in room.get("members", []):
-        if m.get("member_id") == mid and (m.get("input_mode") or "model") == "model":
+        if m.get("member_id") == mid and (m.get("input_mode") or "model") in valid_modes:
             return True
     return False
 

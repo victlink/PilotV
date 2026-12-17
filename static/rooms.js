@@ -689,12 +689,18 @@ function applyComposerLocks() {
   const form = $('send');
   if (!form) return;
   const text = form.elements.text;
-  const submit = form.querySelector('button[type="submit"]');
+  const clearBtn = $('clear-history');
   if (text) {
     text.disabled = !on;
-    text.placeholder = on ? '' : '话筒已静音：在设置里开启话筒后才能发言';
+    // 只在锁定态写提示；解锁时恢复 HTML 自带的占位文案，不能清空成 ""。
+    if (!on) {
+      text.dataset.phDefault = text.dataset.phDefault || text.getAttribute('placeholder') || '';
+      text.placeholder = '话筒已静音：在设置里开启话筒后才能发言';
+    } else {
+      text.placeholder = text.dataset.phDefault ?? '';
+    }
   }
-  if (submit) submit.disabled = !on;
+  if (clearBtn) clearBtn.disabled = !on;
 }
 
 /** 人数满时禁用「添加角色」并给出可照做的提示（不静默失败）。 */
@@ -2561,6 +2567,41 @@ const INPUT_MODE_LABELS = {
   android_app: '安卓 App',
 };
 
+// 平板上的 AI App 也在「模型」下拉里选，和本地模型同一个入口。
+// 值用 android:<key> 前缀标识；选中后 memberBodyFromForm 自动翻译成
+// input_mode=android_app + android_app_package=<包名>，复用后端既有 ADB 全链路。
+const ANDROID_APP_OPTIONS = [
+  { value: 'android:gemini', label: '📱 Gemini（平板）', package: 'com.google.android.apps.bard' },
+  { value: 'android:chatgpt', label: '📱 ChatGPT（平板）', package: 'com.openai.chatgpt' },
+  { value: 'android:grok', label: '📱 Grok（平板）', package: 'ai.x.grok' },
+];
+function androidAppByModel(value) {
+  return ANDROID_APP_OPTIONS.find((a) => a.value === value) || null;
+}
+/** 把一个 <optgroup> 平板 App 分组追加到模型下拉（添加表单与编辑副本共用）。 */
+function appendAndroidApps(sel) {
+  if (!sel) return;
+  const group = el('optgroup');
+  group.label = '平板上的 AI App（ADB 控制）';
+  for (const a of ANDROID_APP_OPTIONS) {
+    const o = el('option');
+    o.value = a.value;
+    o.textContent = a.label;
+    group.appendChild(o);
+  }
+  sel.appendChild(group);
+}
+/** 把 android_app 成员的（包名/别名）反查回模型下拉的 android:<key> 值，编辑时回填。 */
+function androidModelForPackage(pkg) {
+  const p = String(pkg || '').trim().toLowerCase();
+  if (!p) return '';
+  const hit = ANDROID_APP_OPTIONS.find((a) =>
+    a.package.toLowerCase() === p || a.value === p
+    || (a.value === 'android:gemini' && ['gemini', 'gmini', 'bard', 'com.google.android.apps.bard'].includes(p))
+    || (a.value === 'android:chatgpt' && ['chatgpt', 'gpt', 'com.openai.chatgpt'].includes(p)));
+  return hit ? hit.value : '';
+}
+
 function inputModeOf(m) {
   return (m && m.input_mode) || 'model';
 }
@@ -2594,6 +2635,8 @@ function syncSessionFieldIn(form) {
   // 模型选择只有 model 成员需要；话筒/外部音源/安卓 App 都不是"模型在说话"。
   const modelField = formPart(form, 'model-field');
   if (modelField) modelField.hidden = mode !== 'model';
+  // 平板 App 也从这个下拉选：android_app 模式同样显示它（复用原入口，不改契约行）。
+  if (modelField && mode === 'android_app') modelField.hidden = false;
   const customField = formPart(form, 'model-custom-field');
   if (customField && mode !== 'model') customField.hidden = true;
   const sessionField = formPart(form, 'session-field');
@@ -2613,11 +2656,23 @@ function syncSessionFieldIn(form) {
   if (adbField) adbField.hidden = mode !== 'android_app';
 }
 
+/** 模型下拉 ↔ 输入方式联动：选平板 App（android:*）自动切 android_app，
+ *  从平板 App 切回本地模型/自定义则切回 model。话筒/外部音源不在此列（那里选模型无意义）。 */
+function syncModelModeIn(form) {
+  const sel = formField(form, 'model');
+  const modeSel = formField(form, 'input_mode');
+  if (!sel || !modeSel) return;
+  const isAndroid = !!androidAppByModel(sel.value);
+  if (isAndroid) modeSel.value = 'android_app';
+  else if (modeSel.value === 'android_app') modeSel.value = 'model';
+}
+
 /** form-scoped 自定义模型联动。 */
 function syncModelFieldIn(form) {
   if (!form) return;
   const sel = formField(form, 'model');
   if (!sel) return;
+  syncModelModeIn(form);
   const custom = sel.value === MODEL_CUSTOM;
   const field = formPart(form, 'model-custom-field');
   if (field) field.hidden = !custom;
@@ -2665,6 +2720,7 @@ function fillEditorSelectsFromCache(form) {
       if (item.available === false) o.disabled = true;
       modelSel.appendChild(o);
     }
+    appendAndroidApps(modelSel);
     const custom = el('option');
     custom.value = MODEL_CUSTOM;
     custom.textContent = '✎ 自定义（库里没有的模型，手动输入）';
@@ -2754,8 +2810,17 @@ function fillMemberEditor(form, m) {
   set('android_app_package', m.android_app_package);
   set('adb_device_id', m.adb_device_id);
   set('android_app_config_json', m.android_app_config_json);
+  // 安卓 App 成员：把包名反查成模型下拉里的 android:<key> 值并选中，
+  // 这样编辑时「模型」下拉就显示当前平板 App，跟选本地模型一致。
+  const androidModel = androidModelForPackage(m.android_app_package);
+  if (inputModeOf(m) === 'android_app' && androidModel) {
+    ensureOptionIn(form, 'model', androidModel, ANDROID_APP_OPTIONS.find((a) => a.value === androidModel).label);
+  }
   // 模型/音色/设备可能不在当前下拉里（自定义值、引擎切换、设备被拔），补 option 再选。
-  ensureOptionIn(form, 'model', m.model, `${m.model}（当前设置）`);
+  // android_app 成员的模型下拉已被 android:<key> 占据，别再用旧的 model 值覆盖它。
+  if (!(inputModeOf(m) === 'android_app' && androidModel)) {
+    ensureOptionIn(form, 'model', m.model, `${m.model}（当前设置）`);
+  }
   ensureOptionIn(form, 'tts_engine', m.tts_engine, `${m.tts_engine}（当前设置）`);
   ensureOptionIn(form, 'tts_voice', m.tts_voice, `${m.tts_voice}（当前设置）`);
   const dev = memberAudioDevice(m);
@@ -2786,7 +2851,7 @@ function cloneMemberEditor(m) {
   const modeSel = formField(form, 'input_mode');
   if (modeSel) modeSel.onchange = () => syncSessionFieldIn(form);
   const modelSel = formField(form, 'model');
-  if (modelSel) modelSel.onchange = () => syncModelFieldIn(form);
+  if (modelSel) modelSel.onchange = () => { syncModelFieldIn(form); syncSessionFieldIn(form); };
   form.onsubmit = (event) => submitMemberEditor(event, form, m);
   return form;
 }
@@ -2931,9 +2996,19 @@ function startEditMember(m) {
   set('character', m.character);
   set('background', m.background);
   set('session_key', m.session_key);
+  // 安卓 App 专属字段（android_app 成员编辑时也要回填，否则保存会清空包名）。
+  set('android_app_package', m.android_app_package);
+  set('adb_device_id', m.adb_device_id);
+  set('android_app_config_json', m.android_app_config_json);
   // 模型可能是链接里的旧值，也可能是库里没有的自定义值：先补 option 再选，
   // 否则这次编辑会把 model 悄悄写成空（下拉里没有那个 value）。
-  ensureModelOption(m.model);
+  // android_app 成员改用 android:<key> 回填，别让旧 model 值覆盖平板 App 选择。
+  const androidModel = androidModelForPackage(m.android_app_package);
+  if (inputModeOf(m) === 'android_app' && androidModel) {
+    ensureModelOption(androidModel);
+  } else {
+    ensureModelOption(m.model);
+  }
   set('tts_engine', m.tts_engine);
   set('tts_voice', m.tts_voice);
   // 下拉里可能没有当前值（音色列表按"第一个可用引擎"填、不可用引擎被禁用、
@@ -3171,6 +3246,8 @@ async function loadModels() {
         else usable += 1;
         sel.appendChild(o);
       }
+      // 平板 App 与本地模型并列，和选本地模型同一个下拉入口。
+      appendAndroidApps(sel);
       const custom = el('option');
       custom.value = MODEL_CUSTOM;
       custom.textContent = '✎ 自定义（库里没有的模型，手动输入）';
@@ -3213,6 +3290,12 @@ function syncModelField() {
   const field = $('model-custom-field');
   const input = field ? field.querySelector('input[name=model_custom]') : null;
   if (!sel) return;
+  const modeSel = $('member-input-mode');
+  if (modeSel) {
+    const isAndroid = !!androidAppByModel(sel.value);
+    if (isAndroid) modeSel.value = 'android_app';
+    else if (modeSel.value === 'android_app') modeSel.value = 'model';
+  }
   const custom = sel.value === MODEL_CUSTOM;
   if (field) field.hidden = !custom;
   if (input && custom && !input.value) input.value = '';
@@ -3454,6 +3537,8 @@ async function select(id) {
   if (!embedMode) await loadRooms();
   await loadTranscript();
   connectStream(id);
+  // 初始化自动发送功能
+  setupAutoSend();
   // 所有块都渲染完再排一次：这一遍才是"最终尺寸"（刷新前后必须一致）。
   scheduleFit();
 }
@@ -4306,6 +4391,8 @@ function syncSessionField() {
   // 模型选择只有 model 成员需要。
   const modelLabel = document.querySelector('#member [data-f="model-field"]');
   if (modelLabel) modelLabel.hidden = mode !== 'model';
+  // 平板 App 也从模型下拉选：android_app 模式同样显示它。
+  if (modelLabel && mode === 'android_app') modelLabel.hidden = false;
   if (mode !== 'model') {
     const custom = $('model-custom-field');
     if (custom) custom.hidden = true;
@@ -4337,7 +4424,7 @@ if ($('member-input-mode')) {
   syncSessionField();
 }
 if ($('member-model')) {
-  $('member-model').onchange = syncModelField;
+  $('member-model').onchange = () => { syncModelField(); syncSessionField(); };
   syncModelField();
 }
 
@@ -4352,9 +4439,14 @@ function memberBodyFromForm(form, editing) {
   const model = pickedModel === MODEL_CUSTOM
     ? (data.model_custom || '').trim()
     : pickedModel;
+  // 模型下拉里选了平板 App（android:*）→ 自动切到 android_app 通道并填包名，
+  // 复用后端既有 ADB 链路。model 字段清空：android_app 成员不靠它选模型。
+  const androidApp = androidAppByModel(pickedModel);
+  const effectiveMode = androidApp ? 'android_app' : (data.input_mode || 'model');
+  const effectivePackage = androidApp ? androidApp.package : (data.android_app_package || '').trim();
   const body = {
     display_name: data.display_name,
-    input_mode: data.input_mode || 'model',
+    input_mode: effectiveMode,
     // ★ is_host 恒发 0/1：0 是"不是主持/取消主持"的有效值，绝不能省。
     //   放进下面的"空值删除"循环会让它永远发不出去，主持人也就取消不掉。
     is_host: data.is_host ? 1 : 0,
@@ -4364,11 +4456,12 @@ function memberBodyFromForm(form, editing) {
     model,
     tts_engine: (data.tts_engine || '').trim(),
     tts_voice: (data.tts_voice || '').trim(),
-    // 安卓 App 专用字段
-    android_app_package: (data.android_app_package || '').trim(),
+    // 安卓 App 专用字段（模型下拉选平板 App 时用自动翻译出的包名）
+    android_app_package: effectivePackage,
     adb_device_id: (data.adb_device_id || '').trim(),
     android_app_config_json: (data.android_app_config_json || '').trim(),
   };
+  if (androidApp) body.model = ''; // android_app 不靠 model 字段选模型
   // 外部音源成员把绑定的设备塞进 profile_json（后端把它当自由 JSON 字符串存取），
   // 这样不必为音源设备单开一列；编辑时即使清空设备也显式写空对象，覆盖旧绑定。
   if (data.input_mode === 'external_audio') {
@@ -4456,6 +4549,137 @@ $('speak-skip').onclick = () => postSpeak('skip').catch(showError);
 // 打断：让正在发言的角色立刻停（游标不动，主持人可以直接说「继续」把它叫回来）。
 $('speak-interrupt').onclick = () => postSpeak('interrupt').catch(showError);
 
+// 清除对话历史按钮（composer 上的快捷入口，与设置抽屉里的 clear-transcript 等价）
+$('clear-history').onclick = async () => {
+  if (!room) { setNotice('请先选一个房间'); return; }
+  if (!window.confirm('清除本房间的全部发言历史？字幕、排队语音和点名队列都会清空；成员与设置保留。')) return;
+  const btn = $('clear-history');
+  btn.disabled = true;
+  try {
+    const out = await api('/' + encodeURIComponent(room) + '/messages',
+      { method: 'DELETE' });
+    // 本地立刻清，不等 SSE / 10 秒轮询，点完立刻看到干净画面。
+    revision += 1;                       // 让在途的 loadTranscript 结果作废
+    $('messages').replaceChildren();
+    $('messages-empty').hidden = false;
+    renderCaption([]);
+    clearLiveCaption();
+    asrText = '';
+    cancelAutoSend();                    // 输入框里可能有待触发的自动发送，一并取消
+    const textEl = $('send').elements.text;
+    textEl.value = '';
+    asrBase = '';                        // 清屏后输入基线归零，避免 ASR 拼接错位
+    resetVoice();
+    stopVoice();
+    if (!outputMode) {
+      speechQueue = [];
+      speechActiveId = '';
+      speechAwaitingSeen = false;
+      writeSpeechQueueState();
+    }
+    setNotice(`已清空 ${Number(out && out.removed) || 0} 条发言记录；成员与设置保留。`);
+    await loadTranscript();
+    refreshRoom().catch(showError);
+  } catch (err) {
+    showError(err);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+// 输入即发送：监听输入框的 input 事件，实现自动发送。
+// setupAutoSend() 每次选房间都会调（textarea 元素可能被重建），必须幂等：
+// 重复挂 listener 会让一次 input 触发 N 个定时器/处理器（手机长文卡死、偶发重复消息的元凶）。
+let autoSendTimer = null;
+const AUTO_SEND_DELAY = 800; // 延迟 800ms 发送，避免频繁触发
+
+/** 取消待触发的自动发送（手动 Enter / 清屏时用）。 */
+function cancelAutoSend() {
+  if (autoSendTimer) {
+    clearTimeout(autoSendTimer);
+    autoSendTimer = null;
+  }
+}
+
+/** 把输入框内容立刻发出（Enter / 自动发送共用）。opts.quiet=true 时失败只记 console。 */
+async function sendComposerText(textarea, opts = {}) {
+  const quiet = !!opts.quiet;
+  if (!room) { if (!quiet) showError(new Error('请先选一个房间')); return false; }
+  const text = (textarea.value || '').trim();
+  if (!text) return false;
+
+  if (!hostMicOn()) {
+    if (!quiet) showError(new Error("话筒已静音：在设置里开启话筒后才能发言"));
+    return false;
+  }
+
+  const author = hostAuthorName();
+  const signature = JSON.stringify([room, author, text]);
+
+  // 幂等键：同一条消息重试（网络抖动、按钮连点）只落一条。
+  if (!pendingSend || pendingSend.signature !== signature) {
+    pendingSend = { signature, key: crypto.randomUUID() };
+  }
+
+  try {
+    await api(`/${encodeURIComponent(room)}/messages`, {
+      method: 'POST',
+      body: {
+        text: text,
+        author,
+        role: 'user',
+        source: 'human',
+        idempotency_key: pendingSend.key,
+      },
+    });
+    pendingSend = null;
+    textarea.value = '';
+    // 发送成功：预览让位给落库消息。不清这一下，renderCaption 会因为
+    // liveCaptionOn 一直早退，新消息永远上不了字幕。
+    clearLiveCaption();
+    asrText = '';
+    await loadTranscript();
+    return true;
+  } catch (err) {
+    // 自动发送失败时不显示错误，避免干扰用户输入（回车手动发送则照常弹错）。
+    if (quiet) console.warn('[AutoSend] 发送失败:', err);
+    else showError(err);
+    return false;
+  }
+}
+
+function setupAutoSend() {
+  const textarea = $('send').elements.text;
+  if (!textarea) return;
+  if (textarea.dataset.autosendReady === '1') return; // 幂等：同一元素只挂一次
+  textarea.dataset.autosendReady = '1';
+
+  textarea.addEventListener('input', () => {
+    // 清除之前的定时器
+    if (autoSendTimer) {
+      clearTimeout(autoSendTimer);
+    }
+
+    // 设置新的定时器
+    autoSendTimer = setTimeout(() => { sendComposerText(textarea, { quiet: true }); }, AUTO_SEND_DELAY);
+  });
+
+  // 监听回车键（Shift+Enter 换行，Enter 立即发送）
+  textarea.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    const text = (textarea.value || '').trim();
+    if (!text) return; // 空内容不拦截，让浏览器默认行为（提交空表单由 required 挡住）
+    e.preventDefault();
+    // 清除定时器，避免 800ms 后再发一遍旧内容
+    if (autoSendTimer) {
+      clearTimeout(autoSendTimer);
+      autoSendTimer = null;
+    }
+    sendComposerText(textarea, { quiet: false });
+  });
+}
+
+// 保留原有的表单提交处理（用于兼容性和回退）
 onForm('send', async (data) => {
   if (!room) throw new Error('请先选一个房间');
   // 对话框就是主持发言：静音守卫不能只靠 disabled
@@ -4558,7 +4782,10 @@ if ($('clear-transcript')) {
         renderCaption([]);
         clearLiveCaption();
         asrText = '';
-        asrBase = ($('send').elements.text.value || '').trim();
+        cancelAutoSend();                    // 输入框里可能有待触发的自动发送，一并取消
+        const textEl = $('send').elements.text;
+        textEl.value = '';
+        asrBase = '';                        // 清屏后输入基线归零，避免 ASR 拼接错位
         resetVoice();
         stopVoice();
         if (!outputMode) {

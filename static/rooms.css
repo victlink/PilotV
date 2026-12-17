@@ -1395,6 +1395,18 @@ html.stage-free .stage-caption.is-empty::before {
   cursor: pointer;
 }
 .composer-send:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* 清除历史按钮样式 */
+.composer-icon.clear-history {
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--warn) 30%, var(--line));
+  color: var(--warn);
+}
+.composer-icon.clear-history:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warn) 20%, var(--panel));
+  border-color: var(--warn);
+}
+
 .audio-device-pick select { max-width: 240px; font-size: 12px; }
 
 /* ---- STT 引擎选择栏（常显在输入框下方） ---- */
