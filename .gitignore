@@ -122,6 +122,15 @@ pilotdeck-mobile/upstream-official/**/dist.prebuild-*/
 # 客户端安装包（2.4MB 二进制，不进版本库；由网关 /download/ 直发）
 downloads/
 
-# 安装器构建产物（PyInstaller 临时目录与生成的 EXE，可重建，不进版本库）
+# 安装器构建产物 (PyInstaller 临时目录 + EXE)，可重建，不入库
 installers/windows/_build/
 installers/windows/dist/
+
+# ── WorkBuddy 本机工作区状态 ────────────────────────────────────────
+# mcp.json / settings.local.json 含本机绝对路径与个人偏好，memory/ 是逐日工作日志：
+# 都属机器状态，跨机器不同步，一律不入库。
+/.workbuddy/
+
+# ── 响应式验收截图 ───────────────────────────────────────────────────
+# .run/pw/verify-responsive.mjs 跑一次就能重新生成全部尺寸，不入库。
+shot-resp-*.png
