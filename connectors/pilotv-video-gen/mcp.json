@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "pilotv-video-gen": {
+      "command": "node",
+      "args": [
+        "C:\\Users\\music\\projects\\pilotv\\connectors\\pilotv-video-gen\\server\\mcp-stdio.mjs"
+      ],
+      "env": {
+        "LEO_MAC_HOST": "100.117.103.34",
+        "LEO_MAC_USER": "leo",
+        "LEO_MAC_SSH_KEY": "~/.ssh/id_ed25519_leomac",
+        "NODE_NO_WARNINGS": "1"
+      }
+    }
+  }
+}

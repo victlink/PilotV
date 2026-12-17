@@ -1,0 +1,21 @@
+{
+  "name": "pilotv-video-gen",
+  "version": "1.0.0",
+  "description": "PilotV 视频生成 MCP 服务器 - 调用 leo-mac 上的 AI 模型",
+  "type": "module",
+  "main": "server/mcp-stdio.mjs",
+  "scripts": {
+    "start": "node server/mcp-stdio.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "video-generation",
+    "ai",
+    "pilotv"
+  ],
+  "author": "PilotV Team",
+  "license": "MIT"
+}
