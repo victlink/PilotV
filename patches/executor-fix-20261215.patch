@@ -1,0 +1,919 @@
+From ba7b85a61773deb34ff3cc96b2c93191c927e2d1 Mon Sep 17 00:00:00 2001
+From: Marc <marc@victlink.com>
+Date: Tue, 15 Dec 2026 17:10:57 +0800
+Subject: [PATCH 1/2] =?UTF-8?q?fix(executor):=20WorkBuddy=205.13=20?=
+ =?UTF-8?q?=E4=B8=8B=E8=87=AA=E5=BB=BA=E5=B7=B2=E7=99=BB=E5=BD=95=E8=BF=90?=
+ =?UTF-8?q?=E8=A1=8C=E6=97=B6=20+=20=E8=A1=A5=E7=BD=91=E5=85=B3=E5=BF=85?=
+ =?UTF-8?q?=E9=9C=80=E8=AF=B7=E6=B1=82=E5=A4=B4?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 5.13 把 agent 收进桌面主进程，sidecar session.list 恒为空，旧发现逻辑只能退回
+  独立 CLI（解不开桌面登录态 → Authentication required）。新增 provisionRuntime()：
+  走 sidecar session.create（port:0，sidecar 注入凭据）自建已登录 CLI 运行时，
+  从 banner 取网关口令后照旧走 ACP；复用 10 分钟、挂了就重建、清理 pilotv-* 孤儿会话。
+- 5.13 网关要求 x-codebuddy-request 头：/api/v1/status、sessions/live、model-variants/lite、
+  settings/variantModels 全部补上。原先 model-variants/lite 403 会让 directExecutor
+  误判「没有桌面运行时」而退回独立 CLI。
+- runWorkBuddyPrompt 先看 availableModels，请求的模型不在清单里就不再硬设，
+  退回运行时默认并在 modelNote 里说明。
+- cli/workbuddy-acp.mjs 与 workbuddyDesktop.ts 保持同步。
+- 验证：运行副本实跑 opencode(omlx/Qwen4) 与 workbuddy(custom-local:Qwen4) 均正常返回。
+---
+ cli/workbuddy-acp.mjs                         | 230 ++++++++++++--
+ .../src/model/executor/workbuddyDesktop.ts    | 296 ++++++++++++++++--
+ 2 files changed, 477 insertions(+), 49 deletions(-)
+
+diff --git a/cli/workbuddy-acp.mjs b/cli/workbuddy-acp.mjs
+index 480ce66..e4e3202 100644
+--- a/cli/workbuddy-acp.mjs
++++ b/cli/workbuddy-acp.mjs
+@@ -41,6 +41,12 @@ import crypto from 'node:crypto';
+ 
+ const SIDECAR_VERSION = 6;
+ 
++/** WorkBuddy 5.13+ 需要的自建会话前缀（用于清理我们留下的孤儿会话）。 */
++const PROVISION_PREFIX = 'pilotv-';
++/** 自建运行时的复用窗口；超时后重新探活，仍活着就继续用。 */
++const PROVISION_TTL_MS = 10 * 60 * 1000;
++let provisioned = null;
++
+ function configDirOf(env) {
+   return env.WORKBUDDY_CONFIG_DIR || env.CODEBUDDY_CONFIG_DIR || path.join(os.homedir(), '.workbuddy');
+ }
+@@ -117,6 +123,148 @@ export function sidecarRpc(pipePath, method, params, timeoutMs = 20000) {
+   });
+ }
+ 
++/* ------------------------------------------------------------------ 自建运行时（5.13+） */
++
++/**
++ * WorkBuddy 5.13 把 agent 收进桌面主进程（`CODEBUDDY_HOST=workbuddy-desktop`），
++ * 不再经 sidecar 的 `session.list` 暴露已登录的 CLI 运行时；prewarm 池里的网关
++ * 又拿不到口令。`session.list` 于是恒为空，旧发现逻辑只能退回独立 CLI，而独立
++ * CLI 解不开桌面版的登录态，必然 "Authentication required"。
++ *
++ * 唯一仍然可用的通道是 sidecar 的 `session.create`：sidecar 用自己的凭据注入
++ * 通道（credential bootstrap）拉起 CLI 运行时，所以它拉起的进程是已登录的。
++ * 我们自己建一个 `port: 0` 的会话，等 sidecar 通过 `session.ready` 回报端口，
++ * 再从 banner 里读出网关口令，就能像以前一样走 ACP。
++ */
++function resolveWorkBuddyCliShim(env) {
++  const override = env.PILOTV_WORKBUDDY_BIN;
++  if (override && fs.existsSync(override)) return override;
++  const root = 'C:/Program Files/WorkBuddy/versions';
++  let names = [];
++  try { names = fs.readdirSync(root); } catch { names = []; }
++  let best = null;
++  for (const name of names) {
++    const candidate = `${root}/${name}/resources/app.asar.unpacked/cli/bin/codebuddy`;
++    if (!fs.existsSync(candidate)) continue;
++    if (!best || name.localeCompare(best, undefined, { numeric: true }) > 0) best = name;
++  }
++  if (best) return `${root}/${best}/resources/app.asar.unpacked/cli/bin/codebuddy`;
++  const legacy = 'C:/Program Files/WorkBuddy/resources/app.asar.unpacked/cli/bin/codebuddy';
++  return fs.existsSync(legacy) ? legacy : null;
++}
++
++/** 控制管道路径；sidecar 不在或协议版本对不上时返回 null。 */
++function sidecarPipe(env) {
++  const pidFile = readPidFile(env);
++  if (!pidFile) return null;
++  if (pidFile.version !== SIDECAR_VERSION) return null;
++  return controlPipePath(env, pidFile.controlPipeUuid);
++}
++
++/** 清掉我们以前留下的孤儿会话，避免每次重启都多一个常驻 CLI 进程。 */
++async function killStaleProvisioned(pipe, keepId) {
++  try {
++    const sessions = await sidecarRpc(pipe, 'session.list', undefined, 8000);
++    if (!Array.isArray(sessions)) return;
++    for (const session of sessions) {
++      const id = String(session?.sessionId || '');
++      if (!id.startsWith(PROVISION_PREFIX) || id === keepId) continue;
++      try { await sidecarRpc(pipe, 'session.kill', { sessionId: id }, 15000); } catch { /* 已经没了 */ }
++    }
++  } catch { /* 列不出来就不清理 */ }
++}
++
++async function provisionRuntime(env) {
++  if (env.PILOTV_EXECUTOR_NO_PROVISION === '1') return null;
++  const pipe = sidecarPipe(env);
++  if (!pipe) return null;
++  const shim = resolveWorkBuddyCliShim(env);
++  if (!shim) return null;
++
++  // 复用还活着的自建运行时（探活失败就丢弃重建）。
++  if (provisioned && Date.now() - provisioned.at < PROVISION_TTL_MS) {
++    const rt = provisioned.runtime;
++    try {
++      const res = await fetch(`${rt.endpoint}/api/v1/auth/status`, {
++        headers: { Authorization: `Bearer ${rt.password}`, 'x-codebuddy-request': '1' },
++        signal: AbortSignal.timeout(4000),
++      });
++      const body = await res.json();
++      if (body?.authenticated) return rt;
++    } catch { /* 掉了，重建 */ }
++    provisioned = null;
++  }
++
++  await killStaleProvisioned(pipe, null);
++
++  const sessionId = `${PROVISION_PREFIX}${crypto.randomUUID()}`;
++  const cwd = path.join(os.tmpdir(), 'pilotv-workbuddy-runtime');
++  try { fs.mkdirSync(cwd, { recursive: true }); } catch { /* 用系统临时目录，失败就交给 spawn 报错 */ }
++
++  const kill = async () => { try { await sidecarRpc(pipe, 'session.kill', { sessionId }, 15000); } catch { /* ignore */ } };
++
++  let created;
++  try {
++    created = await sidecarRpc(pipe, 'session.create', {
++      sessionId,
++      // 桌面版自己就是这么起的：node <cli/bin/codebuddy> --serve --session-id <id>
++      // （sidecar 会再补 --port）。扩展名缺失的 shim 在 Windows 上必须经 node 启动。
++      command: process.execPath,
++      args: [shim, '--serve', '--session-id', sessionId],
++      cwd,
++      port: 0,
++      cols: 120,
++      rows: 40,
++      env: {
++        CODEBUDDY_FORCE_LITE_WB_BUNDLE: '1',
++        CODEBUDDY_FORCE_HEADLESS_BUNDLE: '1',
++        WORKBUDDY_CONFIG_DIR: configDirOf(env),
++      },
++    }, 90000);
++  } catch {
++    await kill();
++    return null;
++  }
++
++  const base = String(created?.acpEndpoint || '').replace(/\/api\/v1\/acp\/?$/, '');
++  if (!base) { await kill(); return null; }
++
++  let password = '';
++  for (let attempt = 0; attempt < 5 && !password; attempt += 1) {
++    try {
++      const captured = await sidecarRpc(pipe, 'session.capture', { sessionId, lines: 300 }, 15000);
++      const match = /Password\s+(\S+)/.exec(captured?.text || '');
++      if (match) password = match[1];
++    } catch { /* 再试一次 */ }
++    if (!password) await new Promise((resolve) => { setTimeout(resolve, 1000); });
++  }
++  if (!password) { await kill(); return null; }
++
++  try {
++    const res = await fetch(`${base}/api/v1/auth/status`, {
++      headers: { Authorization: `Bearer ${password}`, 'x-codebuddy-request': '1' },
++      signal: AbortSignal.timeout(5000),
++    });
++    const body = await res.json();
++    if (!body?.authenticated) { await kill(); return null; }
++  } catch {
++    await kill();
++    return null;
++  }
++
++  const runtime = {
++    endpoint: base,
++    password,
++    sessionId,
++    pid: created?.pid ?? 0,
++    busy: false,
++    writerOccupied: false,
++    provisioned: true,
++  };
++  provisioned = { runtime, at: Date.now() };
++  return runtime;
++}
++
+ /* ------------------------------------------------------------------ runtime discovery */
+ 
+ let cachedRuntime = null;
+@@ -171,7 +319,7 @@ async function discoverDirectGateways(env) {
+     seen.add(c.endpoint);
+     try {
+       const res = await fetch(`${c.endpoint}/api/v1/auth/status`, {
+-        headers: { Authorization: `Bearer ${c.password}` },
++        headers: { Authorization: `Bearer ${c.password}`, 'x-codebuddy-request': '1' },
+         signal: AbortSignal.timeout(4000),
+       });
+       const body = await res.json();
+@@ -190,33 +338,24 @@ async function discoverDirectGateways(env) {
+ }
+ 
+ /**
+- * Discover running WorkBuddy CLI gateways owned by the desktop app.
+- * Returns an array ordered by preference: sessions whose ACP writer is free
+- * come first, so we never fight the desktop app for a session.
++ * 已经存在的运行时（sidecar 会话 + 进程内/快照网关）。不做缓存、不自建。
+  */
+-export async function discoverWorkBuddyRuntimes(env = process.env) {
+-  if (cachedRuntime && Date.now() - cachedAt < RUNTIME_TTL_MS) return cachedRuntime;
+-
++async function discoverExistingRuntimes(env) {
+   const direct = await discoverDirectGateways(env);
+-  const finish = (runtimes) => {
+-    cachedRuntime = runtimes;
+-    cachedAt = Date.now();
+-    return runtimes;
+-  };
+ 
+   const pidFile = readPidFile(env);
+-  if (!pidFile) return finish(direct);
++  if (!pidFile) return direct;
+   const pipe = controlPipePath(env, pidFile.controlPipeUuid);
+ 
+   let sessions;
+   try {
+     sessions = await sidecarRpc(pipe, 'session.list', undefined, 10000);
+   } catch {
+-    return finish(direct);
++    return direct;
+   }
+ 
+   const found = direct.slice();
+-  if (!Array.isArray(sessions)) return finish(found);
++  if (!Array.isArray(sessions)) return found;
+   for (const session of sessions) {
+     const base = String(session.acpEndpoint || '').replace(/\/api\/v1\/acp\/?$/, '');
+     if (!base) continue;
+@@ -234,7 +373,8 @@ export async function discoverWorkBuddyRuntimes(env = process.env) {
+     let writerOccupied = false;
+     try {
+       const res = await fetch(`${base}/api/v1/status`, {
+-        headers: { Authorization: `Bearer ${password}` },
++        // 5.13 的网关要求这个头，缺了直接 403（旧的探测会静默吞掉这个错误）。
++        headers: { Authorization: `Bearer ${password}`, 'x-codebuddy-request': '1' },
+         signal: AbortSignal.timeout(5000),
+       });
+       const body = await res.json();
+@@ -244,7 +384,7 @@ export async function discoverWorkBuddyRuntimes(env = process.env) {
+     }
+     try {
+       const res = await fetch(`${base}/api/v1/sessions/live`, {
+-        headers: { Authorization: `Bearer ${password}` },
++        headers: { Authorization: `Bearer ${password}`, 'x-codebuddy-request': '1' },
+         signal: AbortSignal.timeout(5000),
+       });
+       const body = await res.json();
+@@ -268,6 +408,25 @@ export async function discoverWorkBuddyRuntimes(env = process.env) {
+     const score = (r) => (r.busy ? 2 : 0) + (r.writerOccupied ? 1 : 0);
+     return score(a) - score(b);
+   });
++  return found;
++}
++
++/**
++ * Discover running WorkBuddy CLI gateways owned by the desktop app.
++ * Returns an array ordered by preference: sessions whose ACP writer is free
++ * come first, so we never fight the desktop app for a session.
++ *
++ * 5.13+ 下 `session.list` 恒为空，这时让 sidecar 给我们自建一个已登录运行时
++ * （见 provisionRuntime），而不是退回拿不到登录态的独立 CLI。
++ */
++export async function discoverWorkBuddyRuntimes(env = process.env) {
++  if (cachedRuntime && Date.now() - cachedAt < RUNTIME_TTL_MS) return cachedRuntime;
++
++  let found = await discoverExistingRuntimes(env);
++  if (found.length === 0) {
++    const runtime = await provisionRuntime(env);
++    if (runtime) found = [runtime];
++  }
+   cachedRuntime = found;
+   cachedAt = Date.now();
+   return found;
+@@ -282,7 +441,7 @@ export async function discoverWorkBuddyRuntime(env = process.env) {
+   for (const rt of runtimes) {
+     try {
+       const res = await fetch(`${rt.endpoint}/api/v1/auth/status`, {
+-        headers: { Authorization: `Bearer ${rt.password}` },
++        headers: { Authorization: `Bearer ${rt.password}`, 'x-codebuddy-request': '1' },
+         signal: AbortSignal.timeout(5000),
+       });
+       const body = await res.json();
+@@ -330,6 +489,7 @@ class AcpConnection {
+         Authorization: `Bearer ${this.runtime.password}`,
+         'Content-Type': 'application/json',
+         Accept: 'application/json, text/event-stream',
++        'x-codebuddy-request': '1',
+       },
+       signal: AbortSignal.timeout(15000),
+     });
+@@ -355,6 +515,7 @@ class AcpConnection {
+           Accept: 'application/json, text/event-stream',
+           'acp-connection-id': this.connectionId,
+           'acp-session-token': this.sessionToken,
++          'x-codebuddy-request': '1',
+         },
+         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+         signal: controller.signal,
+@@ -392,7 +553,7 @@ export async function getWorkBuddyEffectiveModel(env = process.env) {
+   if (!runtime) return {};
+   try {
+     const res = await fetch(`${runtime.endpoint}/api/v1/model-variants/lite`, {
+-      headers: { Authorization: `Bearer ${runtime.password}` },
++      headers: { Authorization: `Bearer ${runtime.password}`, 'x-codebuddy-request': '1' },
+       signal: AbortSignal.timeout(8000),
+     });
+     const body = await res.json();
+@@ -418,6 +579,7 @@ export async function setWorkBuddyModel(modelId, env = process.env) {
+       headers: {
+         Authorization: `Bearer ${runtime.password}`,
+         'Content-Type': 'application/json',
++        'x-codebuddy-request': '1',
+       },
+       body: JSON.stringify({ value: { lite: modelId } }),
+       signal: AbortSignal.timeout(10000),
+@@ -452,7 +614,8 @@ export async function runWorkBuddyPrompt(prompt, options = {}, env = process.env
+   if (runtimes.length === 0) {
+     return {
+       text: '',
+-      error: 'WorkBuddy desktop session not found. Start the WorkBuddy desktop app (it owns the logged-in CLI runtime) and retry.',
++      error:
++        'WorkBuddy desktop session not found. Start the WorkBuddy desktop app (it owns the sidecar that spawns logged-in CLI runtimes) and retry.',
+     };
+   }
+ 
+@@ -468,10 +631,24 @@ export async function runWorkBuddyPrompt(prompt, options = {}, env = process.env
+       if (!sessionId) throw new Error('ACP session/new returned no sessionId');
+ 
+       let effectiveModel = created.result?.models?.currentModelId;
++      let modelNote;
+       if (modelId) {
+-        const set = await conn.call('session/set_model', { sessionId, modelId }, { timeoutMs: 30000 });
+-        if (set.result?.modelId) effectiveModel = set.result.modelId;
+-        else effectiveModel = modelId;
++        // 请求的模型这个运行时不一定提供（例如 PilotV 侧自定义模型在新版桌面版里没了）。
++        // 硬设会把整轮拖死，所以先看清单，不在清单里就退回运行时默认并记一笔。
++        const available = created.result?.models?.availableModels;
++        const offered = !Array.isArray(available)
++          || available.length === 0
++          || available.some((m) => m?.modelId === modelId);
++        if (offered) {
++          try {
++            const set = await conn.call('session/set_model', { sessionId, modelId }, { timeoutMs: 30000 });
++            effectiveModel = set.result?.modelId || modelId;
++          } catch (error) {
++            modelNote = `set_model(${modelId}) failed: ${error?.message || error}; kept ${effectiveModel || 'runtime default'}`;
++          }
++        } else {
++          modelNote = `model "${modelId}" is not offered by this runtime; kept ${effectiveModel || 'runtime default'}`;
++        }
+       }
+ 
+       const prompted = await conn.call(
+@@ -507,9 +684,16 @@ export async function runWorkBuddyPrompt(prompt, options = {}, env = process.env
+         sessionId,
+         model: effectiveModel,
+         endpoint: runtime.endpoint,
++        modelNote,
++        provisioned: Boolean(runtime.provisioned),
+       };
+     } catch (error) {
+       failures.push(`${runtime.endpoint}: ${error?.message || error}`);
++      // 自建运行时挂了就作废缓存，下次调用重新让 sidecar 拉一个。
++      if (runtime.provisioned) {
++        provisioned = null;
++        cachedRuntime = null;
++      }
+     }
+   }
+ 
+diff --git a/pilotdeck-mobile/upstream-official/src/model/executor/workbuddyDesktop.ts b/pilotdeck-mobile/upstream-official/src/model/executor/workbuddyDesktop.ts
+index 4897e1a..654d2bc 100644
+--- a/pilotdeck-mobile/upstream-official/src/model/executor/workbuddyDesktop.ts
++++ b/pilotdeck-mobile/upstream-official/src/model/executor/workbuddyDesktop.ts
+@@ -39,13 +39,23 @@
+  */
+ 
+ import net from "node:net";
+-import { existsSync, readFileSync } from "node:fs";
++import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+ import os from "node:os";
+ import path from "node:path";
+-import { createHash } from "node:crypto";
++import { createHash, randomUUID } from "node:crypto";
+ 
+ const SIDECAR_VERSION = 6;
+ 
++/** WorkBuddy 5.13+ 自建会话前缀（用于清理我们留下的孤儿会话）。 */
++const PROVISION_PREFIX = "pilotv-";
++/** 自建运行时的复用窗口；超时后重新探活，仍活着就继续用。 */
++const PROVISION_TTL_MS = 10 * 60 * 1000;
++let provisioned: { runtime: WorkBuddyRuntime; at: number } | null = null;
++
++function configDirOf(env: NodeJS.ProcessEnv): string {
++  return env.WORKBUDDY_CONFIG_DIR || env.CODEBUDDY_CONFIG_DIR || path.join(os.homedir(), ".workbuddy");
++}
++
+ /** Resolve the sidecar runtime dir the same way the desktop app does. */
+ function instanceToken(configDir: string): string {
+   return createHash("sha1").update(configDir).digest("hex").slice(0, 12);
+@@ -153,12 +163,201 @@ export interface WorkBuddyRuntime {
+   pid: number;
+   busy: boolean;
+   writerOccupied: boolean;
++  /** true = 我们自己通过 sidecar `session.create` 拉起来的运行时。 */
++  provisioned?: boolean;
+ }
+ 
+ let cachedRuntimes: WorkBuddyRuntime[] | null = null;
+ let cachedAt = 0;
+ const RUNTIME_TTL_MS = 20_000;
+ 
++/* ------------------------------------------------------------------ 自建运行时（5.13+） */
++
++/**
++ * WorkBuddy 5.13 把 agent 收进桌面主进程（`CODEBUDDY_HOST=workbuddy-desktop`），
++ * 不再经 sidecar 的 `session.list` 暴露已登录的 CLI 运行时；prewarm 池里的网关
++ * 又拿不到口令。`session.list` 于是恒为空，旧发现逻辑只能退回独立 CLI，而独立
++ * CLI 解不开桌面版的登录态，必然 "Authentication required"。
++ *
++ * 唯一仍可用的通道是 sidecar 的 `session.create`：sidecar 用自己的凭据注入通道
++ * （credential bootstrap）拉起 CLI 运行时，所以它拉起的进程是已登录的。我们自己
++ * 建一个 `port: 0` 的会话，等 sidecar 通过 `session.ready` 回报端口，再从 banner
++ * 里读出网关口令，就能像以前一样走 ACP。
++ *
++ * Kept in sync with cli/workbuddy-acp.mjs.
++ */
++function resolveWorkBuddyCliShim(env: NodeJS.ProcessEnv): string | null {
++  const override = env.PILOTV_WORKBUDDY_BIN;
++  if (override && existsSync(override)) return override;
++  const root = "C:/Program Files/WorkBuddy/versions";
++  let names: string[] = [];
++  try {
++    names = readdirSync(root);
++  } catch {
++    names = [];
++  }
++  let best: string | null = null;
++  for (const name of names) {
++    const candidate = `${root}/${name}/resources/app.asar.unpacked/cli/bin/codebuddy`;
++    if (!existsSync(candidate)) continue;
++    if (!best || name.localeCompare(best, undefined, { numeric: true }) > 0) best = name;
++  }
++  if (best) return `${root}/${best}/resources/app.asar.unpacked/cli/bin/codebuddy`;
++  const legacy = "C:/Program Files/WorkBuddy/resources/app.asar.unpacked/cli/bin/codebuddy";
++  return existsSync(legacy) ? legacy : null;
++}
++
++/** 控制管道路径；sidecar 不在或协议版本对不上时返回 null。 */
++function sidecarPipe(env: NodeJS.ProcessEnv): string | null {
++  const pidFile = readPidFile(env);
++  if (!pidFile) return null;
++  if (pidFile.version !== SIDECAR_VERSION) return null;
++  return controlPipePath(env, pidFile.controlPipeUuid!);
++}
++
++/** 清掉我们以前留下的孤儿会话，避免每次重启都多一个常驻 CLI 进程。 */
++async function killStaleProvisioned(pipe: string, keepId: string | null): Promise<void> {
++  try {
++    const sessions = await sidecarRpc<SidecarSession[]>(pipe, "session.list", undefined, 8000);
++    if (!Array.isArray(sessions)) return;
++    for (const session of sessions) {
++      const id = String(session?.sessionId || "");
++      if (!id.startsWith(PROVISION_PREFIX) || id === keepId) continue;
++      try {
++        await sidecarRpc(pipe, "session.kill", { sessionId: id }, 15000);
++      } catch {
++        /* 已经没了 */
++      }
++    }
++  } catch {
++    /* 列不出来就不清理 */
++  }
++}
++
++async function provisionRuntime(env: NodeJS.ProcessEnv): Promise<WorkBuddyRuntime | null> {
++  if (env.PILOTV_EXECUTOR_NO_PROVISION === "1") return null;
++  const pipe = sidecarPipe(env);
++  if (!pipe) return null;
++  const shim = resolveWorkBuddyCliShim(env);
++  if (!shim) return null;
++
++  // 复用还活着的自建运行时（探活失败就丢弃重建）。
++  if (provisioned && Date.now() - provisioned.at < PROVISION_TTL_MS) {
++    const rt = provisioned.runtime;
++    try {
++      const res = await fetch(`${rt.endpoint}/api/v1/auth/status`, {
++        headers: { Authorization: `Bearer ${rt.password}`, "x-codebuddy-request": "1" },
++        signal: AbortSignal.timeout(4000),
++      });
++      const body = (await res.json()) as { authenticated?: boolean };
++      if (body?.authenticated) return rt;
++    } catch {
++      /* 掉了，重建 */
++    }
++    provisioned = null;
++  }
++
++  await killStaleProvisioned(pipe, null);
++
++  const sessionId = `${PROVISION_PREFIX}${randomUUID()}`;
++  const cwd = path.join(os.tmpdir(), "pilotv-workbuddy-runtime");
++  try {
++    mkdirSync(cwd, { recursive: true });
++  } catch {
++    /* 用系统临时目录，失败就交给 spawn 报错 */
++  }
++
++  const kill = async () => {
++    try {
++      await sidecarRpc(pipe, "session.kill", { sessionId }, 15000);
++    } catch {
++      /* ignore */
++    }
++  };
++
++  let created: SidecarSession | null = null;
++  try {
++    created = await sidecarRpc<SidecarSession>(
++      pipe,
++      "session.create",
++      {
++        sessionId,
++        // 桌面版自己就是这么起的：node <cli/bin/codebuddy> --serve --session-id <id>
++        // （sidecar 会再补 --port）。扩展名缺失的 shim 在 Windows 上必须经 node 启动。
++        command: process.execPath,
++        args: [shim, "--serve", "--session-id", sessionId],
++        cwd,
++        port: 0,
++        cols: 120,
++        rows: 40,
++        env: {
++          CODEBUDDY_FORCE_LITE_WB_BUNDLE: "1",
++          CODEBUDDY_FORCE_HEADLESS_BUNDLE: "1",
++          WORKBUDDY_CONFIG_DIR: configDirOf(env),
++        },
++      },
++      90000,
++    );
++  } catch {
++    await kill();
++    return null;
++  }
++
++  const base = String(created?.acpEndpoint || "").replace(/\/api\/v1\/acp\/?$/, "");
++  if (!base) {
++    await kill();
++    return null;
++  }
++
++  let password = "";
++  for (let attempt = 0; attempt < 5 && !password; attempt += 1) {
++    try {
++      const captured = await sidecarRpc<{ text?: string }>(
++        pipe,
++        "session.capture",
++        { sessionId, lines: 300 },
++        15000,
++      );
++      const match = /Password\s+(\S+)/.exec(captured?.text || "");
++      if (match) password = match[1];
++    } catch {
++      /* 再试一次 */
++    }
++    if (!password) await new Promise((resolve) => setTimeout(resolve, 1000));
++  }
++  if (!password) {
++    await kill();
++    return null;
++  }
++
++  try {
++    const res = await fetch(`${base}/api/v1/auth/status`, {
++      headers: { Authorization: `Bearer ${password}`, "x-codebuddy-request": "1" },
++      signal: AbortSignal.timeout(5000),
++    });
++    const body = (await res.json()) as { authenticated?: boolean };
++    if (!body?.authenticated) {
++      await kill();
++      return null;
++    }
++  } catch {
++    await kill();
++    return null;
++  }
++
++  const runtime: WorkBuddyRuntime = {
++    endpoint: base,
++    password,
++    sessionId,
++    pid: created?.pid ?? 0,
++    busy: false,
++    writerOccupied: false,
++    provisioned: true,
++  };
++  provisioned = { runtime, at: Date.now() };
++  return runtime;
++}
++
+ /**
+  * WorkBuddy 5.11.x keeps the signed-in CLI gateway inside the desktop process
+  * (in-main daemon / prewarm pool), so `session.list` can legitimately be empty
+@@ -207,7 +406,7 @@ async function discoverDirectGateways(env: NodeJS.ProcessEnv): Promise<WorkBuddy
+     seen.add(c.endpoint);
+     try {
+       const res = await fetch(`${c.endpoint}/api/v1/auth/status`, {
+-        headers: { Authorization: `Bearer ${c.password}` },
++        headers: { Authorization: `Bearer ${c.password}`, "x-codebuddy-request": "1" },
+         signal: AbortSignal.timeout(4000),
+       });
+       const body = (await res.json()) as { authenticated?: boolean };
+@@ -228,35 +427,24 @@ async function discoverDirectGateways(env: NodeJS.ProcessEnv): Promise<WorkBuddy
+ }
+ 
+ /**
+- * Discover running WorkBuddy CLI gateways owned by the desktop app.
+- * Ordered by preference: instances whose ACP writer is free come first, so we
+- * never fight the desktop app for a session.
++ * 已经存在的运行时（sidecar 会话 + 进程内/快照网关）。不做缓存、不自建。
+  */
+-export async function discoverWorkBuddyRuntimes(
+-  env: NodeJS.ProcessEnv = process.env,
+-): Promise<WorkBuddyRuntime[]> {
+-  if (cachedRuntimes && Date.now() - cachedAt < RUNTIME_TTL_MS) return cachedRuntimes;
+-
++async function discoverExistingRuntimes(env: NodeJS.ProcessEnv): Promise<WorkBuddyRuntime[]> {
+   const direct = await discoverDirectGateways(env);
+-  const finish = (runtimes: WorkBuddyRuntime[]) => {
+-    cachedRuntimes = runtimes;
+-    cachedAt = Date.now();
+-    return runtimes;
+-  };
+ 
+   const pidFile = readPidFile(env);
+-  if (!pidFile) return finish(direct);
++  if (!pidFile) return direct;
+   const pipe = controlPipePath(env, pidFile.controlPipeUuid!);
+ 
+   let sessions: SidecarSession[] = [];
+   try {
+     sessions = await sidecarRpc<SidecarSession[]>(pipe, "session.list", undefined, 10_000);
+   } catch {
+-    return finish(direct);
++    return direct;
+   }
+ 
+   const found: WorkBuddyRuntime[] = direct.slice();
+-  if (!Array.isArray(sessions)) return finish(found);
++  if (!Array.isArray(sessions)) return found;
+   for (const session of sessions) {
+     const base = session.acpEndpoint.replace(/\/api\/v1\/acp\/?$/, "");
+     if (!base) continue;
+@@ -279,7 +467,8 @@ export async function discoverWorkBuddyRuntimes(
+     let writerOccupied = false;
+     try {
+       const res = await fetch(`${base}/api/v1/status`, {
+-        headers: { Authorization: `Bearer ${password}` },
++        // 5.13 的网关要求这个头，缺了直接 403（旧的探测会静默吞掉这个错误）。
++        headers: { Authorization: `Bearer ${password}`, "x-codebuddy-request": "1" },
+         signal: AbortSignal.timeout(5000),
+       });
+       const body = (await res.json()) as { data?: { busy?: boolean } };
+@@ -289,7 +478,7 @@ export async function discoverWorkBuddyRuntimes(
+     }
+     try {
+       const res = await fetch(`${base}/api/v1/sessions/live`, {
+-        headers: { Authorization: `Bearer ${password}` },
++        headers: { Authorization: `Bearer ${password}`, "x-codebuddy-request": "1" },
+         signal: AbortSignal.timeout(5000),
+       });
+       const body = (await res.json()) as { data?: { writerOccupied?: boolean } };
+@@ -312,6 +501,27 @@ export async function discoverWorkBuddyRuntimes(
+     const score = (r: WorkBuddyRuntime) => (r.busy ? 2 : 0) + (r.writerOccupied ? 1 : 0);
+     return score(a) - score(b);
+   });
++  return found;
++}
++
++/**
++ * Discover running WorkBuddy CLI gateways owned by the desktop app.
++ * Ordered by preference: instances whose ACP writer is free come first, so we
++ * never fight the desktop app for a session.
++ *
++ * 5.13+ 下 `session.list` 恒为空，这时让 sidecar 给我们自建一个已登录运行时
++ * （见 provisionRuntime），而不是退回拿不到登录态的独立 CLI。
++ */
++export async function discoverWorkBuddyRuntimes(
++  env: NodeJS.ProcessEnv = process.env,
++): Promise<WorkBuddyRuntime[]> {
++  if (cachedRuntimes && Date.now() - cachedAt < RUNTIME_TTL_MS) return cachedRuntimes;
++
++  let found = await discoverExistingRuntimes(env);
++  if (found.length === 0) {
++    const runtime = await provisionRuntime(env);
++    if (runtime) found = [runtime];
++  }
+   cachedRuntimes = found;
+   cachedAt = Date.now();
+   return found;
+@@ -328,7 +538,7 @@ export async function discoverWorkBuddyRuntime(
+   for (const rt of runtimes) {
+     try {
+       const res = await fetch(`${rt.endpoint}/api/v1/auth/status`, {
+-        headers: { Authorization: `Bearer ${rt.password}` },
++        headers: { Authorization: `Bearer ${rt.password}`, "x-codebuddy-request": "1" },
+         signal: AbortSignal.timeout(5000),
+       });
+       const body = (await res.json()) as { authenticated?: boolean };
+@@ -374,6 +584,7 @@ class AcpConnection {
+         Authorization: `Bearer ${this.runtime.password}`,
+         "Content-Type": "application/json",
+         Accept: "application/json, text/event-stream",
++        "x-codebuddy-request": "1",
+       },
+       signal: AbortSignal.timeout(15000),
+     });
+@@ -403,6 +614,7 @@ class AcpConnection {
+           Accept: "application/json, text/event-stream",
+           "acp-connection-id": this.connectionId,
+           "acp-session-token": this.sessionToken,
++          "x-codebuddy-request": "1",
+         },
+         body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+         signal: controller.signal,
+@@ -449,7 +661,7 @@ export async function getWorkBuddyEffectiveModel(
+   if (!runtime) return {};
+   try {
+     const res = await fetch(`${runtime.endpoint}/api/v1/model-variants/lite`, {
+-      headers: { Authorization: `Bearer ${runtime.password}` },
++      headers: { Authorization: `Bearer ${runtime.password}`, "x-codebuddy-request": "1" },
+       signal: AbortSignal.timeout(8000),
+     });
+     const body = (await res.json()) as { data?: { effectiveModelId?: string; source?: string } };
+@@ -478,6 +690,7 @@ export async function setWorkBuddyModel(
+       headers: {
+         Authorization: `Bearer ${runtime.password}`,
+         "Content-Type": "application/json",
++        "x-codebuddy-request": "1",
+       },
+       body: JSON.stringify({ value: { lite: modelId } }),
+       signal: AbortSignal.timeout(10000),
+@@ -500,6 +713,10 @@ export interface WorkBuddyRunResult {
+   sessionId?: string;
+   model?: string;
+   endpoint?: string;
++  /** 请求的模型没设上时的说明（退回运行时默认）。 */
++  modelNote?: string;
++  /** true = 这一轮跑在我们自建的运行时上。 */
++  provisioned?: boolean;
+ }
+ 
+ /**
+@@ -523,7 +740,7 @@ export async function runWorkBuddyPrompt(
+     return {
+       text: "",
+       error:
+-        "WorkBuddy desktop session not found. Start the WorkBuddy desktop app (it owns the logged-in CLI runtime) and retry.",
++        "WorkBuddy desktop session not found. Start the WorkBuddy desktop app (it owns the sidecar that spawns logged-in CLI runtimes) and retry.",
+     };
+   }
+ 
+@@ -538,9 +755,29 @@ export async function runWorkBuddyPrompt(
+       if (!sessionId) throw new Error("ACP session/new returned no sessionId");
+ 
+       let effectiveModel = created.result?.models?.currentModelId as string | undefined;
++      let modelNote: string | undefined;
+       if (modelId) {
+-        const set = await conn.call("session/set_model", { sessionId, modelId }, { timeoutMs: 30000 });
+-        effectiveModel = (set.result?.modelId as string | undefined) || modelId;
++        // 请求的模型这个运行时不一定提供（例如 PilotV 侧自定义模型在新版桌面版里没了）。
++        // 硬设会把整轮拖死，所以先看清单，不在清单里就退回运行时默认并记一笔。
++        const available = created.result?.models?.availableModels as { modelId?: string }[] | undefined;
++        const offered =
++          !Array.isArray(available) ||
++          available.length === 0 ||
++          available.some((m) => m?.modelId === modelId);
++        if (offered) {
++          try {
++            const set = await conn.call("session/set_model", { sessionId, modelId }, { timeoutMs: 30000 });
++            effectiveModel = (set.result?.modelId as string | undefined) || modelId;
++          } catch (error) {
++            modelNote = `set_model(${modelId}) failed: ${(error as Error)?.message || error}; kept ${
++              effectiveModel || "runtime default"
++            }`;
++          }
++        } else {
++          modelNote = `model "${modelId}" is not offered by this runtime; kept ${
++            effectiveModel || "runtime default"
++          }`;
++        }
+       }
+ 
+       const prompted = await conn.call(
+@@ -576,9 +813,16 @@ export async function runWorkBuddyPrompt(
+         sessionId,
+         model: effectiveModel,
+         endpoint: runtime.endpoint,
++        modelNote,
++        provisioned: Boolean(runtime.provisioned),
+       };
+     } catch (error) {
+       failures.push(`${runtime.endpoint}: ${(error as Error)?.message || error}`);
++      // 自建运行时挂了就作废缓存，下次调用重新让 sidecar 拉一个。
++      if (runtime.provisioned) {
++        provisioned = null;
++        cachedRuntimes = null;
++      }
+     }
+   }
+ 
+-- 
+2.55.0.windows.3
+
+
+From 204f39ff06a49eeec44ccfe7f3a062a763ac3282 Mon Sep 17 00:00:00 2001
+From: Marc <marc@victlink.com>
+Date: Tue, 15 Dec 2026 17:19:44 +0800
+Subject: [PATCH 2/2] =?UTF-8?q?fix(executor):=20opencode=20MCP=20=E8=BE=93?=
+ =?UTF-8?q?=E5=87=BA=E4=BB=8E=20JSON=20Lines=20=E6=8F=90=E5=8F=96=E7=BA=AF?=
+ =?UTF-8?q?=E6=96=87=E6=9C=AC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+opencode --format json 输出的是逐行事件流，之前直接把原始 stdout 当 output
+返回，PilotV 侧看到的是一坨 {"type":"step_start"...}。新增 extractOpencodeText()
+按 part.type==='text' 顺序拼接 part.text，解析不出时回退原样，兼容旧版/非 JSON 输出。
+workbuddy 走 ACP 本身就是纯文本，不受影响。
+
+验证：MCP opencode_execute / workbuddy_execute 均 ok=true、attempts=1、输出为干净文本。
+---
+ cli/executor-mcp.mjs | 31 +++++++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/cli/executor-mcp.mjs b/cli/executor-mcp.mjs
+index bd368e3..8f01470 100644
+--- a/cli/executor-mcp.mjs
++++ b/cli/executor-mcp.mjs
+@@ -479,6 +479,30 @@ function jsonMalformed(stdout) {
+   try { JSON.parse(t); return false; } catch { return true; }
+ }
+ 
++/**
++ * 把 opencode `--format json` 的 JSON Lines 事件流拼成干净文本。
++ * 事件形如 {"type":"text","part":{"type":"text","text":"..."}}，
++ * 只取 part.type === 'text' 的 part.text 顺序拼接。无法解析（或没有文本事件）
++ * 时原样返回 stdout，保持对旧版/非 JSON 输出的兼容。
++ */
++function extractOpencodeText(stdout) {
++  if (!stdout || !stdout.trim()) return stdout;
++  const chunks = [];
++  let sawJson = false;
++  for (const line of stdout.split(/\r?\n/)) {
++    const s = line.trim();
++    if (!s) continue;
++    let ev;
++    try { ev = JSON.parse(s); } catch { continue; }
++    sawJson = true;
++    const part = ev?.part;
++    if (ev?.type === 'text' && part?.type === 'text' && typeof part.text === 'string') {
++      chunks.push(part.text);
++    }
++  }
++  return sawJson && chunks.length ? chunks.join('') : stdout;
++}
++
+ /* ------------------------------------------------------------------ 工具实现 */
+ 
+ const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }] });
+@@ -635,13 +659,14 @@ export function createHandlers({
+     }];
+ 
+     if (firstEval.usable) {
++      const cleanOutput = kind === 'opencode' ? extractOpencodeText(first.stdout) : first.stdout.trim();
+       return text({
+         ok: true,
+         executor: kind,
+         model: '(executor default)',
+         fallbackUsed: false,
+         attempts: 1,
+-        output: first.stdout.trim(),
++        output: cleanOutput,
+         diagnostics: { binary: bin, reasons: [] },
+       });
+     }
+@@ -697,6 +722,8 @@ export function createHandlers({
+     });
+ 
+     const ok = secondEval.usable;
++    const rawOutput = (ok ? second.stdout : first.stdout).trim();
++    const cleanOutput = kind === 'opencode' ? extractOpencodeText(rawOutput) : rawOutput;
+     const payload = {
+       ok,
+       executor: kind,
+@@ -704,7 +731,7 @@ export function createHandlers({
+       fallbackUsed: true,
+       fallbackModel: { pilotV: pilotVModel || null, cli: mapped },
+       attempts: 2,
+-      output: (ok ? second.stdout : first.stdout).trim(),
++      output: cleanOutput,
+       diagnostics: {
+         binary: bin,
+         firstReasons: firstEval.reasons,
+-- 
+2.55.0.windows.3
+
