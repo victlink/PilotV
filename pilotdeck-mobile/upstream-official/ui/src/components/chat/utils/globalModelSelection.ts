@@ -1,5 +1,5 @@
 import { authenticatedFetch } from '../../../utils/api';
-import { modelSelectionId, normalizeModelSelection, parseCatalogItem } from './modelCapabilityOptions';
+import { modelSelectionCatalogId, modelSelectionId, normalizeModelSelection, parseCatalogItem } from './modelCapabilityOptions';
 import type { ChatModelCatalogItem, ChatModelSelection } from '../hooks/useChatProviderState';
 import { safeLocalStorage } from './chatStorage';
 
@@ -163,7 +163,7 @@ export const globalModelSelectionStore = createGlobalModelSelectionStore();
 export function modelSelectionError(state: State) {
   if (state.error) return state.error;
   if (!state.selection) return 'No default model is configured. Choose a model.';
-  if (!state.catalog.some((item) => item.id === modelSelectionId(state.selection) && item.available)) {
+  if (!state.catalog.some((item) => item.id === modelSelectionCatalogId(state.selection) && item.available)) {
     return `Selected model is unavailable: ${modelSelectionId(state.selection)}. Choose another model.`;
   }
   return null;

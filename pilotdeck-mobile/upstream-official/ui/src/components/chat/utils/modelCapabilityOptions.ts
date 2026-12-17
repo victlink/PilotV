@@ -99,6 +99,18 @@ export function modelSelectionId(selection: ChatModelSelection | null | undefine
       : "";
 }
 
+/**
+ * Catalog items use the executor's base id (`local-executor/opencode`), while
+ * a selection may pin an underlying model as `opencode::<nativeId>`.
+ */
+export function modelSelectionCatalogId(selection: ChatModelSelection | null | undefined): string {
+  if (selection?.mode === "model" && selection.provider === "local-executor") {
+    const base = /^(opencode|workbuddy|doubao)::/.exec(selection.model)?.[1];
+    if (base) return `local-executor/${base}`;
+  }
+  return modelSelectionId(selection);
+}
+
 export function paramsFromSelection(
   selection: ChatModelSelection | null | undefined,
   modelId?: string,

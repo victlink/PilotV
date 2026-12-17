@@ -27,6 +27,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseDocument } from "yaml";
 import { getWorkBuddyEffectiveModel, runWorkBuddyPrompt } from "./workbuddyDesktop.js";
 import type {
   CanonicalModelEvent,
@@ -39,7 +40,24 @@ const DIRECT_PROVIDER = "local-executor";
 const DEFAULT_BINS: Record<string, string> = {
   opencode: "C:/Users/music/AppData/Local/Programs/ai.opencode.desktop/resources/opencode-cli.exe",
   workbuddy: "C:/Program Files/WorkBuddy/resources/app.asar.unpacked/cli/bin/codebuddy",
+  doubao: "", // API-based executor, no CLI binary needed
 };
+
+export type ExecutorKind = "opencode" | "workbuddy" | "doubao";
+
+/**
+ * The UI can encode a specific underlying model as `opencode::<nativeId>`,
+ * `workbuddy::<nativeId>` or `doubao::<modelId>`. Plain executor names keep
+ * the existing policy-based model selection.
+ */
+export function parseExecutorModel(model: string): { kind: ExecutorKind; forcedModel?: string } {
+  const raw = String(model || "");
+  const sep = raw.indexOf("::");
+  const base = sep >= 0 ? raw.slice(0, sep) : raw;
+  const kind: ExecutorKind = base === "workbuddy" ? "workbuddy" : base === "doubao" ? "doubao" : "opencode";
+  const forced = sep >= 0 ? raw.slice(sep + 2).trim() : "";
+  return { kind, forcedModel: forced || undefined };
+}
 
 // PilotV-side model id -> CLI native id. Kept in sync with executor-mcp.mjs.
 const MODEL_MAP: Record<string, Record<string, string>> = {
@@ -61,6 +79,16 @@ const MODEL_MAP: Record<string, Record<string, string>> = {
     // Keep in sync with executor-mcp.mjs: pilotdeck.yaml 当前默认 oMlx/Qwen4（oMLX 服务实测在列）。
     "oMlx/Qwen4": "omlx/Qwen4",
     "omlx/Qwen4": "omlx/Qwen4",
+  },
+  doubao: {
+    "doubao-1.5-pro-256k": "doubao-1.5-pro-256k",
+    "doubao-1.5-pro": "doubao-1.5-pro",
+    "doubao-1.5-lite-128k": "doubao-1.5-lite-128k",
+    "doubao-1.5-lite": "doubao-1.5-lite",
+    "volc_ark/doubao-1.5-pro-256k": "doubao-1.5-pro-256k",
+    "volc_ark/doubao-1.5-pro": "doubao-1.5-pro",
+    "volc_ark/doubao-1.5-lite-128k": "doubao-1.5-lite-128k",
+    "volc_ark/doubao-1.5-lite": "doubao-1.5-lite",
   },
 };
 
@@ -99,10 +127,66 @@ function mapModel(kind: string, pilotVModel?: string): string | undefined {
   return (MODEL_MAP[kind] || {})[pilotVModel];
 }
 
+function pilotConfigFilePath(env: NodeJS.ProcessEnv): string {
+  const configured = env.PILOTDECK_CONFIG_PATH?.trim();
+  if (configured) return configured;
+  const home = env.PILOTDECK_HOME || env.PILOT_HOME || path.join(os.homedir(), ".pilotdeck");
+  return path.join(home, "pilotdeck.yaml");
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+export type DoubaoProviderConfig = { apiKey: string; baseUrl: string; defaultModel: string };
+
+/**
+ * Resolve Doubao/Volcengine Ark credentials from the same pilotdeck.yaml
+ * provider that the Settings model editor writes, with environment-variable
+ * fallbacks. Reading the yaml on each call lets a key saved in Settings take
+ * effect without restarting the long-lived gateway process.
+ */
+export function resolveDoubaoProviderConfig(env: NodeJS.ProcessEnv = process.env): DoubaoProviderConfig {
+  let root: Record<string, unknown> | undefined;
+  const cfg = pilotConfigFilePath(env);
+  if (existsSync(cfg)) {
+    try {
+      const doc = parseDocument(readFileSync(cfg, "utf8"));
+      if (doc.errors.length === 0) root = asRecord(doc.toJS());
+    } catch { /* fall through to env */ }
+  }
+  const providers = asRecord(asRecord(root?.model)?.providers);
+  const provider = asRecord(providers?.volc_ark);
+  const customEnv = asRecord(root?.customEnv);
+  const lookup = (name: string): string => {
+    const custom = customEnv?.[name];
+    if (typeof custom === "string" && custom.trim()) return custom.trim();
+    const direct = env[name];
+    return typeof direct === "string" ? direct.trim() : "";
+  };
+  const expand = (value: string): string => {
+    const trimmed = value.trim();
+    const match = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(trimmed);
+    return match ? lookup(match[1]) : trimmed;
+  };
+  const rawKey = typeof provider?.apiKey === "string" ? expand(provider.apiKey) : "";
+  const apiKey = rawKey || lookup("VOLC_ARK_API_KEY") || lookup("DOUBAO_API_KEY");
+  const rawUrl = typeof provider?.url === "string" ? provider.url.trim() : "";
+  const baseUrl = (
+    rawUrl ||
+    lookup("VOLC_ARK_BASE_URL") ||
+    "https://ark.cn-beijing.volces.com/api/v3"
+  ).replace(/\/+$/, "");
+  const models = asRecord(provider?.models);
+  const defaultModel = (models && Object.keys(models)[0]) || "doubao-1.5-pro";
+  return { apiKey, baseUrl, defaultModel };
+}
+
 /** Minimal indentation reader for the executorRoutes block in pilotdeck.yaml. */
 function readExecutorRoutes(env: NodeJS.ProcessEnv): { modelPolicy?: string; routes: Array<{ tool?: string; match?: string[]; model?: string }> } {
-  const home = env.PILOTDECK_HOME || path.join(os.homedir(), ".pilotdeck");
-  const cfg = path.join(home, "pilotdeck.yaml");
+  const cfg = pilotConfigFilePath(env);
   const empty = { modelPolicy: undefined as string | undefined, routes: [] as Array<{ tool?: string; match?: string[]; model?: string }> };
   if (!existsSync(cfg)) return empty;
   try {
@@ -169,8 +253,7 @@ function readExecutorRoutes(env: NodeJS.ProcessEnv): { modelPolicy?: string; rou
 
 /** Read the global PilotV fallback model (router.scenarios.default). */
 function readPilotVModel(env: NodeJS.ProcessEnv): string | undefined {
-  const home = env.PILOTDECK_HOME || path.join(os.homedir(), ".pilotdeck");
-  const cfg = path.join(home, "pilotdeck.yaml");
+  const cfg = pilotConfigFilePath(env);
   if (!existsSync(cfg)) return undefined;
   try {
     const lines = readFileSync(cfg, "utf8").split(/\r?\n/);
@@ -345,19 +428,105 @@ async function runCli(bin: string, argv: string[], env: NodeJS.ProcessEnv, timeo
   });
 }
 
+type DirectResult = { text: string; model: string; error?: string };
+
+/**
+ * Execute Doubao through the Volcengine Ark OpenAI-compatible API. Credentials
+ * come from the `volc_ark` provider in pilotdeck.yaml, with VOLC_ARK_API_KEY /
+ * DOUBAO_API_KEY environment fallbacks.
+ */
+async function executeDoubaoViaApi(
+  prompt: string,
+  model: string | undefined,
+  env: NodeJS.ProcessEnv,
+): Promise<DirectResult> {
+  const config = resolveDoubaoProviderConfig(env);
+  const modelId = model || config.defaultModel;
+  if (!config.apiKey) {
+    return {
+      text: "",
+      model: modelId,
+      error: "Doubao API key is not configured. Set model.providers.volc_ark.apiKey in ~/.pilotdeck/pilotdeck.yaml (or VOLC_ARK_API_KEY / DOUBAO_API_KEY). Get a key from https://console.volcengine.com/ark",
+    };
+  }
+
+  try {
+    const response = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: modelId,
+        messages: [{ role: "user", content: prompt }],
+        stream: false,
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      return {
+        text: "",
+        model: modelId,
+        error: `Doubao API error ${response.status}: ${errorText}`,
+      };
+    }
+
+    const data = await response.json() as {
+      choices?: Array<{ message?: { content?: string } }>;
+      error?: { message?: string };
+    };
+
+    if (data.error) {
+      return {
+        text: "",
+        model: modelId,
+        error: `Doubao API error: ${data.error.message || "Unknown error"}`,
+      };
+    }
+
+    const text = data.choices?.[0]?.message?.content || "";
+    if (!text) {
+      return {
+        text: "",
+        model: modelId,
+        error: "Doubao API returned empty response",
+      };
+    }
+
+    return { text, model: modelId };
+  } catch (error) {
+    return {
+      text: "",
+      model: modelId,
+      error: `Doubao API request failed: ${(error as Error)?.message || String(error)}`,
+    };
+  }
+}
+
 /** Run the external CLI and return the assistant text plus a diagnostic tag. */
-export async function executeDirect(request: CanonicalModelRequest, env: NodeJS.ProcessEnv = process.env): Promise<{ text: string; model: string; error?: string }> {
-  const kind = request.model === "workbuddy" ? "workbuddy" : "opencode";
+export async function executeDirect(request: CanonicalModelRequest, env: NodeJS.ProcessEnv = process.env): Promise<DirectResult> {
+  const { kind, forcedModel } = parseExecutorModel(request.model);
   const prompt = lastUserText(request);
   if (!prompt) return { text: "", model: kind, error: "No user message to send to the executor." };
-  const model = pickWorkTypeModel(kind, prompt, env);
+  const picked = pickWorkTypeModel(kind, prompt, env);
+  // Explicit model from the chat picker wins over route/policy selection.
+  const model = forcedModel ? (mapModel(kind, forcedModel) || forcedModel) : picked;
+
+  // Doubao uses API-based execution (no CLI binary needed).
+  if (kind === "doubao") {
+    return executeDoubaoViaApi(prompt, model, env);
+  }
 
   // WorkBuddy first goes through the desktop app's already-authenticated CLI.
   // A standalone CLI cannot decrypt the desktop login state, so running it
   // directly would fail with "Authentication required"; the desktop runtime is
   // already signed in and can serve the turn.
   if (kind === "workbuddy") {
-    const desktop = await runWorkBuddyViaDesktop(prompt, model, env);
+    const desktop = forcedModel
+      ? await runWorkBuddyViaDesktopForced(prompt, model, env)
+      : await runWorkBuddyViaDesktop(prompt, model, env);
     if (desktop) return desktop;
   }
 
@@ -373,6 +542,28 @@ export async function executeDirect(request: CanonicalModelRequest, env: NodeJS.
     return { text: text || detail, model: model || "(executor default)", error: detail ? `CLI exit ${result.code}: ${detail}` : `CLI exit ${result.code} with no output` };
   }
   return { text, model: model || "(executor default)" };
+}
+
+/**
+ * Run a turn on the WorkBuddy desktop runtime with an explicitly selected model.
+ * Used when the user picks a specific model from the chat picker.
+ */
+async function runWorkBuddyViaDesktopForced(
+  prompt: string,
+  model: string | undefined,
+  env: NodeJS.ProcessEnv,
+): Promise<{ text: string; model: string; error?: string } | null> {
+  const probe = await getWorkBuddyEffectiveModel(env);
+  if (!probe.modelId) return null;
+  const result = await runWorkBuddyPrompt(prompt, { timeoutMs: 300_000, modelId: model }, env);
+  if (!result.error && result.text) {
+    return { text: result.text, model: result.model || model || probe.modelId };
+  }
+  return {
+    text: result.text,
+    model: model || probe.modelId,
+    error: `WorkBuddy desktop run failed: ${result.error || "no output"}${result.modelNote ? ` (${result.modelNote})` : ""}`,
+  };
 }
 
 /**

@@ -52,6 +52,18 @@ $Files = @(
     'pilotdeck-mobile/upstream-official/ui/src/i18n/locales/zh-CN/sidebar.json',
     'pilotdeck-mobile/upstream-official/ui/server/services/pilotvArtifactsProxy.js',
     'pilotdeck-mobile/upstream-official/ui/server/services/pilotvArtifactsProxy.test.js',
+    # 模型选择修复：执行器二级菜单（opencode/workbuddy/doubao 底层模型）
+    # 与 local-executor 显式模型校验必须一起同步，否则前端发了
+    # `opencode::<id>` / `workbuddy::<id>` / `doubao::<id>`，网关却按
+    # `local-executor/opencode::...` 找不到目录项而报模型不可用。
+    'pilotdeck-mobile/upstream-official/ui/src/components/chat/view/Composer.tsx',
+    'pilotdeck-mobile/upstream-official/ui/src/components/chat/hooks/useChatModelSelection.ts',
+    'pilotdeck-mobile/upstream-official/ui/src/components/chat/utils/globalModelSelection.ts',
+    'pilotdeck-mobile/upstream-official/ui/src/components/chat/utils/modelCapabilityOptions.ts',
+    'pilotdeck-mobile/upstream-official/ui/src/components/chat/utils/modelCapabilityOptions.spec.ts',
+    'pilotdeck-mobile/upstream-official/src/gateway/dialog/modelCatalog.ts',
+    'pilotdeck-mobile/upstream-official/src/model/executor/directExecutor.ts',
+    'pilotdeck-mobile/upstream-official/src/model/executor/directExecutor.test.ts',
     'service/pilotv_gateway.mjs',
     'service/pilotv_gateway.test.mjs',
     'artifacts_store.py',

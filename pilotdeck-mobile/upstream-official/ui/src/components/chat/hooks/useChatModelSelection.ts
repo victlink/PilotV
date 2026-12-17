@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { authenticatedFetch } from '../../../utils/api';
-import { normalizeModelSelection, modelSelectionId, capabilityIncludesValue } from '../utils/modelCapabilityOptions';
+import { normalizeModelSelection, modelSelectionCatalogId, modelSelectionId, capabilityIncludesValue } from '../utils/modelCapabilityOptions';
 import { globalModelSelectionStore, modelSelectionError, readSessionModelSelection } from '../utils/globalModelSelection';
 import type { ChatModelSelection } from './useChatProviderState';
 
@@ -39,7 +39,7 @@ export function useChatModelSelection({ projectKey = '', sessionId = '' }: { pro
   const savedSelection = currentDraft || (currentHistory && !currentHistory.error
     ? currentHistory.selection || state.selection
     : local || state.selection);
-  const item = state.catalog.find(candidate => candidate.id === modelSelectionId(savedSelection));
+  const item = state.catalog.find(candidate => candidate.id === modelSelectionCatalogId(savedSelection));
   let selection = savedSelection;
   if (selection?.mode === 'model' && selection.reasoning !== undefined && item &&
       (!item.capabilities.reasoning || !capabilityIncludesValue(item.capabilities.reasoning, selection.reasoning))) {

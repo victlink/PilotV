@@ -70,7 +70,14 @@ export function validateExplicitModelSelection(projectKey: string, selection: Ex
     throw new DialogGatewayError("INVALID_MODEL_OVERRIDE", "A model selection requires mode, provider, and model.");
   }
   const catalog = listModelCatalog({ projectKey }, env);
-  const item = catalog.items.find((candidate) => candidate.provider === selection.provider && candidate.model === selection.model);
+  let item = catalog.items.find((candidate) => candidate.provider === selection.provider && candidate.model === selection.model);
+  // Allow local-executor variants encoded as "opencode::<id>", "workbuddy::<id>" or "doubao::<id>".
+  if (!item && selection.provider === "local-executor") {
+    const base = /^(opencode|workbuddy|doubao)::/.exec(selection.model)?.[1];
+    if (base) {
+      item = catalog.items.find((candidate) => candidate.provider === selection.provider && candidate.model === base);
+    }
+  }
   if (!item || !item.available) throw new DialogGatewayError("INVALID_MODEL_OVERRIDE", `Model is unavailable: ${selection.provider}/${selection.model}`);
   if (selection.speed !== undefined && (!Number.isFinite(selection.speed) || selection.speed < 0 || selection.speed > 1)) {
     throw new DialogGatewayError("UNSUPPORTED_MODEL_PARAMETER", "speed must be between 0 and 1.");

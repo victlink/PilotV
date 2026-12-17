@@ -3,6 +3,7 @@ import type { ChatModelCatalogItem } from "../hooks/useChatProviderState";
 import {
   buildExplicitSelection,
   mergeModelSelections,
+  modelSelectionCatalogId,
   normalizeModelSelection,
   parseCatalogItem,
   preserveParamsForModel,
@@ -105,6 +106,26 @@ describe("modelCapabilityOptions", () => {
       speed: 1,
     });
   });
+});
+
+it("maps an executor variant selection to its base catalog item", () => {
+  expect(
+    modelSelectionCatalogId({
+      mode: "model",
+      provider: "local-executor",
+      model: "workbuddy::custom-local:Qwen4",
+    }),
+  ).toBe("local-executor/workbuddy");
+  expect(
+    modelSelectionCatalogId({
+      mode: "model",
+      provider: "local-executor",
+      model: "opencode",
+    }),
+  ).toBe("local-executor/opencode");
+  expect(
+    modelSelectionCatalogId({ mode: "model", provider: "openai", model: "gpt-4o" }),
+  ).toBe("openai/gpt-4o");
 });
 
 it('keeps an enabled model with no configured efforts as a Default-only capability', () => {

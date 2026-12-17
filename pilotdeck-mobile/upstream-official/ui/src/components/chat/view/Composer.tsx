@@ -487,6 +487,43 @@ function CapabilityOptionList({
   );
 }
 
+const EXECUTOR_UNDERLYING_MODELS: Record<string, Array<{ id: string; label: string }>> = {
+  opencode: [
+    { id: "", label: "默认（跟随执行器/策略）" },
+    { id: "omlx/Qwen4", label: "omlx/Qwen4（本地 oMLX）" },
+    { id: "omlx/Qwen3.8-27B", label: "omlx/Qwen3.8-27B（本地 oMLX）" },
+    { id: "minimax-cn/MiniMax-M3.1-Flash", label: "minimax-cn/MiniMax-M3.1-Flash" },
+  ],
+  workbuddy: [
+    { id: "", label: "默认（跟随执行器/策略）" },
+    { id: "custom-local:Qwen4", label: "custom-local:Qwen4（本地 oMLX）" },
+    { id: "custom-local:Qwen3.8-27B", label: "custom-local:Qwen3.8-27B（本地 oMLX）" },
+    { id: "minimax-m3.1-flash", label: "minimax-m3.1-flash" },
+    { id: "custom-local:MiniMax-M3.1-Flash", label: "custom-local:MiniMax-M3.1-Flash" },
+  ],
+  doubao: [
+    { id: "", label: "默认（跟随执行器/策略）" },
+    { id: "doubao-1.5-pro-256k", label: "Doubao 1.5 Pro 256K" },
+    { id: "doubao-1.5-pro", label: "Doubao 1.5 Pro" },
+    { id: "doubao-1.5-lite-128k", label: "Doubao 1.5 Lite 128K" },
+    { id: "doubao-1.5-lite", label: "Doubao 1.5 Lite" },
+  ],
+};
+
+function isExecutorModel(item: ChatModelCatalogItem): boolean {
+  return item.provider === "local-executor" && (item.model === "opencode" || item.model === "workbuddy" || item.model === "doubao");
+}
+
+function executorBaseModel(model: string): "opencode" | "workbuddy" | "doubao" | null {
+  const base = model.split("::")[0];
+  return base === "opencode" || base === "workbuddy" || base === "doubao" ? base : null;
+}
+
+function executorUnderlyingModel(model: string): string {
+  const idx = model.indexOf("::");
+  return idx >= 0 ? model.slice(idx + 2) : "";
+}
+
 export default function Composer({
   input,
   placeholder,
@@ -773,11 +810,20 @@ export default function Composer({
     ],
     [agents, agentRoleLabels, modelCatalog, t],
   );
+  const selectedExecutorLabel = (() => {
+    if (modelSelection?.mode !== "model" || modelSelection.provider !== "local-executor") return null;
+    const base = executorBaseModel(modelSelection.model);
+    if (!base) return null;
+    const underlying = executorUnderlyingModel(modelSelection.model);
+    const baseItem = modelCatalog.find((item) => item.provider === "local-executor" && item.model === base);
+    const baseName = baseItem?.displayName || (base === "workbuddy" ? "WorkBuddy" : base === "doubao" ? "豆包" : "OpenCode");
+    return underlying ? `${baseName} / ${underlying}` : baseName;
+  })();
   const sessionModelLabel =
     modelSelection?.mode === "auto"
       ? (t("input.models.auto", { defaultValue: "Auto" }) as string)
       : selectedModel?.displayName ||
-        selectedModel?.model || (modelSelection?.mode === "model" ? modelSelection.model : "") ||
+        selectedModel?.model || selectedExecutorLabel || (modelSelection?.mode === "model" ? modelSelection.model : "") ||
         (t("input.models.select", {
           defaultValue: "Select model",
         }) as string);
@@ -1895,15 +1941,17 @@ export default function Composer({
                                             modelScope.model.provider === item.provider &&
                                             modelScope.model.model === item.model,
                                         )
-                                      : item.id === selectedModelId;
+                                      : (item.id === selectedModelId ||
+                                          (isExecutorModel(item) && modelSelection?.mode === "model" && modelSelection.provider === item.provider && executorBaseModel(modelSelection.model) === item.model));
                                     /**
                                      * 成员的专属模型只存 provider/model，没有 reasoning/speed，
                                      * 所以成员作用域里不展开「高级设置」，避免改了却没生效。
                                      */
-                                    const hasAdvanced = !isAgentScope && Boolean(
+                                    const isExecutor = isExecutorModel(item);
+                                    const hasAdvanced = (!isAgentScope && Boolean(
                                       item.capabilities.reasoning ||
                                       item.capabilities.speed,
-                                    );
+                                    )) || (!isAgentScope && isExecutor);
                                     return (
                                       <div
                                         key={item.id}
@@ -1931,6 +1979,22 @@ export default function Composer({
                                                 agentModel,
                                               );
                                             } else {
+                                              if (isExecutor) {
+                                                // 选中执行器并展开二级菜单，供用户选择底层模型。
+                                                const alreadyThisExecutor = modelSelection?.mode === "model"
+                                                  && modelSelection.provider === "local-executor"
+                                                  && executorBaseModel(modelSelection.model) === item.model;
+                                                if (!alreadyThisExecutor) {
+                                                  onModelSelectionChange(
+                                                    buildExplicitSelection(
+                                                      item,
+                                                      preserveParamsForModel(item, modelSelection),
+                                                    ),
+                                                  );
+                                                }
+                                                setAdvancedModelId((current) => current === item.id ? null : item.id);
+                                                return;
+                                              }
                                               onModelSelectionChange(
                                                 isAuto
                                                   ? { mode: "auto" }
@@ -2021,6 +2085,44 @@ export default function Composer({
                               onClick={() => setAdvancedModelId(null)}>
                               <ChevronLeft className="h-3.5 w-3.5" />{t("input.models.backToModels")}
                             </button>}
+                            {isExecutorModel(advancedModel) ? (
+                              <div>
+                                <h2 className="mb-1 text-[12px] font-bold text-[var(--pd-ink,#454650)] dark:text-neutral-100">
+                                  {advancedModel.model === "workbuddy" ? "WorkBuddy 模型" : advancedModel.model === "doubao" ? "豆包模型" : "OpenCode 模型"}
+                                </h2>
+                                <p className="mb-2 text-[11px] leading-relaxed text-[var(--pd-muted,#687080)] dark:text-neutral-400">
+                                  选择该执行器本次使用的模型。
+                                </p>
+                                {(EXECUTOR_UNDERLYING_MODELS[advancedModel.model] || []).map((opt) => {
+                                  const current = modelSelection?.mode === "model" && modelSelection.provider === "local-executor"
+                                    ? modelSelection.model
+                                    : "";
+                                  const currentBase = executorBaseModel(current);
+                                  const currentUnderlying = executorUnderlyingModel(current);
+                                  const selected = currentBase === advancedModel.model && currentUnderlying === opt.id;
+                                  return (
+                                    <button
+                                      key={opt.id || "__default__"}
+                                      type="button"
+                                      aria-pressed={selected}
+                                      className={cn(
+                                        "mb-1 flex w-full items-center justify-between rounded-md px-[7px] py-1.5 text-left text-[11px] hover:bg-[var(--pd-accent-hover,#f5f3ff)] dark:hover:bg-[var(--pd-accent-hover,#2e1065)]",
+                                        selected && "bg-[var(--pd-accent-selected,#eeecff)] font-medium text-[var(--pd-accent-strong,#393393)] dark:bg-[var(--pd-accent-selected,#2e1065)] dark:text-[var(--pd-accent-strong,#ddd6fe)]",
+                                      )}
+                                      onClick={() => {
+                                        const nextModel = opt.id ? `${advancedModel.model}::${opt.id}` : advancedModel.model;
+                                        onModelSelectionChange({ mode: "model", provider: "local-executor", model: nextModel });
+                                        setIsModelMenuOpen(false);
+                                        setAdvancedModelId(null);
+                                      }}
+                                    >
+                                      <span className="min-w-0 truncate">{opt.label}</span>
+                                      {selected && <Check className="ml-2 h-3 w-3 shrink-0" />}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
                             {advancedModel.capabilities.reasoning ? (
                               <div>
                                 <h2 className="mb-1 text-[12px] font-bold text-[var(--pd-ink,#454650)] dark:text-neutral-100">
