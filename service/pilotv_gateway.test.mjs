@@ -418,6 +418,63 @@ test('WebSocket upgrade 按当前设备转发', async () => {
   await new Promise(resolve => wss.close(resolve));
   await fsp.rm(distDir, { recursive: true, force: true });
 });
+test('原生 Gateway 隧道：/gateway-ws 改写为 /ws 并固定转到 nativeGatewayTarget', async () => {
+  // 假原生网关只认 /ws：收到别的路径就回 404，用它反证路径确实被改写。
+  const seen = [];
+  const upstreamSockets = [];
+  const native = http.createServer();
+  native.on('upgrade', (req, socket) => {
+    seen.push(req.url);
+    upstreamSockets.push(socket);
+    if (req.url.split('?')[0] !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+    socket.write('hello-from-native');
+  });
+  await new Promise(resolve => native.listen(0, '127.0.0.1', resolve));
+  const nativeOrigin = `http://127.0.0.1:${native.address().port}`;
+
+  const distDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'pilotv-native-ws-'));
+  await fsp.writeFile(path.join(distDir, 'index.html'), '<html><head></head></html>');
+  // 故意让默认后端指向一个会被拒绝的地址：原生隧道必须无视设备选择、钉死 nativeGatewayTarget。
+  const gateway = createGateway({
+    distDir, devices: [], defaultBackend: 'http://127.0.0.1:9',
+    nativeGatewayTarget: nativeOrigin, artifactsPerDevice: true,
+  });
+  const gatewaySockets = [];
+  gateway.on('connection', socket => gatewaySockets.push(socket));
+  await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+
+  const payload = await new Promise((resolve, reject) => {
+    const socket = net.connect(gateway.address().port, '127.0.0.1', () => {
+      socket.write('GET /gateway-ws?token=abc HTTP/1.1\r\nHost: 127.0.0.1:' + gateway.address().port + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n\r\n');
+    });
+    let data = '';
+    socket.on('data', chunk => { data += chunk; if (data.includes('hello-from-native')) { socket.destroy(); resolve(data); } });
+    socket.on('error', reject);
+    setTimeout(() => { socket.destroy(); reject(new Error('timeout')); }, 4000).unref();
+  });
+
+  assert.match(payload, /101 Switching Protocols/);
+  assert.match(payload, /hello-from-native/);
+  assert.deepEqual(seen, ['/ws?token=abc'], '上游收到的必须是改写后的 /ws，query 保留');
+
+  for (const socket of gatewaySockets) socket.destroy();
+  for (const socket of upstreamSockets) socket.destroy();
+  await new Promise(resolve => gateway.close(resolve));
+  await new Promise(resolve => native.close(resolve));
+  await fsp.rm(distDir, { recursive: true, force: true });
+});
+
+test('loadConfigFromEnv 的原生网关目标：默认 18789 / 可禁用 / 可改端口', () => {
+  assert.equal(loadConfigFromEnv({}).nativeGatewayTarget, 'http://127.0.0.1:18789');
+  assert.equal(loadConfigFromEnv({ PILOTV_NATIVE_GATEWAY: '' }).nativeGatewayTarget, null);
+  assert.equal(loadConfigFromEnv({ PILOTV_GATEWAY_PORT: '19999' }).nativeGatewayTarget, 'http://127.0.0.1:19999');
+  assert.equal(loadConfigFromEnv({ PILOTV_NATIVE_GATEWAY: 'http://10.0.0.5:18888' }).nativeGatewayTarget, 'http://10.0.0.5:18888');
+});
+
 // 双上游夹具只使用合成清单；所有 TCP 连接（包括升级后的连接）都在 finally 回收。
 async function withUpgradeGateway(run) {
   const servers = [];

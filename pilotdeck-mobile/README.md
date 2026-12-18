@@ -24,7 +24,12 @@ npm run build
 通过侧栏添加名称、REST 地址、WS 地址、MCP 地址、令牌、备注。JSON 导入支持单对象或数组，字段为 name/rest/ws/mcp/notes，所有条目验证通过才保存，不导入令牌。默认令牌只在页面内存；主动勾选记住会明文保存在本机 localStorage，不推荐共享设备使用。
 
 原生 Gateway 1.1 WS 与官方 UI REST 是不同服务和鉴权：
-- 原生 WS 使用 hello 协议及 gateway token，不可填官方 UI 的聊天 WS 地址。
+- 原生 WS 使用 hello 协议及 gateway token（`~/.pilotdeck/server-token`），不可填官方 UI 的聊天 WS 地址。
+- **手机/远程连原生 WS**：原生 Gateway 只绑回环 `127.0.0.1:18789`，手机够不着；
+  前端网关（5186）为此开了专用隧道 `/gateway-ws`，把连接转给本机 18789（并把路径改写成 `/ws`）。
+  所以手机上 WS 地址填 `wss://<宿主机>:5186/gateway-ws`，令牌填 `server-token` 的内容。
+  若误填 `/ws`（浏览器聊天协议），它会忽略 `hello` 帧，表现为「已连接但没有会话」。
+  可用 `PILOTV_NATIVE_GATEWAY` 改目标、设为空串关闭这条隧道（默认 `http://127.0.0.1:18789`）。
 - 在原生模块切换“官方 UI REST”后，填 UI server 的地址和独立 UI JWT；如安装还要求 x-api-key，独立填写。这些凭证仅面板内存保存，切换面板需重新填写。
 - MCP 标签使用官方 TypeScript SDK 的 Streamable HTTP 连接，可填中继 /mcp/:instanceId 地址或允许跨域的真实端点。当前共用实例 token 输入，请确保目标端点使用匹配凭证；不匹配时不要复用密钥。
 - HTTPS 页面应使用 WSS；跨域请求受 CORS 限制，推荐同源代理。不得混用三种服务的接口或令牌。

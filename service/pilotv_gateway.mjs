@@ -174,6 +174,8 @@ export function classifyPath(pathname) {
   if (pathname === '/api' || pathname.startsWith('/api/')) return 'backend';
   if (pathname === '/memory-dashboard' || pathname.startsWith('/memory-dashboard/')) return 'backend';
   if (pathname === '/ws' || pathname === '/shell') return 'socket';
+  // 原生 Gateway RPC 专用隧道（手机 PWA 的 hello/list_projects 走这里）。
+  if (pathname === NATIVE_GATEWAY_WS_PATH) return 'native-gateway';
   return 'static';
 }
 
@@ -399,6 +401,21 @@ const WS_TUNNEL_IDLE_MS = 150_000;
 const WS_TUNNEL_CONNECT_TIMEOUT_MS = 30_000;
 
 /**
+ * 原生 Gateway RPC 的对外 WS 路径。
+ *
+ * 背景：原生 Gateway（GatewayServer，默认 18789）出于安全考虑只能绑回环，
+ * 手机 PWA 的 hello/list_projects 又必须走它——/ws 的浏览器聊天协议听不懂
+ * hello 帧，表现就是「已连接但没有会话」。手机唯一可达的入口是本网关，
+ * 于是给原生 RPC 单开一条 WS 隧道：/gateway-ws → 127.0.0.1:18789/ws。
+ *
+ * 为什么单开路径而不是复用 /ws：/ws 已经约定为「按设备转发的浏览器聊天
+ * WS」，混进原生协议会破坏设备切换语义；单开路径职责清晰，也便于鉴权。
+ * token 仍由客户端在 hello 帧里带（server-token），网关这里不碰凭据。
+ */
+const NATIVE_GATEWAY_WS_PATH = '/gateway-ws';
+const NATIVE_GATEWAY_INTERNAL_PATH = '/ws';
+
+/**
  * /shell 隧道不设空闲上限。
  *
  * 终端通道是另一套协议：它的客户端（useShellConnection）压根没有心跳，
@@ -516,7 +533,7 @@ function forward(request, response, targetOrigin, pathname, token, stripCallerAu
   request.pipe(upstream);
 }
 
-function pipeSocket(request, socket, head, targetOrigin, idleMs = WS_TUNNEL_IDLE_MS) {
+function pipeSocket(request, socket, head, targetOrigin, idleMs = WS_TUNNEL_IDLE_MS, pathOverride = null) {
   let target;
   try { target = new URL(targetOrigin); } catch { socket.destroy(); return; }
   const upstream = net.connect(Number(target.port || (target.protocol === 'https:' ? 443 : 80)), target.hostname);
@@ -528,7 +545,17 @@ function pipeSocket(request, socket, head, targetOrigin, idleMs = WS_TUNNEL_IDLE
   const connectTimer = setTimeout(drop, WS_TUNNEL_CONNECT_TIMEOUT_MS);
   upstream.on('connect', () => {
     clearTimeout(connectTimer);
-    const headers = [`GET ${request.url} HTTP/1.1`];
+    // 原生网关把外部路径 /gateway-ws 改写回内部的 /ws（GatewayServer 只认 /ws）。
+    // 只在路径上做替换，query（含 token/d）原样保留——鉴权参数在 hello 帧里，
+    // 但保留 query 对将来按 query 路由的实现是兼容的。
+    let requestTarget = request.url;
+    if (pathOverride) {
+      try {
+        const u = new URL(request.url, 'http://pilotv.local');
+        requestTarget = pathOverride + u.search;
+      } catch { requestTarget = pathOverride; }
+    }
+    const headers = [`GET ${requestTarget} HTTP/1.1`];
     for (let index = 0; index < request.rawHeaders.length; index += 2) {
       const name = request.rawHeaders[index];
       if (name.toLowerCase() === 'host') continue;
@@ -853,6 +880,20 @@ export function createGateway(config) {
   server.on('upgrade', (request, socket, head) => {
     const pathname = new URL(request.url, 'http://pilotv.local').pathname;
     const route = classifyPath(pathname);
+    // 原生 Gateway RPC 专用隧道：/gateway-ws 固定转到本机 18789，不走设备选择，
+    // 并把首行路径改写为 /ws（GatewayServer 只认 /ws）。手机 PWA 的 hello/
+    // list_projects 走这里——18789 只绑回环，手机够不着，而 /ws 的浏览器聊天
+    // 协议听不懂 hello 帧，表现就是「已连接但没有会话」。
+    if (route === 'native-gateway') {
+      if (!isSameOrigin(request, config)) {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      const target = config.nativeGatewayTarget;
+      if (!target) { socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n'); return; }
+      pipeSocket(request, socket, head, target, WS_TUNNEL_IDLE_MS, NATIVE_GATEWAY_INTERNAL_PATH);
+      return;
+    }
     // 只放行真正的长连接路径。以前这里不看路径直接隧道，等于任何一条
     // WebSocket 请求（包括 /api/... 之类本该走普通 HTTP 的路径）都能被原样
     // 接到上游去，绕开了下面的路由判断和鉴权。
@@ -925,6 +966,11 @@ export function loadConfigFromEnv(env = process.env) {
     // 必须显式 PILOTV_ALLOW_DEVICE_WRITES=1 打开，且还得能过会话 Cookie 校验。
     allowRegistryWrites: env.PILOTV_ALLOW_DEVICE_WRITES === '1',
     defaultBackend,
+    // 原生 Gateway RPC 的隧道目标。默认本机 18789；设为空串可关闭这条隧道。
+    // 设为 ws(s):// 也能工作（pipeSocket 只取 host/port），但约定写 http(s)。
+    nativeGatewayTarget: env.PILOTV_NATIVE_GATEWAY === ''
+      ? null
+      : (normalizeOrigin(env.PILOTV_NATIVE_GATEWAY || `http://127.0.0.1:${env.PILOTV_GATEWAY_PORT || 18789}`) || `http://127.0.0.1:${env.PILOTV_GATEWAY_PORT || 18789}`),
     artifactsTarget: normalizeOrigin(env.ARTIFACTS_TARGET || env.PILOTV_ARTIFACTS_TARGET || 'http://127.0.0.1:8799') || 'http://127.0.0.1:8799',
     roomTarget: normalizeOrigin(env.PILOTV_ROOM_TARGET || 'http://127.0.0.1:8799') || 'http://127.0.0.1:8799',
     artifactsPerDevice: env.PILOTV_ARTIFACTS_PER_DEVICE !== '0',
