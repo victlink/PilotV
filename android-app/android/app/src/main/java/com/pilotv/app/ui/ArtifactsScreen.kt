@@ -1,6 +1,7 @@
 package com.pilotv.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,9 +15,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -32,36 +35,87 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.pilotv.app.data.ArtifactFilter
 import com.pilotv.app.data.PilotVRepository
 
 /**
- * 成果台。手机上不做标注（那件事需要精确落点），只做「看得见、审得了」：
- * 缩略图 + 状态 + 版本时间。要标注请回桌面端 —— 与其做半套，不如说清楚边界。
+ * 成果台。手机上不做标注（那件事需要精确落点），但筛选要与 Web 端同源：
+ * kind/status/agent 全部由 /api/artifacts 的服务端参数完成，不在手机上二次过滤。
  */
 @Composable
 fun ArtifactsScreen(repo: PilotVRepository) {
-    val artifacts by repo.artifacts.collectAsStateWithLifecycle()
+    val page by repo.artifactPage.collectAsStateWithLifecycle()
+    val filter by repo.artifactFilter.collectAsStateWithLifecycle()
+
+    fun update(next: ArtifactFilter) = repo.setArtifactFilter(next)
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 14.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("成果", style = MaterialTheme.typography.headlineSmall)
-                    Text("${artifacts.size} 件", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(Modifier.padding(start = 20.dp, end = 8.dp, top = 14.dp, bottom = 6.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("成果", style = MaterialTheme.typography.headlineSmall)
+                        Text(
+                            "${page.items.size} / ${page.total} 件",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(onClick = { repo.refreshArtifacts() }) {
+                        Icon(Icons.Filled.Refresh, "刷新", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
-                IconButton(onClick = { repo.refreshArtifacts() }) {
-                    Icon(Icons.Filled.Refresh, "刷新", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                    FilterChip(
+                        selected = filter.kind.isBlank(),
+                        onClick = { update(filter.copy(kind = "")) },
+                        label = { Text("全部类型") },
+                    )
+                    page.byKind.keys.sorted().forEach { kind ->
+                        FilterChip(
+                            selected = filter.kind == kind,
+                            onClick = { update(filter.copy(kind = if (filter.kind == kind) "" else kind)) },
+                            label = { Text("$kind ${page.byKind[kind] ?: 0}") },
+                        )
+                    }
+                }
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                    FilterChip(
+                        selected = filter.status.isBlank(),
+                        onClick = { update(filter.copy(status = "")) },
+                        label = { Text("全部状态") },
+                    )
+                    page.byStatus.keys.sorted().forEach { status ->
+                        FilterChip(
+                            selected = filter.status == status,
+                            onClick = { update(filter.copy(status = if (filter.status == status) "" else status)) },
+                            label = { Text("$status ${page.byStatus[status] ?: 0}") },
+                        )
+                    }
+                }
+                if (page.agents.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                        FilterChip(
+                            selected = filter.agent.isBlank(),
+                            onClick = { update(filter.copy(agent = "")) },
+                            label = { Text("全部 agent") },
+                        )
+                        page.agents.forEach { (agent, count) ->
+                            FilterChip(
+                                selected = filter.agent == agent,
+                                onClick = { update(filter.copy(agent = if (filter.agent == agent) "" else agent)) },
+                                label = { Text("$agent $count") },
+                            )
+                        }
+                    }
                 }
             }
         },
     ) { padding ->
-        if (artifacts.isEmpty()) {
+        if (page.items.isEmpty()) {
             Column(Modifier.fillMaxSize().padding(padding)) {
-                EmptyState("还没有成果", "agent 发布后会出现在这里；桌面端的标注流程保持不变")
+                EmptyState("没有符合条件的成果", "换一个筛选条件，或回桌面端发布成果")
             }
             return@Scaffold
         }
@@ -72,7 +126,7 @@ fun ArtifactsScreen(repo: PilotVRepository) {
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(artifacts, key = { it.id }) { item ->
+            items(page.items, key = { it.id }) { item ->
                 Surface(
                     shape = RoundedCornerShape(13.dp),
                     color = MaterialTheme.colorScheme.surface,
@@ -86,16 +140,12 @@ fun ArtifactsScreen(repo: PilotVRepository) {
                                 .background(MaterialTheme.colorScheme.surfaceVariant),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (item.previewUrl != null) {
-                                AsyncImage(
-                                    model = item.previewUrl,
-                                    contentDescription = item.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            } else {
-                                Text(item.kind, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
+                            AsyncImage(
+                                model = item.previewUrl,
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
                             Surface(
                                 color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f),
                                 shape = RoundedCornerShape(6.dp),

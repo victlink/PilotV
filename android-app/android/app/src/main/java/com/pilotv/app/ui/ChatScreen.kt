@@ -23,7 +23,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -48,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pilotv.app.data.ChatItem
+import com.pilotv.app.data.ModelChoice
 import com.pilotv.app.data.PilotVRepository
 
 @Composable
@@ -61,9 +64,17 @@ fun ChatScreen(
     val session by repo.current.collectAsStateWithLifecycle()
     val messages by repo.messages.collectAsStateWithLifecycle()
     val approvals by repo.approvals.collectAsStateWithLifecycle()
+    val models by repo.models.collectAsStateWithLifecycle()
+    val choice by repo.modelChoice.collectAsStateWithLifecycle()
+    var modelPickerOpen by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
     val relevant = approvals.filter { session == null || it.sessionId == session?.id }
+    val modelLabel = if (choice.mode == "auto") {
+        "自动选择"
+    } else {
+        models.firstOrNull { it.id == choice.id }?.displayName ?: choice.id
+    }
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
@@ -95,6 +106,15 @@ fun ChatScreen(
                         session?.let {
                             Text(it.projectName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                    }
+                    TextButton(onClick = { modelPickerOpen = true }) {
+                        Text(
+                            modelLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(Icons.Filled.ArrowDropDown, "选择模型", modifier = Modifier.size(16.dp))
                     }
                     if (messages.any { it is ChatItem.Assistant && it.streaming }) {
                         IconButton(onClick = { repo.stopTurn() }) { Icon(Icons.Filled.Stop, "停止", tint = PilotOrange) }
@@ -160,6 +180,36 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    if (modelPickerOpen) {
+        AlertDialog(
+            onDismissRequest = { modelPickerOpen = false },
+            title = { Text("选择模型") },
+            text = {
+                LazyColumn {
+                    item {
+                        TextButton(
+                            onClick = {
+                                repo.selectModel(ModelChoice("auto"))
+                                modelPickerOpen = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("自动选择（由服务端路由）") }
+                    }
+                    items(models.filter { it.available }, key = { it.id }) { model ->
+                        TextButton(
+                            onClick = {
+                                repo.selectModel(ModelChoice("model", model.provider, model.model))
+                                modelPickerOpen = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(model.displayName) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { modelPickerOpen = false }) { Text("关闭") } },
+        )
     }
 }
 

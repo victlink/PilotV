@@ -1,8 +1,13 @@
 package com.pilotv.app.data
 
+import com.pilotv.app.data.FieldReader.bool
+import com.pilotv.app.data.FieldReader.int
+import com.pilotv.app.data.FieldReader.str
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -209,3 +214,116 @@ object FieldReader {
 
     fun JsonObject.obj(key: String): JsonObject? = runCatching { this[key]!!.jsonObject }.getOrNull()
 }
+
+/** 聊天模型目录（/api/models?includeAuto=true 的一条）。 */
+data class ModelOption(
+    val id: String,
+    val provider: String,
+    val model: String,
+    val displayName: String,
+    val available: Boolean = true,
+)
+
+/** 与 Web 端 ChatModelSelection 对齐：auto 或 model+provider+model。 */
+data class ModelChoice(
+    val mode: String = "auto",
+    val provider: String = "",
+    val model: String = "",
+    val reasoning: Double? = null,
+    val speed: Double? = null,
+) {
+    val id: String get() = if (mode == "auto") "router/auto" else "$provider/$model"
+
+    fun asJson(): JsonObject = buildJsonObject {
+        put("mode", mode)
+        if (mode == "model") {
+            put("provider", provider)
+            put("model", model)
+            reasoning?.let { put("reasoning", it) }
+            speed?.let { put("speed", it) }
+        }
+    }
+
+    companion object {
+        fun parse(raw: JsonObject?): ModelChoice? {
+            if (raw == null) return null
+            val mode = raw.str("mode") ?: return null
+            return if (mode == "auto") ModelChoice("auto") else ModelChoice(
+                mode = mode,
+                provider = raw.str("provider").orEmpty(),
+                model = raw.str("model").orEmpty(),
+                reasoning = raw["reasoning"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull(),
+                speed = raw["speed"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull(),
+            )
+        }
+    }
+}
+
+data class ArtifactFilter(
+    val kind: String = "",
+    val status: String = "",
+    val agent: String = "",
+    val session: String = "",
+)
+
+data class ArtifactPage(
+    val items: List<ArtifactItem> = emptyList(),
+    val total: Int = 0,
+    val byKind: Map<String, Int> = emptyMap(),
+    val byStatus: Map<String, Int> = emptyMap(),
+    val agents: List<Pair<String, Int>> = emptyList(),
+)
+
+data class RoomSummary(
+    val id: String,
+    val name: String,
+    val respondPolicy: String = "mentions",
+    val voiceEnabled: Boolean = true,
+    val hostMicOn: Boolean = true,
+    val speakState: String = "",
+    val speakCursor: Int = 0,
+)
+
+data class RoomMember(
+    val memberId: String,
+    val displayName: String,
+    val inputMode: String = "model",
+    val isHost: Boolean = false,
+    val muted: Boolean = false,
+    val ttsEngine: String = "",
+    val ttsVoice: String = "",
+    val model: String = "",
+)
+
+data class RoomMessage(
+    val seq: Long,
+    val author: String,
+    val role: String,
+    val source: String,
+    val text: String,
+    val audioPath: String?,
+    val at: Long,
+)
+
+data class RoomDetail(
+    val room: RoomSummary,
+    val members: List<RoomMember>,
+    val messages: List<RoomMessage>,
+)
+
+data class RoomEvent(val name: String, val data: JsonObject)
+
+data class VoiceEngineOption(
+    val id: String,
+    val name: String,
+    val available: Boolean = true,
+)
+
+data class SettingsSection(
+    val key: String,
+    val title: String,
+    val path: String,
+    val description: String = "",
+    val writable: Boolean = false,
+    val method: String = "PUT",
+)

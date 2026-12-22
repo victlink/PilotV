@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Settings
@@ -53,6 +54,7 @@ import com.pilotv.app.ui.ChatScreen
 import com.pilotv.app.ui.HomeScreen
 import com.pilotv.app.ui.PairScreen
 import com.pilotv.app.ui.PilotVTheme
+import com.pilotv.app.ui.RoomsScreen
 import com.pilotv.app.ui.SettingsScreen
 
 class MainActivity : ComponentActivity() {
@@ -112,6 +114,7 @@ class MainActivity : ComponentActivity() {
 private enum class Route(val label: String, val icon: ImageVector) {
     Home("会话", Icons.Outlined.Home),
     Approvals("授权", Icons.Outlined.CheckCircle),
+    Rooms("房间", Icons.Outlined.Forum),
     Artifacts("成果", Icons.Outlined.Image),
     Settings("设置", Icons.Outlined.Settings),
 }
@@ -133,6 +136,7 @@ private fun PilotVHost(
         mutableStateOf(
             when (initialRoute) {
                 "approvals" -> Route.Approvals
+                "rooms" -> Route.Rooms
                 "artifacts" -> Route.Artifacts
                 "settings" -> Route.Settings
                 else -> Route.Home
@@ -211,6 +215,7 @@ private fun PilotVHost(
                     }
 
                     Route.Approvals -> ApprovalsScreen(repo)
+                    Route.Rooms -> RoomsScreen(repo, wide)
                     Route.Artifacts -> ArtifactsScreen(repo)
                     Route.Settings -> SettingsScreen(repo, onAddHost = { pairing = true })
                 }

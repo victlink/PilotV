@@ -1,6 +1,8 @@
 package com.pilotv.app.data
 
 import android.content.Context
+import android.media.MediaPlayer
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,6 +18,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** 发到通知栏的东西。谁发通知不在这里决定（见 service/Notifier）。 */
 sealed interface Alert {
@@ -36,6 +42,8 @@ sealed interface Alert {
  */
 class PilotVRepository(context: Context) {
     private val hostStore = HostStore(context)
+    private val prefs = context.getSharedPreferences("pilotv-ui", Context.MODE_PRIVATE)
+    private val voiceDir = File(context.cacheDir, "voice").apply { mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** 串行化所有「写 DataStore → 依赖 book.value 的后续动作」的路径。 */
@@ -85,6 +93,46 @@ class PilotVRepository(context: Context) {
 
     private val _artifacts = MutableStateFlow<List<ArtifactItem>>(emptyList())
     val artifacts = _artifacts.asStateFlow()
+
+    private val _artifactPage = MutableStateFlow(ArtifactPage())
+    val artifactPage = _artifactPage.asStateFlow()
+
+    private val _artifactFilter = MutableStateFlow(ArtifactFilter())
+    val artifactFilter = _artifactFilter.asStateFlow()
+
+    private val _models = MutableStateFlow<List<ModelOption>>(emptyList())
+    val models = _models.asStateFlow()
+
+    /** 本地记住的选择；与 Web 端 composer-model-last-sent 等价。 */
+    private val _modelChoice = MutableStateFlow(loadModelChoice())
+    val modelChoice = _modelChoice.asStateFlow()
+
+    private val _rooms = MutableStateFlow<List<RoomSummary>>(emptyList())
+    val rooms = _rooms.asStateFlow()
+
+    private val _room = MutableStateFlow<RoomSummary?>(null)
+    val room = _room.asStateFlow()
+
+    private val _roomMessages = MutableStateFlow<List<RoomMessage>>(emptyList())
+    val roomMessages = _roomMessages.asStateFlow()
+
+    private val _roomMembers = MutableStateFlow<List<RoomMember>>(emptyList())
+    val roomMembers = _roomMembers.asStateFlow()
+
+    private val _voiceEngines = MutableStateFlow<List<VoiceEngineOption>>(emptyList())
+    val voiceEngines = _voiceEngines.asStateFlow()
+
+    @Volatile private var roomCancel: (() -> Unit)? = null
+    @Volatile private var voiceBaseline = 0L
+    @Volatile private var roomId: String? = null
+    private val voicePlayer = VoicePlayer()
+    private val playedSeq = HashSet<Long>()
+
+    private val _ttsEnabled = MutableStateFlow(prefs.getBoolean("room-tts", true))
+    val ttsEnabled = _ttsEnabled.asStateFlow()
+
+    private val _asrEngine = MutableStateFlow(prefs.getString("room-asr", "") ?: "")
+    val asrEngine = _asrEngine.asStateFlow()
 
     private val _link = MutableStateFlow(LinkStatus())
     val link = _link.asStateFlow()
@@ -261,6 +309,7 @@ class PilotVRepository(context: Context) {
         }
         _approvals.value = api.approvals()
         _artifacts.value = runCatching { api.artifacts() }.getOrDefault(emptyList())
+        loadModels()
         api.refreshedToken?.let(::persistToken)
     }
 
@@ -293,7 +342,10 @@ class PilotVRepository(context: Context) {
         val api = client ?: return
         val optimistic = ChatItem.User("local-${System.currentTimeMillis()}", System.currentTimeMillis(), trimmed)
         _messages.value = _messages.value + optimistic
-        val delivered = api.sendChat(sock, trimmed, session.projectPath, session.id)
+        val delivered = api.sendChat(
+            sock, trimmed, session.projectPath, session.id,
+            selection = _modelChoice.value.asJson(),
+        )
         if (!delivered) {
             _messages.value = _messages.value + ChatItem.Notice(
                 "local-err-${System.currentTimeMillis()}", System.currentTimeMillis(), "发送失败：实时通道已断开", error = true,
@@ -305,7 +357,7 @@ class PilotVRepository(context: Context) {
         val sock = socket?.webSocket ?: return
         val api = client ?: return
         _messages.value = listOf(ChatItem.User("local-${System.currentTimeMillis()}", System.currentTimeMillis(), text))
-        api.sendChat(sock, text, projectPath, null)
+        api.sendChat(sock, text, projectPath, null, selection = _modelChoice.value.asJson())
     }
 
     fun stopTurn() {
@@ -348,7 +400,52 @@ class PilotVRepository(context: Context) {
 
     fun refreshArtifacts() {
         scope.launch {
-            runCatching { _artifacts.value = client?.artifacts() ?: emptyList() }.onFailure(::report)
+            runCatching {
+                val page = client?.artifactPage(_artifactFilter.value) ?: ArtifactPage()
+                _artifactPage.value = page
+                _artifacts.value = page.items
+            }.onFailure(::report)
+        }
+    }
+
+    fun setArtifactFilter(filter: ArtifactFilter) {
+        _artifactFilter.value = filter
+        refreshArtifacts()
+    }
+
+    private fun loadModelChoice(): ModelChoice {
+        val mode = prefs.getString("model-mode", "auto") ?: "auto"
+        if (mode == "auto") return ModelChoice("auto")
+        val provider = prefs.getString("model-provider", "") ?: ""
+        val model = prefs.getString("model-name", "") ?: ""
+        return if (provider.isBlank() || model.isBlank()) ModelChoice("auto") else ModelChoice("model", provider, model)
+    }
+
+    fun loadModels() {
+        scope.launch {
+            runCatching {
+                val (items, default) = client?.models() ?: return@runCatching
+                _models.value = items
+                if (prefs.getString("model-mode", null) == null && default != null) selectModel(default, persist = true)
+            }.onFailure(::report)
+        }
+    }
+
+    fun selectModel(choice: ModelChoice, persist: Boolean = true) {
+        _modelChoice.value = choice
+        if (persist) {
+            prefs.edit()
+                .putString("model-mode", choice.mode)
+                .putString("model-provider", choice.provider)
+                .putString("model-name", choice.model)
+                .apply()
+        }
+        val session = _current.value
+        if (session != null) {
+            scope.launch {
+                runCatching { client?.setSessionModel(session.projectPath, session.id, choice) }
+                    .onFailure { _notice.tryEmit("模型已切换，但保存到会话失败：${it.message}") }
+            }
         }
     }
 
@@ -356,6 +453,7 @@ class PilotVRepository(context: Context) {
         scope.launch {
             endpointIndex = 0
             switchingEndpoint = false
+            closeRoom()
             socket?.close()
             socket = null
             client = null
@@ -417,6 +515,243 @@ class PilotVRepository(context: Context) {
                 if (hasUpdate) "有可用更新，可在桌面端「设置 → 更新」里应用" else "已是最新（$current）"
             }.getOrElse { "查询失败：${it.message}" }
             onResult(text)
+        }
+    }
+
+    // ---------------------------------------------------------------- 语音房间
+
+    fun loadRooms() {
+        scope.launch {
+            runCatching { _rooms.value = client?.rooms().orEmpty() }.onFailure(::report)
+        }
+    }
+
+    fun openRoom(id: String) {
+        closeRoom()
+        roomId = id
+        scope.launch {
+            runCatching {
+                val api = client ?: return@runCatching
+                val detail = api.room(id)
+                _room.value = detail.room
+                _roomMessages.value = detail.messages
+                _roomMembers.value = detail.members
+                voiceBaseline = detail.messages.maxOfOrNull { it.seq } ?: 0L
+                playedSeq.clear()
+                runCatching { _voiceEngines.value = api.voiceEngines().first }.onFailure(::report)
+                startRoomStream(id)
+            }.onFailure(::report)
+        }
+    }
+
+    private fun startRoomStream(id: String) {
+        roomCancel?.invoke()
+        roomCancel = client?.openRoomEvents(
+            id,
+            { event ->
+                when (event.name) {
+                    "room.message" -> {
+                        val msg = client?.parseRoomMessage(
+                            runCatching { event.data["message"]!!.jsonObject }.getOrNull())
+                        if (msg != null && _ttsEnabled.value && msg.seq > voiceBaseline
+                            && msg.audioPath != null && playedSeq.add(msg.seq)) {
+                            playVoice(msg.audioPath!!)
+                        }
+                        refreshRoom()
+                    }
+                    "room.speak", "room.delivery", "room.messages_cleared" -> refreshRoom()
+                }
+            },
+            { error -> _notice.tryEmit("房间实时连接中断：${error.message ?: "未知错误"}") },
+        )
+    }
+
+    private fun refreshRoom() {
+        val id = roomId ?: return
+        scope.launch {
+            runCatching {
+                val detail = client?.room(id) ?: return@runCatching
+                _room.value = detail.room
+                _roomMessages.value = detail.messages
+                _roomMembers.value = detail.members
+            }.onFailure(::report)
+        }
+    }
+
+    fun closeRoom() {
+        roomCancel?.invoke()
+        roomCancel = null
+        roomId = null
+        _room.value = null
+        _roomMessages.value = emptyList()
+        _roomMembers.value = emptyList()
+        voicePlayer.stop()
+    }
+
+    fun postRoomText(text: String, author: String) {
+        val id = roomId ?: return
+        scope.launch {
+            runCatching {
+                client?.postRoomMessage(id, text.trim(), author, java.util.UUID.randomUUID().toString())
+                refreshRoom()
+            }.onFailure(::report)
+        }
+    }
+
+    fun addRoomMember(name: String, inputMode: String, model: String, ttsEngine: String, ttsVoice: String) {
+        val id = roomId ?: return
+        scope.launch {
+            runCatching {
+                val payload = buildJsonObject {
+                    put("display_name", name)
+                    put("input_mode", inputMode)
+                    if (model.isNotBlank()) put("model", model)
+                    if (ttsEngine.isNotBlank()) put("tts_engine", ttsEngine)
+                    if (ttsVoice.isNotBlank()) put("tts_voice", ttsVoice)
+                }
+                client?.addRoomMember(id, payload)
+                refreshRoom()
+            }.onFailure(::report)
+        }
+    }
+
+    fun updateRoomMember(memberId: String, payload: JsonObject) {
+        val id = roomId ?: return
+        scope.launch {
+            runCatching { client?.updateRoomMember(id, memberId, payload) }.onFailure(::report)
+            refreshRoom()
+        }
+    }
+
+    fun deleteRoomMember(memberId: String) {
+        val id = roomId ?: return
+        scope.launch {
+            runCatching { client?.deleteRoomMember(id, memberId) }.onFailure(::report)
+            refreshRoom()
+        }
+    }
+
+    fun playRoomAudio(path: String) = playVoice(path)
+
+    fun roomSpeak(action: String) {
+        val id = roomId ?: return
+        scope.launch {
+            runCatching { client?.roomSpeak(id, action) }.onFailure(::report)
+            refreshRoom()
+        }
+    }
+
+    fun clearRoom() {
+        val id = roomId ?: return
+        scope.launch {
+            runCatching {
+                client?.clearRoomMessages(id)
+                _roomMessages.value = emptyList()
+                voiceBaseline = 0L
+                playedSeq.clear()
+                voicePlayer.stop()
+            }.onFailure(::report)
+        }
+    }
+
+    fun setTtsEnabled(enabled: Boolean) {
+        _ttsEnabled.value = enabled
+        prefs.edit().putBoolean("room-tts", enabled).apply()
+        if (!enabled) voicePlayer.stop()
+    }
+
+    fun setAsrEngine(engine: String) {
+        _asrEngine.value = engine
+        prefs.edit().putString("room-asr", engine).apply()
+    }
+
+    fun transcribeVoice(file: File, onResult: (String) -> Unit) {
+        scope.launch {
+            runCatching { client?.voiceTranscribe(file, _asrEngine.value).orEmpty() }
+                .onSuccess { if (it.isNotBlank()) onResult(it) }
+                .onFailure(::report)
+        }
+    }
+
+    private fun playVoice(path: String) {
+        val api = client ?: return
+        scope.launch {
+            runCatching {
+                val file = File(voiceDir, "speak-${System.currentTimeMillis()}.wav")
+                api.downloadAudio(path, file)
+                voicePlayer.enqueue(file)
+            }.onFailure(::report)
+        }
+    }
+
+    /** 点成员头像「试听」：用该成员的音色把一句短问候合成出来。 */
+    fun previewMemberVoice(member: RoomMember) {
+        val id = roomId ?: return
+        scope.launch {
+            runCatching {
+                val url = client?.voiceSynthesize("你好，我是${member.displayName}", id, member.memberId) ?: return@runCatching
+                playVoice(url)
+            }.onFailure(::report)
+        }
+    }
+
+    // ---------------------------------------------------------------- 设置
+
+    suspend fun loadSettingsJson(path: String): String =
+        (client?.getJson(path) ?: throw ApiException("还未连接宿主")).toString()
+
+    suspend fun saveSettingsJson(path: String, raw: String, method: String) {
+        val api = client ?: throw ApiException("还未连接宿主")
+        val parsed = PilotJson.parseToJsonElement(raw).jsonObject
+        // GET 会给结果包一层 success/permissions；PUT 要的是裸设置对象。
+        val body = when {
+            path.endsWith("/permissions") -> runCatching { parsed["permissions"]!!.jsonObject }.getOrDefault(parsed)
+            path.endsWith("/notification-preferences") -> runCatching { parsed["preferences"]!!.jsonObject }.getOrDefault(parsed)
+            else -> parsed
+        }
+        if (method == "POST") api.postJson(path, body) else api.putJson(path, body)
+    }
+
+    suspend fun deleteSetting(path: String) = client?.deleteJson(path) ?: Unit
+
+    private inner class VoicePlayer {
+        private var player: MediaPlayer? = null
+        private val queue = ArrayDeque<File>()
+        @Volatile private var playing = false
+
+        fun enqueue(file: File) {
+            queue.addLast(file)
+            if (!playing) next()
+        }
+
+        private fun next() {
+            val file = queue.removeFirstOrNull()
+            if (file == null) {
+                playing = false
+                return
+            }
+            playing = true
+            runCatching {
+                player?.release()
+                player = MediaPlayer().apply {
+                    setDataSource(file.path)
+                    prepare()
+                    setOnCompletionListener { next() }
+                    setOnErrorListener { _, _, _ -> next(); true }
+                    start()
+                }
+            }.onFailure {
+                playing = false
+                next()
+            }
+        }
+
+        fun stop() {
+            queue.clear()
+            playing = false
+            runCatching { player?.stop() }
+            player?.release()
+            player = null
         }
     }
 

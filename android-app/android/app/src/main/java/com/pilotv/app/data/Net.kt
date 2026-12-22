@@ -9,10 +9,16 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
+import okhttp3.RequestBody.Companion.asRequestBody
+import java.io.File
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -265,11 +271,325 @@ class PilotVClient(
 
     suspend fun updateInfo(): JsonObject = withContext(Dispatchers.IO) { execute(request("/api/update/info")) }
 
+    /** 模型目录：Web 端 Composer 的同一个来源；defaultSelection 是服务器默认项。 */
+    suspend fun models(): Pair<List<ModelOption>, ModelChoice?> = withContext(Dispatchers.IO) {
+        val payload = execute(request("/api/models?includeAuto=true"))
+        val items = payload["items"]?.let { runCatching { it.jsonArray }.getOrNull() }
+            ?.mapNotNull { element ->
+                val item = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val id = item.str("id") ?: return@mapNotNull null
+                ModelOption(
+                    id = id,
+                    provider = item.str("provider") ?: id.substringBefore('/', id),
+                    model = item.str("model") ?: id.substringAfter('/', id),
+                    displayName = item.str("displayName", "label", "name") ?: id,
+                    available = item.bool("available") ?: true,
+                )
+            }.orEmpty()
+        val default = ModelChoice.parse(runCatching { payload["defaultSelection"]!!.jsonObject }.getOrNull())
+        items to default
+    }
+
+    suspend fun sessionModel(projectKey: String, sessionKey: String): ModelChoice? = withContext(Dispatchers.IO) {
+        val q = "projectKey=${android.net.Uri.encode(projectKey)}&sessionKey=${android.net.Uri.encode(sessionKey)}"
+        val payload = execute(request("/api/sessions/model?$q"))
+        ModelChoice.parse(runCatching { payload["acceptedSelection"]!!.jsonObject }.getOrNull())
+            ?: ModelChoice.parse(runCatching { payload["selection"]!!.jsonObject }.getOrNull())
+    }
+
+    suspend fun setSessionModel(projectKey: String, sessionKey: String, choice: ModelChoice?) = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("projectKey", projectKey)
+            put("sessionKey", sessionKey)
+            if (choice == null) put("selection", kotlinx.serialization.json.JsonNull)
+            else put("selection", choice.asJson())
+        }
+        execute(request("/api/sessions/model", "PUT", body))
+        Unit
+    }
+
+    /** 成果台筛选：kind/status/agent/session 都是服务端参数，不在手机上二次过滤。 */
+    suspend fun artifactPage(filter: ArtifactFilter, limit: Int = 200): ArtifactPage = withContext(Dispatchers.IO) {
+        val query = buildString {
+            append("/api/artifacts?limit=$limit&offset=0")
+            if (filter.kind.isNotBlank()) append("&kind=${android.net.Uri.encode(filter.kind)}")
+            if (filter.status.isNotBlank()) append("&status=${android.net.Uri.encode(filter.status)}")
+            if (filter.agent.isNotBlank()) append("&agent=${android.net.Uri.encode(filter.agent)}")
+            if (filter.session.isNotBlank()) append("&session=${android.net.Uri.encode(filter.session)}")
+        }
+        val payload = execute(request(query))
+        val array = payload["artifacts"]?.let { runCatching { it.jsonArray }.getOrNull() } ?: return@withContext ArtifactPage()
+        val items = array.mapNotNull { element ->
+            val item = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val id = item.str("id", "aid") ?: return@mapNotNull null
+            ArtifactItem(
+                id = id,
+                title = item.str("title") ?: "未命名成果",
+                kind = item.str("kind") ?: "page",
+                status = item.str("status") ?: "open",
+                updatedAt = FieldReader.parseIsoMillis(item.str("updatedAt", "updated_at", "createdAt")) ?: 0L,
+                previewUrl = origin.trimEnd('/') + "/api/artifacts/$id/thumb",
+                agent = item.str("agent"),
+            )
+        }
+        val stats = runCatching { payload["stats"]!!.jsonObject }.getOrNull()
+        fun countMap(key: String): Map<String, Int> =
+            runCatching { stats!![key]!!.jsonObject }.getOrNull()
+                ?.entries?.associate { (k, v) -> k to (runCatching { v.jsonPrimitive.content.toInt() }.getOrDefault(0)) }
+                ?: emptyMap()
+        val agents = payload["agents"]?.let { runCatching { it.jsonArray }.getOrNull() }
+            ?.mapNotNull { element ->
+                val item = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val name = item.str("agent") ?: return@mapNotNull null
+                name to (item.int("count") ?: 0)
+            }.orEmpty()
+        ArtifactPage(
+            items = items,
+            total = payload.int("total") ?: items.size,
+            byKind = countMap("by_kind"),
+            byStatus = countMap("by_status"),
+            agents = agents,
+        )
+    }
+
+    suspend fun rooms(): List<RoomSummary> = withContext(Dispatchers.IO) {
+        val payload = execute(request("/api/artifacts/rooms"))
+        val array = payload["rooms"]?.let { runCatching { it.jsonArray }.getOrNull() } ?: return@withContext emptyList()
+        array.mapNotNull { element -> parseRoomSummary(runCatching { element.jsonObject }.getOrNull()) }
+    }
+
+    suspend fun room(id: String, messages: Int = 80): RoomDetail = withContext(Dispatchers.IO) {
+        val payload = execute(request("/api/artifacts/rooms/${android.net.Uri.encode(id)}?messages=$messages"))
+        val summary = parseRoomSummary(runCatching { payload["room"]!!.jsonObject }.getOrNull())
+            ?: RoomSummary(id, id)
+        val members = payload["members"]?.let { runCatching { it.jsonArray }.getOrNull() }
+            ?.mapNotNull { element -> parseMember(runCatching { element.jsonObject }.getOrNull()) }.orEmpty()
+        val msgs = payload["recent_messages"]?.let { runCatching { it.jsonArray }.getOrNull() }
+            ?.mapNotNull { element -> parseRoomMessage(runCatching { element.jsonObject }.getOrNull()) }.orEmpty()
+        RoomDetail(summary, members, msgs)
+    }
+
+    suspend fun postRoomMessage(roomId: String, text: String, author: String, key: String) = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("text", text)
+            put("author", author)
+            put("role", "user")
+            put("source", "human")
+            put("idempotency_key", key)
+        }
+        execute(request("/api/artifacts/rooms/${android.net.Uri.encode(roomId)}/messages", "POST", body))
+    }
+
+    suspend fun roomSpeak(roomId: String, action: String, reason: String = "") = withContext(Dispatchers.IO) {
+        val body = if (reason.isBlank()) buildJsonObject { } else buildJsonObject { put("reason", reason) }
+        execute(request("/api/artifacts/rooms/${android.net.Uri.encode(roomId)}/speak/$action", "POST", body))
+    }
+
+    suspend fun addRoomMember(roomId: String, payload: JsonObject) = withContext(Dispatchers.IO) {
+        execute(request("/api/artifacts/rooms/${android.net.Uri.encode(roomId)}/members", "POST", payload))
+    }
+
+    suspend fun updateRoomMember(roomId: String, memberId: String, payload: JsonObject) = withContext(Dispatchers.IO) {
+        execute(request("/api/artifacts/rooms/${android.net.Uri.encode(roomId)}/members/${android.net.Uri.encode(memberId)}", "PATCH", payload))
+    }
+
+    suspend fun deleteRoomMember(roomId: String, memberId: String) = withContext(Dispatchers.IO) {
+        execute(request("/api/artifacts/rooms/${android.net.Uri.encode(roomId)}/members/${android.net.Uri.encode(memberId)}", "DELETE"))
+    }
+
+    suspend fun clearRoomMessages(roomId: String) = withContext(Dispatchers.IO) {
+        execute(request("/api/artifacts/rooms/${android.net.Uri.encode(roomId)}/messages", "DELETE"))
+        Unit
+    }
+
+    suspend fun roomModels(): List<ModelOption> = withContext(Dispatchers.IO) {
+        val payload = execute(request("/api/artifacts/models?includeAuto=true"))
+        val array = payload["items"]?.let { runCatching { it.jsonArray }.getOrNull() } ?: return@withContext emptyList()
+        array.mapNotNull { element ->
+            val item = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val id = item.str("id") ?: return@mapNotNull null
+            ModelOption(
+                id,
+                item.str("provider") ?: id.substringBefore('/', id),
+                item.str("model") ?: id.substringAfter('/', id),
+                item.str("displayName", "label", "name") ?: id,
+                item.bool("available") ?: true,
+            )
+        }
+    }
+
+    suspend fun voiceEngines(): Pair<List<VoiceEngineOption>, JsonObject> = withContext(Dispatchers.IO) {
+        val payload = execute(request("/api/artifacts/voice/engines"))
+        val engines = payload["engines"]?.let { runCatching { it.jsonArray }.getOrNull() }
+            ?.mapNotNull { element ->
+                val item = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val id = item.str("id", "engine", "name") ?: return@mapNotNull null
+                VoiceEngineOption(id, item.str("label", "displayName", "name") ?: id, item.bool("available") ?: true)
+            }.orEmpty()
+        val asr = runCatching { payload["asr"]!!.jsonObject }.getOrNull() ?: buildJsonObject { }
+        engines to asr
+    }
+
+    /** 合成返回站内 URL；手机端要带鉴权下载到本地才能交给 MediaPlayer。 */
+    suspend fun voiceSynthesize(text: String, roomId: String? = null, memberId: String? = null): String = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("text", text)
+            roomId?.let { put("room_id", it) }
+            memberId?.let { put("member_id", it) }
+        }
+        val payload = execute(request("/api/artifacts/voice/synthesize", "POST", body))
+        payload.str("url") ?: throw ApiException("合成成功但没有返回音频地址")
+    }
+
+    suspend fun voiceTranscribe(file: File, engine: String = ""): String = withContext(Dispatchers.IO) {
+        val part = MultipartBody.Part.createFormData("audio", file.name, file.asRequestBody("audio/wav".toMediaType()))
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("engine", engine)
+            .addPart(part)
+            .build()
+        val req = Request.Builder()
+            .url(url("/api/artifacts/voice/transcribe"))
+            .header("Authorization", "Bearer ${host.token}")
+            .header("Accept", "application/json")
+            .post(body)
+            .build()
+        val payload = execute(req)
+        payload.str("text", "transcript") ?: throw ApiException("识别成功但没有返回文字")
+    }
+
+    suspend fun downloadAudio(path: String, dest: File): File = withContext(Dispatchers.IO) {
+        val full = if (path.startsWith("http")) path else origin.trimEnd('/') + path
+        val req = Request.Builder()
+            .url(full)
+            .header("Authorization", "Bearer ${host.token}")
+            .header("Accept", "audio/*")
+            .get()
+            .build()
+        http.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) throw ApiException("下载音频失败（HTTP ${response.code}）", response.code)
+            val bytes = response.body?.bytes() ?: throw ApiException("音频内容为空")
+            dest.writeBytes(bytes)
+        }
+        dest
+    }
+
+    /**
+     * 房间 SSE。用独立守护线程读流：OkHttp 的同步 execute 不能跑在 UI 线程，
+     * 而 CoroutineFlow 的 cancel 不会自动关 socket，所以显式返回 cancel 闭包。
+     */
+    fun openRoomEvents(roomId: String, onEvent: (RoomEvent) -> Unit, onFailure: (Throwable) -> Unit): () -> Unit {
+        val req = request("/api/artifacts/rooms/${android.net.Uri.encode(roomId)}/events")
+        var call: Call? = null
+        var closed = false
+        val worker = Thread {
+            try {
+                call = http.newCall(req)
+                call!!.execute().use { response ->
+                    if (!response.isSuccessful) throw ApiException("房间事件流 HTTP ${response.code}", response.code)
+                    val source = response.body?.source() ?: throw ApiException("房间事件流为空")
+                    var event = "message"
+                    val data = StringBuilder()
+                    while (!closed) {
+                        val line = source.readUtf8Line() ?: break
+                        when {
+                            line.isEmpty() -> {
+                                if (data.isNotBlank()) {
+                                    val obj = runCatching { PilotJson.parseToJsonElement(data.toString()).jsonObject }.getOrNull()
+                                    if (obj != null) onEvent(RoomEvent(event, obj))
+                                }
+                                event = "message"
+                                data.setLength(0)
+                            }
+                            line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+                            line.startsWith("data:") -> {
+                                if (data.isNotEmpty()) data.append('\n')
+                                data.append(line.removePrefix("data:").trimStart())
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!closed) onFailure(t)
+            }
+        }
+        worker.isDaemon = true
+        worker.start()
+        return {
+            closed = true
+            call?.cancel()
+        }
+    }
+
+    suspend fun getJson(path: String): JsonObject = withContext(Dispatchers.IO) { execute(request(path)) }
+
+    suspend fun putJson(path: String, body: JsonObject): JsonObject = withContext(Dispatchers.IO) {
+        runCatching { execute(request(path, "PUT", body)) }.getOrDefault(buildJsonObject { })
+    }
+
+    suspend fun postJson(path: String, body: JsonObject = buildJsonObject { }): JsonObject = withContext(Dispatchers.IO) {
+        runCatching { execute(request(path, "POST", body)) }.getOrDefault(buildJsonObject { })
+    }
+
+    suspend fun deleteJson(path: String) = withContext(Dispatchers.IO) {
+        runCatching { execute(request(path, "DELETE")) }
+        Unit
+    }
+
+    fun parseRoomSummary(item: JsonObject?): RoomSummary? {
+            if (item == null) return null
+            val id = item.str("id", "room_id", "roomId") ?: return null
+            return RoomSummary(
+                id = id,
+                name = item.str("name", "title") ?: id,
+                respondPolicy = item.str("respond_policy", "respondPolicy") ?: "mentions",
+                voiceEnabled = item.bool("voice_enabled", "voiceEnabled") ?: true,
+                hostMicOn = item.bool("host_mic_on", "hostMicOn") ?: true,
+                speakState = item.str("speak_state", "speakState") ?: "",
+                speakCursor = item.int("speak_cursor", "speakCursor") ?: 0,
+            )
+        }
+
+        fun parseMember(item: JsonObject?): RoomMember? {
+            if (item == null) return null
+            val id = item.str("member_id", "memberId", "id") ?: return null
+            return RoomMember(
+                memberId = id,
+                displayName = item.str("display_name", "displayName", "name") ?: id,
+                inputMode = item.str("input_mode", "inputMode") ?: "model",
+                isHost = item.bool("is_host", "isHost") ?: false,
+                muted = item.bool("muted") ?: false,
+                ttsEngine = item.str("tts_engine", "ttsEngine") ?: "",
+                ttsVoice = item.str("tts_voice", "ttsVoice") ?: "",
+                model = item.str("model") ?: "",
+            )
+        }
+
+        fun parseRoomMessage(item: JsonObject?): RoomMessage? {
+            if (item == null) return null
+            val seq = item.long("seq") ?: return null
+            return RoomMessage(
+                seq = seq,
+                author = item.str("author", "display_name") ?: "",
+                role = item.str("role") ?: "user",
+                source = item.str("source") ?: "human",
+                text = item.str("text", "content") ?: "",
+                audioPath = item.str("audio_path", "audioPath", "audio_url"),
+                at = FieldReader.parseIsoMillis(item.str("created_at", "createdAt", "timestamp")) ?: 0L,
+            )
+        }
+
     /**
      * 聊天：与 Web 端同一条 WS 协议（`pilotdeck-command`）。
      * 会话级长连接由 [EventSocket] 持有，这里只借它发一帧。
      */
-    fun sendChat(socket: WebSocket, text: String, projectPath: String, sessionId: String?, model: String? = null): Boolean {
+    fun sendChat(
+        socket: WebSocket,
+        text: String,
+        projectPath: String,
+        sessionId: String?,
+        model: String? = null,
+        selection: JsonObject? = null,
+    ): Boolean {
         val options = buildJsonObject {
             put("projectPath", projectPath)
             put("cwd", projectPath)
@@ -279,7 +599,9 @@ class PilotVClient(
             }
             put("permissionMode", "default")
             put("runId", "android-${System.currentTimeMillis()}")
-            if (!model.isNullOrBlank()) put("model", model)
+            // Web 端以 modelSelection 为准；model 只是给老执行器兜底。
+            if (selection != null) put("modelSelection", selection)
+            else if (!model.isNullOrBlank()) put("model", model)
         }
         val frame = buildJsonObject {
             put("type", "pilotdeck-command")
