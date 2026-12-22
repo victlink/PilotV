@@ -221,6 +221,10 @@ async function getProjects(progressCallback = null) {
             const fullPath = project.fullPath || project.projectKey;
             const name = project.__projectId || createProjectId(fullPath);
             rememberProjectDirectory(name, fullPath);
+            // 手机原生 App 把 displayName（真实目录名）当作可见的 project.name
+            // 原样回传给 /api/projects/:name/sessions。注册一份 displayName→fullPath，
+            // 保证按真实目录名也能解析到正确路径；web 端仍用 slug name，不受影响。
+            rememberProjectDirectory(projectDisplayName(fullPath), fullPath);
 
             if (progressCallback) {
                 progressCallback({

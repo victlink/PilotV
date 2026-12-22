@@ -1018,7 +1018,16 @@ app.get('/api/projects', authenticateToken, async (req, res) => {
     try {
         const snapshot = await getProjectsSnapshot(broadcastProgress);
         res.setHeader('X-Projects-Revision', String(snapshot.revision));
-        res.json(snapshot.projects);
+        // 手机原生 App 用 project.name 既作显示名，又作 /api/projects/:name/sessions
+        // 的请求参数；而 name 是内部 slug（含防冲突 hash），并非用户要看的目录名。
+        // 对手机（OkHttp UA）把 name 换成真实目录名 displayName，与 PC 端一致；
+        // web 端仍用 slug 做路由，不受影响。projects.js 已注册 displayName→fullPath，
+        // 故改名后手机用真实目录名请求会话仍能解析到正确项目。
+        const isMobileClient = /okhttp/i.test(String(req.headers['user-agent'] || ''));
+        const projects = isMobileClient
+            ? snapshot.projects.map((p) => ({ ...p, name: p.displayName || p.name }))
+            : snapshot.projects;
+        res.json(projects);
     } catch (error) {
         if (isGatewayUnavailableError(error)) {
             return res.status(503).json({
