@@ -1,0 +1,1 @@
+pilotv://pair?v=1&h=https%3A%2F%2Fnas.tail2b98e5.ts.net%3A5186&a=http%3A%2F%2F192.168.1.24%3A5187&c=K7M2QP&s=Zk3n0Q9r8sT2vW5xY7aB1cD4eF6gH8jK&n=nas&ttl=300

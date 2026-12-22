@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知栏小图标：单色、只有 alpha 有意义，所以全部用白色。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4.6,2.2 L19.4,2.2 L12.9,17.2 L17.4,17.2 L16,21.8 L2,21.8 Z" />
+</vector>

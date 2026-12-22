@@ -1,0 +1,211 @@
+package com.pilotv.app.data
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import java.time.Instant
+
+val PilotJson: Json = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+    explicitNulls = false
+    encodeDefaults = true
+}
+
+/**
+ * 一台已被信任的 PilotV 宿主。
+ *
+ * token 是配对时换到的 JWT；pinnedSha256 是首次连接时确认过的证书指纹。
+ * 两者都只存本机（不进云备份，见 res/xml/data_extraction_rules.xml）。
+ */
+/**
+ * 一个可连的入口。必须和「该入口的证书策略」绑在一起存 ——
+ * 局域网自签要看钉住的指纹，公网隧道是公共 CA 且证书会轮换，
+ * 两者混用会在切换入口时把正常连接判成「证书被换掉」。
+ */
+@Serializable
+data class HostEndpoint(
+    val origin: String,
+    /** 公共 CA 签发的入口留空：不钉叶子证书。 */
+    val pinnedSha256: String? = null,
+)
+
+@Serializable
+data class Host(
+    val id: String,
+    val name: String,
+    val origin: String,
+    val token: String,
+    val pinnedSha256: String? = null,
+    /** 网关当前指向的设备源（多设备部署时必须逐请求带上，否则会被路由到默认设备）。 */
+    val deviceOrigin: String = "",
+    val serverName: String = "",
+    /** 扫码时二维码里的全部入口（含主入口）。老记录没有这一项，用 candidates 兜底。 */
+    val endpoints: List<HostEndpoint> = emptyList(),
+    val pairedAt: Long = 0L,
+    val lastSeenAt: Long = 0L,
+    val lastProjectPath: String? = null,
+    val notifyTasks: Boolean = true,
+    val notifyApprovals: Boolean = true,
+) {
+    /** 按优先级排列的候选入口；老记录退化成单入口。 */
+    val candidates: List<HostEndpoint>
+        get() = endpoints.ifEmpty { listOf(HostEndpoint(origin, pinnedSha256)) }
+}
+
+@Serializable
+data class HostBook(
+    val version: Int = 1,
+    val hosts: List<Host> = emptyList(),
+    val activeId: String? = null,
+)
+
+@Serializable
+data class PairNewResponse(
+    val code: String,
+    val secret: String,
+    val uri: String,
+    val origin: String = "",
+    val serverName: String = "",
+    val expiresAt: String = "",
+    val ttlSeconds: Int = 0,
+)
+
+@Serializable
+data class RedeemRequest(
+    val code: String,
+    val secret: String,
+    val deviceName: String,
+    val platform: String = "android",
+    val deviceId: String? = null,
+)
+
+@Serializable
+data class PairedDevice(
+    val id: String,
+    val name: String = "",
+    val platform: String = "",
+    val origin: String = "",
+    val serverName: String = "",
+)
+
+@Serializable
+data class RedeemResponse(
+    val ok: Boolean = false,
+    val token: String = "",
+    val origin: String = "",
+    val deviceOrigin: String = "",
+    val serverName: String = "",
+    val device: PairedDevice? = null,
+    val error: String? = null,
+    val code: String? = null,
+)
+
+data class Project(
+    val name: String,
+    val path: String,
+    val sessionCount: Int = 0,
+)
+
+/**
+ * 会话摘要。字段名在上游改过一轮（title/summary/name），所以这里用候选键读取，
+ * 读不到就给默认值 —— 手机端不该因为多了一个字段就整页空白。
+ */
+data class SessionSummary(
+    val id: String,
+    val projectPath: String,
+    val projectName: String,
+    val title: String,
+    val updatedAt: Long,
+    val running: Boolean = false,
+    val waitingApproval: Boolean = false,
+)
+
+enum class Risk { LOW, MEDIUM, HIGH, CRITICAL, UNKNOWN;
+
+    companion object {
+        fun of(raw: String?): Risk = when (raw?.lowercase()) {
+            "low" -> LOW
+            "medium" -> MEDIUM
+            "high" -> HIGH
+            "critical" -> CRITICAL
+            else -> UNKNOWN
+        }
+    }
+
+    /** 高风险的「同意」必须回到源会话，HTTP 审批接口会显式 409。 */
+    val requiresSourceSession: Boolean get() = this == HIGH || this == CRITICAL || this == UNKNOWN
+}
+
+data class ApprovalRequest(
+    val id: String,
+    val sessionId: String,
+    val kind: String,
+    val toolName: String,
+    val summary: String,
+    val risk: Risk,
+    val expiresAt: Long,
+    val payloadPreview: String?,
+    val projectName: String?,
+)
+
+data class ArtifactItem(
+    val id: String,
+    val title: String,
+    val kind: String,
+    val status: String,
+    val updatedAt: Long,
+    val previewUrl: String?,
+    val agent: String?,
+)
+
+sealed interface ChatItem {
+    val id: String
+    val at: Long
+
+    data class User(override val id: String, override val at: Long, val text: String) : ChatItem
+    data class Assistant(override val id: String, override val at: Long, val text: String, val streaming: Boolean = false) : ChatItem
+    data class Tool(override val id: String, override val at: Long, val name: String, val detail: String, val ok: Boolean? = null) : ChatItem
+    data class Notice(override val id: String, override val at: Long, val text: String, val error: Boolean = false) : ChatItem
+}
+
+enum class LinkState { IDLE, CONNECTING, ONLINE, DEGRADED, OFFLINE }
+
+data class LinkStatus(
+    val state: LinkState = LinkState.IDLE,
+    val detail: String = "",
+    val since: Long = 0L,
+    val attempts: Int = 0,
+    val latencyMs: Long? = null,
+)
+
+object FieldReader {
+    fun JsonObject.str(vararg keys: String): String? =
+        keys.firstNotNullOfOrNull { key -> this[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } }
+
+    fun JsonObject.int(vararg keys: String): Int? =
+        keys.firstNotNullOfOrNull { key -> this[key]?.jsonPrimitive?.intOrNull }
+
+    fun JsonObject.bool(vararg keys: String): Boolean? =
+        keys.firstNotNullOfOrNull { key -> this[key]?.jsonPrimitive?.booleanOrNull }
+
+    fun JsonObject.long(vararg keys: String): Long? =
+        keys.firstNotNullOfOrNull { key ->
+            val primitive = this[key]?.jsonPrimitive ?: return@firstNotNullOfOrNull null
+            primitive.longOrNull ?: primitive.contentOrNull?.let(::parseIsoMillis)
+        }
+
+    fun parseIsoMillis(raw: String?): Long? {
+        if (raw.isNullOrBlank()) return null
+        raw.toLongOrNull()?.let { return if (it < 10_000_000_000L) it * 1000 else it }
+        return runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
+    }
+
+    fun JsonObject.obj(key: String): JsonObject? = runCatching { this[key]!!.jsonObject }.getOrNull()
+}

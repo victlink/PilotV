@@ -1,0 +1,9 @@
+# Gradle / Android 构建产物，不要进仓库
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+*.jks
+*.keystore

@@ -1,0 +1,25 @@
+# Android 客户端源码仓库（PilotV 手机端）
+# 构建产物与本地环境配置不入库
+
+# 构建产物
+**/build/
+**/.gradle/
+dist/
+captures/
+
+# 本地环境（含机器路径 / SDK 位置）
+local.properties
+.idea/
+*.iml
+
+# 签名密钥（测试签名也不入库，需本地生成）
+*.jks
+*.keystore
+
+# 编译好的 APK / 签名块（走网关 downloads 分发，不进 git）
+*.apk
+*.idsig
+
+# 系统垃圾
+.DS_Store
+Thumbs.db

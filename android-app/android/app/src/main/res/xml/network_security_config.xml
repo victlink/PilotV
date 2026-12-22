@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  自托管 PilotV 通常用自签证书（网关 5186）。系统信任库不认它，所以证书校验
+  由 App 自己按「首次信任 + 指纹固定」完成（见 data/Trust.kt），这里只放行
+  明文 HTTP —— 用于局域网直连 3001 的旧部署。发布到公网的实例一律走 HTTPS。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PilotV</string>
+    <string name="channel_tasks">任务动态</string>
+    <string name="channel_tasks_desc">任务完成、失败与产物更新</string>
+    <string name="channel_approvals">待授权</string>
+    <string name="channel_approvals_desc">需要你批准或拒绝的请求</string>
+</resources>

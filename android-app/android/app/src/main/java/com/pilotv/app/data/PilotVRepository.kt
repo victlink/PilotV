@@ -1,0 +1,499 @@
+package com.pilotv.app.data
+
+import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/** 发到通知栏的东西。谁发通知不在这里决定（见 service/Notifier）。 */
+sealed interface Alert {
+    data class TaskDone(val host: String, val sessionId: String, val title: String) : Alert
+    data class Approval(val host: String, val request: ApprovalRequest) : Alert
+    data class Failure(val host: String, val message: String) : Alert
+}
+
+/**
+ * 全 App 唯一的状态源。
+ *
+ * 三条设计取舍：
+ *  1. 网络结果只写进 StateFlow，界面不做二次缓存 —— 手机上「切页回来数据变了」
+ *     比「每次都转圈」更让人困惑。
+ *  2. 所有写操作走同一个 Mutex 串行化；切宿主时必须先断开旧连接，否则会出现
+ *     「界面已经是 B 机，消息还是 A 机的」。
+ *  3. 通知与界面共用一个事件流：任务完成、待授权都只在一个地方判断一次。
+ */
+class PilotVRepository(context: Context) {
+    private val hostStore = HostStore(context)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** 串行化所有「写 DataStore → 依赖 book.value 的后续动作」的路径。 */
+    private val ioLock = Mutex()
+
+    /**
+     * DataStore 的 book Flow 是「先给当前值、再发新值」的异步流：落盘完成 ≠ StateFlow.value 已更新。
+     * 所有写路径必须先把结果同步进 [bookState]（publish），再让依赖方读它 ——
+     * 否则 pair() 刚落盘、connect() 立刻读到空初值，界面就会卡在「还没有配对任何宿主」。
+     */
+    private val bookState = MutableStateFlow(HostBook())
+
+    /** UI 只读这个：初值是磁盘上真实存在的书，冷启动不会先闪一帧空态。 */
+    val book: StateFlow<HostBook>
+
+    init {
+        val initial = runBlocking(Dispatchers.IO) { hostStore.current() }
+        bookState.value = initial
+        book = bookState
+        scope.launch {
+            hostStore.book.collect { fresh ->
+                // 外部写入（本进程没有）时保持同步；本进程写入由 publish 负责，跳过避免回环。
+                if (fresh != bookState.value) bookState.value = fresh
+            }
+        }
+    }
+
+    /** 把 HostStore 写操作的结果同步进对外可见的 book —— 写盘与发布必须成对出现。 */
+    private suspend fun publish(next: HostBook) {
+        bookState.value = next
+    }
+
+    private val _projects = MutableStateFlow<List<Project>>(emptyList())
+    val projects = _projects.asStateFlow()
+
+    private val _sessions = MutableStateFlow<List<SessionSummary>>(emptyList())
+    val sessions = _sessions.asStateFlow()
+
+    private val _current = MutableStateFlow<SessionSummary?>(null)
+    val current = _current.asStateFlow()
+
+    private val _messages = MutableStateFlow<List<ChatItem>>(emptyList())
+    val messages = _messages.asStateFlow()
+
+    private val _approvals = MutableStateFlow<List<ApprovalRequest>>(emptyList())
+    val approvals = _approvals.asStateFlow()
+
+    private val _artifacts = MutableStateFlow<List<ArtifactItem>>(emptyList())
+    val artifacts = _artifacts.asStateFlow()
+
+    private val _link = MutableStateFlow(LinkStatus())
+    val link = _link.asStateFlow()
+
+    private val _busy = MutableStateFlow(false)
+    val busy = _busy.asStateFlow()
+
+    private val _notice = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val notice = _notice.asSharedFlow()
+
+    private val _alerts = MutableSharedFlow<Alert>(extraBufferCapacity = 16)
+    val alerts = _alerts.asSharedFlow()
+
+    private var client: PilotVClient? = null
+    private var socket: EventSocket? = null
+    private var streamingSessionId: String? = null
+
+    /** 当前在用第几个候选入口（局域网 / 公网隧道）。切宿主时归零。 */
+    @Volatile private var endpointIndex: Int = 0
+    @Volatile private var switchingEndpoint: Boolean = false
+
+    val activeHost: Host?
+        get() = book.value.hosts.firstOrNull { it.id == book.value.activeId }
+
+    fun currentSocket(): EventSocket? = socket
+
+    fun start() {
+        scope.launch {
+            ioLock.withLock {
+                if (book.value.activeId == null) {
+                    book.value.hosts.firstOrNull()?.let { publish(hostStore.setActive(it.id)) }
+                }
+            }
+            connect()
+        }
+    }
+
+    /**
+     * 连接是同步的：调用它的地方（pair / setActiveHost / start）往往刚改完 book，
+     * 所以这里不做任何异步跳转，直接读 bookState —— 前提是写方已经 publish。
+     */
+    fun connect() {
+        val host = activeHost ?: run {
+            _link.value = LinkStatus(LinkState.IDLE, "还没有配对任何宿主")
+            return
+        }
+        socket?.close()
+        socket = null
+        val endpoint = endpointFor(host)
+        client = PilotVClient(host, endpoint)
+
+        val newSocket = EventSocket(client!!, scope) { event -> handle(event) }
+        socket = newSocket
+        newSocket.connect()
+        refreshAll()
+    }
+
+    private fun endpointFor(host: Host): HostEndpoint {
+        val list = host.candidates
+        return list[endpointIndex.coerceIn(0, list.lastIndex)]
+    }
+
+    /**
+     * 当前入口连着不上了就换下一个（局域网 ↔ 公网隧道），然后重建连接。
+     *
+     * 典型场景：扫码时在家（局域网快），出门切到 4G 后局域网地址不可达 ——
+     * 没有这一步的话，手机就会一直卡在「正在连接」，用户只能手动去设置里改地址。
+     */
+    private fun switchEndpoint() {
+        val host = activeHost ?: return
+        val list = host.candidates
+        if (list.size < 2 || switchingEndpoint) return
+        switchingEndpoint = true
+        scope.launch {
+            // 先让当前的回调返回：这里是从 EventSocket 的失败回调里被调到的，
+            // 立刻重建 socket 会在旧连接收尾前抢跑。
+            kotlinx.coroutines.delay(800)
+            try {
+                endpointIndex = (endpointIndex + 1) % list.size
+                _notice.tryEmit("换用备用入口：${list[endpointIndex].origin.substringAfter("://")}")
+                connect()
+            } finally {
+                switchingEndpoint = false
+            }
+        }
+    }
+
+    suspend fun pair(payload: PairPayload, deviceName: String): Host = ioLock.withLock {
+        val host = performPair(payload, deviceName)
+        // 关键：upsert 的返回值必须立刻 publish。DataStore 落盘是异步的，
+        // connect() 紧接着读 activeHost —— 不 publish 的话这里读到的是空书，
+        // 表现就是「扫码成功，界面却说还没有配对任何宿主」。
+        publish(hostStore.upsert(host, makeActive = true))
+        connect()
+        host
+    }
+
+    /**
+     * 必须在 IO 线程跑：CertificateProbe.probe 内部是 OkHttp 的同步 execute()，
+     * 在主线程调用会抛 NetworkOnMainThreadException，被上层的 runCatching 吞掉后
+     * 表现就是「二维码里的入口全部连不上」——即使手机网络其实完全正常。
+     */
+    suspend fun probe(origin: String): CertificateProbeResult? = withContext(Dispatchers.IO) {
+        CertificateProbe.probe(origin).getOrNull()
+    }
+
+    private suspend fun performPair(payload: PairPayload, deviceName: String): Host {
+        // 二维码里可能同时带局域网和公网隧道两个入口。逐个试，用第一个握得上手的 ——
+        // 这也是「扫码就能连、不用开着 Tailscale」的实现：在外面时局域网必然不通，
+        // 探测失败一次之后自动落到公网入口。
+        val reachable = mutableListOf<HostEndpoint>()
+        var failure = ""
+        for (candidate in payload.candidates) {
+            // 同 probe()：同步 OkHttp.execute() 必须离开主线程，否则
+            // NetworkOnMainThreadException 会被吞掉，误判成「入口连不上」。
+            val probe = withContext(Dispatchers.IO) { CertificateProbe.probe(candidate).getOrNull() }
+            if (probe == null) {
+                failure = candidate
+                continue
+            }
+            // 公共 CA 的证书会轮换，钉死叶子指纹等于给未来埋一个「几天后突然连不上」；
+            // 明文 HTTP 根本没有证书，也不能钉。只有自签才钉指纹。
+            reachable += HostEndpoint(
+                origin = candidate,
+                pinnedSha256 = if (probe.plaintext || probe.trustedBySystem) null else probe.fingerprint,
+            )
+        }
+        val primary = reachable.firstOrNull()
+            ?: throw ApiException("二维码里的入口都连不上（最后尝试：${failure.ifBlank { payload.origin }}）")
+
+        val response = PairingApi.redeem(
+            origin = primary.origin,
+            code = payload.code,
+            secret = payload.secret,
+            deviceName = deviceName,
+            fingerprint = primary.pinnedSha256,
+            deviceId = null,
+        )
+        val token = response.token.ifBlank { throw ApiException("服务端没有返回登录令牌") }
+        val name = response.serverName.ifBlank { payload.serverName.ifBlank { primary.origin.substringAfter("://") } }
+        return Host(
+            id = response.device?.id ?: "dev_${System.currentTimeMillis()}",
+            name = name,
+            origin = primary.origin,
+            token = token,
+            pinnedSha256 = primary.pinnedSha256,
+            deviceOrigin = response.deviceOrigin,
+            serverName = response.serverName,
+            endpoints = reachable,
+            pairedAt = System.currentTimeMillis(),
+            lastSeenAt = System.currentTimeMillis(),
+        )
+    }
+
+    fun refreshAll() {
+        scope.launch { runCatching { loadAll() }.onFailure(::report) }
+    }
+
+    private suspend fun loadAll() {
+        val api = client ?: return
+        val ping = runCatching { api.health() }.getOrNull()
+        _link.value = if (ping != null) {
+            LinkStatus(LinkState.ONLINE, "已连接", System.currentTimeMillis(), latencyMs = ping)
+        } else {
+            LinkStatus(LinkState.DEGRADED, "宿主可达性未知", System.currentTimeMillis())
+        }
+
+        val projects = api.projects()
+        _projects.value = projects
+        val project = projects.firstOrNull { it.path == activeHost?.lastProjectPath } ?: projects.firstOrNull()
+        if (project != null) {
+            _sessions.value = api.sessions(project)
+            activeHost?.let { publish(hostStore.patch(it.id) { h -> h.copy(lastProjectPath = project.path) }) }
+        }
+        _approvals.value = api.approvals()
+        _artifacts.value = runCatching { api.artifacts() }.getOrDefault(emptyList())
+        api.refreshedToken?.let(::persistToken)
+    }
+
+    fun openProject(project: Project) {
+        scope.launch {
+            runCatching { _sessions.value = client?.sessions(project) ?: emptyList() }.onFailure(::report)
+            activeHost?.let { publish(hostStore.patch(it.id) { h -> h.copy(lastProjectPath = project.path) }) }
+        }
+    }
+
+    fun openSession(session: SessionSummary) {
+        _current.value = session
+        _messages.value = emptyList()
+        scope.launch {
+            runCatching {
+                val history = client?.messages(session.id, session.projectPath) ?: emptyList()
+                _messages.value = history
+            }.onFailure(::report)
+        }
+    }
+
+    fun send(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val session = _current.value ?: return
+        val sock = socket?.webSocket ?: run {
+            _notice.tryEmit("实时通道未连接，消息没有发出去")
+            return
+        }
+        val api = client ?: return
+        val optimistic = ChatItem.User("local-${System.currentTimeMillis()}", System.currentTimeMillis(), trimmed)
+        _messages.value = _messages.value + optimistic
+        val delivered = api.sendChat(sock, trimmed, session.projectPath, session.id)
+        if (!delivered) {
+            _messages.value = _messages.value + ChatItem.Notice(
+                "local-err-${System.currentTimeMillis()}", System.currentTimeMillis(), "发送失败：实时通道已断开", error = true,
+            )
+        }
+    }
+
+    fun startNewSession(projectPath: String, text: String) {
+        val sock = socket?.webSocket ?: return
+        val api = client ?: return
+        _messages.value = listOf(ChatItem.User("local-${System.currentTimeMillis()}", System.currentTimeMillis(), text))
+        api.sendChat(sock, text, projectPath, null)
+    }
+
+    fun stopTurn() {
+        val session = _current.value ?: return
+        val sock = socket?.webSocket ?: return
+        client?.abort(sock, session.id)
+    }
+
+    /** 审批：低/中风险走 HTTP；高/危只能回到源会话，用 WS 原生授权。 */
+    fun decide(request: ApprovalRequest, allow: Boolean, remember: Boolean = false) {
+        if (allow && request.risk.requiresSourceSession) {
+            val sock = socket?.webSocket
+            if (sock != null) {
+                client?.permissionResponse(sock, request.id, request.sessionId, allow = true, remember = remember)
+                _approvals.value = _approvals.value.filterNot { it.id == request.id }
+                _notice.tryEmit("高风险授权已在源会话内提交")
+            } else {
+                _notice.tryEmit("高风险授权必须在会话内确认，实时通道未连接")
+            }
+            return
+        }
+        scope.launch {
+            _busy.value = true
+            runCatching {
+                client?.decide(request.id, request.sessionId, allow, remember)
+                _approvals.value = _approvals.value.filterNot { it.id == request.id }
+                _notice.tryEmit(if (allow) "已允许" else "已拒绝")
+            }.onFailure { error ->
+                _notice.tryEmit(error.message ?: "提交失败")
+            }
+            _busy.value = false
+        }
+    }
+
+    fun refreshApprovals() {
+        scope.launch {
+            runCatching { _approvals.value = client?.approvals() ?: emptyList() }.onFailure(::report)
+        }
+    }
+
+    fun refreshArtifacts() {
+        scope.launch {
+            runCatching { _artifacts.value = client?.artifacts() ?: emptyList() }.onFailure(::report)
+        }
+    }
+
+    fun setActiveHost(hostId: String) {
+        scope.launch {
+            endpointIndex = 0
+            switchingEndpoint = false
+            socket?.close()
+            socket = null
+            client = null
+            _messages.value = emptyList()
+            _current.value = null
+            _approvals.value = emptyList()
+            _artifacts.value = emptyList()
+            _sessions.value = emptyList()
+            ioLock.withLock {
+                // 切宿主同样要 publish：connect() 紧接着读 activeHost，
+                // 只落盘不发布的话会拿旧宿主（或空书）去建连接。
+                publish(hostStore.setActive(hostId))
+            }
+            connect()
+        }
+    }
+
+    fun unpair(hostId: String) {
+        scope.launch {
+            if (book.value.activeId == hostId) {
+                socket?.close()
+                socket = null
+                client = null
+            }
+            ioLock.withLock {
+                // 解绑必须 publish：紧接着的 activeHost 判断依赖它 ——
+                // 只落盘的话会拿旧书决定「重连」还是「显示空态」。
+                publish(hostStore.remove(hostId))
+            }
+            if (activeHost != null) connect() else _link.value = LinkStatus()
+        }
+    }
+
+    fun setNotify(hostId: String, tasks: Boolean? = null, approvals: Boolean? = null) {
+        scope.launch {
+            ioLock.withLock {
+                // 开关落盘后立刻发布，否则界面上的通知开关会「点了没反应、重进才对」——
+                // UI 读的是 book，而不是 DataStore。
+                publish(
+                    hostStore.patch(hostId) { host ->
+                        host.copy(
+                            notifyTasks = tasks ?: host.notifyTasks,
+                            notifyApprovals = approvals ?: host.notifyApprovals,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    /** 更新检查走宿主已有的 /api/update/info，客户端只负责把结论说人话。 */
+    fun checkUpdate(onResult: (String) -> Unit) {
+        val api = client ?: run { onResult("还未连接宿主"); return }
+        scope.launch {
+            val text = runCatching {
+                val info = api.updateInfo()
+                val hasUpdate = info["hasUpdate"]?.toString()?.toBoolean() ?: false
+                val current = info["current"]?.toString()?.take(80).orEmpty()
+                if (hasUpdate) "有可用更新，可在桌面端「设置 → 更新」里应用" else "已是最新（$current）"
+            }.getOrElse { "查询失败：${it.message}" }
+            onResult(text)
+        }
+    }
+
+    private fun handle(event: LiveEvent) {
+        when (event) {
+            is LiveEvent.Link -> {
+                _link.value = event.status
+                // 连续失败 3 次才换路：EventSocket 自己已经在退避重连，
+                // 一次抖动就切会来回跳，反而更差。
+                if (event.status.state == LinkState.OFFLINE && event.status.attempts >= 3) {
+                    switchEndpoint()
+                }
+            }
+            is LiveEvent.Streaming -> {
+                streamingSessionId = event.sessionId
+                val list = _messages.value
+                val last = list.lastOrNull()
+                if (last is ChatItem.Assistant && last.streaming) {
+                    _messages.value = list.dropLast(1) + last.copy(text = event.text, at = System.currentTimeMillis())
+                } else {
+                    _messages.value = list + ChatItem.Assistant(
+                        id = "stream-${event.runId ?: event.sessionId}",
+                        at = System.currentTimeMillis(),
+                        text = event.text,
+                        streaming = true,
+                    )
+                }
+            }
+            is LiveEvent.TurnCompleted -> {
+                streamingSessionId = null
+                _messages.value = _messages.value.map {
+                    if (it is ChatItem.Assistant && it.streaming) it.copy(streaming = false) else it
+                }
+                val session = _current.value
+                val title = session?.title ?: "会话"
+                val hostName = activeHost?.name ?: "PilotV"
+                if (activeHost?.notifyTasks != false && session?.id == event.sessionId) {
+                    _alerts.tryEmit(Alert.TaskDone(hostName, event.sessionId, title))
+                }
+                refreshApprovals()
+            }
+            is LiveEvent.ApprovalNeeded -> {
+                refreshApprovals()
+                val hostName = activeHost?.name ?: "PilotV"
+                val stub = ApprovalRequest(
+                    id = event.requestId,
+                    sessionId = event.sessionId,
+                    kind = "permission",
+                    toolName = event.toolName,
+                    summary = event.summary,
+                    risk = Risk.UNKNOWN,
+                    expiresAt = 0L,
+                    payloadPreview = null,
+                    projectName = _current.value?.projectName,
+                )
+                if (activeHost?.notifyApprovals != false) {
+                    _alerts.tryEmit(Alert.Approval(hostName, stub))
+                }
+            }
+            is LiveEvent.ApprovalResolved -> refreshApprovals()
+            is LiveEvent.Frame -> {
+                _messages.value = _messages.value + event.item
+            }
+        }
+    }
+
+    /** 服务端轮换令牌后回写宿主记录，同样要发布，避免 book 里留着过期 token。 */
+    private fun persistToken(token: String) {
+        val host = activeHost ?: return
+        scope.launch { ioLock.withLock { publish(hostStore.patch(host.id) { it.copy(token = token) }) } }
+    }
+
+    private fun report(error: Throwable) {
+        val message = error.message ?: "未知错误"
+        _notice.tryEmit(message)
+        if (error is ApiException && (error.status == 401 || error.status == 403)) {
+            _link.value = LinkStatus(LinkState.OFFLINE, "登录态失效", System.currentTimeMillis())
+        }
+    }
+}
