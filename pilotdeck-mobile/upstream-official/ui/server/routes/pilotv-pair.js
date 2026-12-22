@@ -19,6 +19,7 @@ import { promises as fsp } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolvePilotHome } from '../utils/pilotPaths.js';
 import { authenticateToken, generateToken } from '../middleware/auth.js';
+import { userDb } from '../database/db.js';
 import { requestLimiters } from '../middleware/rateLimits.js';
 import { createPairStore, REDEEM_REASONS, normalizeCode } from '../pairStore.mjs';
 import { qrcode } from '../vendor/qrcode.mjs';
@@ -269,7 +270,15 @@ export function createPilotVPairRouter({
             : 404;
       return res.status(status).json({ error: result.reason, code: result.reason, remaining: result.remaining });
     }
-    const token = tokenFor({ id: result.device.id, username: result.device.username || 'pilotv' });
+    // token 必须与浏览器同一套 JWT 的 userId（用户表里的真实 id），校验时
+    // authenticateToken 会 getUserById(decoded.userId)。这里此前误用设备 id
+    // （dev_xxx），用户表查不到 → 401「登录态失效」，配对台账虽写入但永远用不了。
+    // 兜底：老记录/测试没有 userId 时回退到首个活跃用户，避免再次签发不可用 token。
+    let tokenUserId = result.record?.userId;
+    if (tokenUserId == null) {
+      try { tokenUserId = userDb.getFirstUser()?.id ?? null; } catch { tokenUserId = null; }
+    }
+    const token = tokenFor({ id: tokenUserId, username: result.record?.username || result.device.username || 'pilotv' });
     try {
       await persist(store.snapshot());
     } catch (error) {
