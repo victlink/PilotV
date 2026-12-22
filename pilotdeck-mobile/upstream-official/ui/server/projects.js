@@ -270,6 +270,11 @@ async function getProjects(progressCallback = null) {
                         ? projectCreatedAt
                         : project.lastActivity,
                 sessions,
+                // Numeric count kept as a flat field for lightweight clients
+                // (e.g. the mobile app) that read `sessionCount` as an int.
+                // Without it they fall back to reading `sessions` (an array)
+                // via jsonPrimitive and crash, showing an empty session list.
+                sessionCount: project.sessionCount ?? sessions.length,
                 sessionMeta: {
                     total: project.sessionCount ?? sessions.length,
                     hasMore: (project.sessionCount ?? sessions.length) > sessions.length,
@@ -373,6 +378,10 @@ async function getProjects(progressCallback = null) {
         },
         lastActivity: generalLastActivity,
         sessions: generalSessions,
+        // Flat numeric count for lightweight clients that read sessionCount
+        // as an int (mobile app); otherwise they fall back to the sessions
+        // array and crash while parsing.
+        sessionCount: generalTotal,
         sessionMeta: {
             total: generalTotal,
             hasMore: generalTotal > generalSessions.length,
