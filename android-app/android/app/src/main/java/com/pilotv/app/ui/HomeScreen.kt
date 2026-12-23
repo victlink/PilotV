@@ -19,8 +19,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -29,6 +31,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -65,6 +68,9 @@ fun HomeScreen(
     val approvals by repo.approvals.collectAsStateWithLifecycle()
     var selectedProject by remember { mutableStateOf<Project?>(null) }
     var sheet by remember { mutableStateOf(false) }
+    var showNewProjectDialog by remember { mutableStateOf(false) }
+    var newProjectName by remember { mutableStateOf("") }
+    var newProjectPath by remember { mutableStateOf("") }
     val active = book.hosts.firstOrNull { it.id == book.activeId }
 
     Scaffold(
@@ -158,6 +164,38 @@ fun HomeScreen(
                             label = { Text(project.name, style = MaterialTheme.typography.labelSmall) },
                         )
                     }
+                    item {
+                        FilterChip(
+                            selected = false,
+                            onClick = { showNewProjectDialog = true },
+                            label = { Text("+ 新建项目", style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = { Icon(Icons.Filled.CreateNewFolder, null, Modifier.size(16.dp)) },
+                        )
+                    }
+                }
+            } else {
+                // 只有一个项目或没有项目时，也显示新建按钮
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    projects.forEach { project ->
+                        val selected = (selectedProject ?: projects.firstOrNull())?.path == project.path
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                selectedProject = project
+                                repo.openProject(project)
+                            },
+                            label = { Text(project.name, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                    FilterChip(
+                        selected = false,
+                        onClick = { showNewProjectDialog = true },
+                        label = { Text("+ 新建项目", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = { Icon(Icons.Filled.CreateNewFolder, null, Modifier.size(16.dp)) },
+                    )
                 }
             }
 
@@ -187,6 +225,61 @@ fun HomeScreen(
         ) {
             HostSwitcher(repo)
         }
+    }
+
+    if (showNewProjectDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewProjectDialog = false },
+            title = { Text("新建项目") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = newProjectName,
+                        onValueChange = { newProjectName = it },
+                        label = { Text("项目名称") },
+                        placeholder = { Text("例如：我的项目") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = newProjectPath,
+                        onValueChange = { newProjectPath = it },
+                        label = { Text("项目路径") },
+                        placeholder = { Text("例如：/Users/leo/projects/my-project") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (newProjectName.isNotBlank() && newProjectPath.isNotBlank()) {
+                            repo.createProject(newProjectName, newProjectPath) { result ->
+                                result.onSuccess { project ->
+                                    selectedProject = project
+                                    repo.openProject(project)
+                                    newProjectName = ""
+                                    newProjectPath = ""
+                                    showNewProjectDialog = false
+                                }.onFailure { error ->
+                                    // 错误处理：显示通知
+                                    showNewProjectDialog = false
+                                }
+                            }
+                        }
+                    },
+                    enabled = newProjectName.isNotBlank() && newProjectPath.isNotBlank(),
+                ) {
+                    Text("创建")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewProjectDialog = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 }
 

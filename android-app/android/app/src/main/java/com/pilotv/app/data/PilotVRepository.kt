@@ -320,6 +320,17 @@ class PilotVRepository(context: Context) {
         }
     }
 
+    fun createProject(name: String, path: String, onResult: (Result<Project>) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                val project = client?.createProject(name, path) ?: throw ApiException("未连接宿主")
+                _projects.value = _projects.value + project
+                project
+            }
+            onResult(result)
+        }
+    }
+
     fun openSession(session: SessionSummary) {
         _current.value = session
         _messages.value = emptyList()

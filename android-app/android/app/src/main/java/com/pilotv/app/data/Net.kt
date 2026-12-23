@@ -185,6 +185,19 @@ class PilotVClient(
         }
     }
 
+    suspend fun createProject(name: String, path: String): Project = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("name", name)
+            put("path", path)
+        }
+        val payload = execute(request("/api/projects", "POST", body))
+        Project(
+            name = payload.str("name") ?: name,
+            path = payload.str("path", "fullPath", "full_path") ?: path,
+            sessionCount = payload.int("sessionCount", "session_count") ?: 0,
+        )
+    }
+
     suspend fun sessions(project: Project, limit: Int = 30): List<SessionSummary> = withContext(Dispatchers.IO) {
         val encoded = android.net.Uri.encode(project.name)
         val payload = execute(request("/api/projects/$encoded/sessions?limit=$limit&offset=0"))
