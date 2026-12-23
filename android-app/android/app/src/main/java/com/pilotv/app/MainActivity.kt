@@ -18,6 +18,7 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -56,6 +57,7 @@ import com.pilotv.app.ui.PairScreen
 import com.pilotv.app.ui.PilotVTheme
 import com.pilotv.app.ui.RoomsScreen
 import com.pilotv.app.ui.SettingsScreen
+import com.pilotv.app.ui.WebScreen
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -112,6 +114,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class Route(val label: String, val icon: ImageVector) {
+    Web("网页", Icons.Outlined.Language),
     Home("会话", Icons.Outlined.Home),
     Approvals("授权", Icons.Outlined.CheckCircle),
     Rooms("房间", Icons.Outlined.Forum),
@@ -139,7 +142,7 @@ private fun PilotVHost(
                 "rooms" -> Route.Rooms
                 "artifacts" -> Route.Artifacts
                 "settings" -> Route.Settings
-                else -> Route.Home
+                else -> Route.Web
             }
         )
     }
@@ -176,6 +179,7 @@ private fun PilotVHost(
         } else {
             val content: @Composable () -> Unit = {
                 when (route) {
+                    Route.Web -> WebScreen(repo, onLightMode = { route = Route.Home })
                     Route.Home -> if (wide) {
                         Row(Modifier.fillMaxSize()) {
                             Box(Modifier.width(350.dp)) {

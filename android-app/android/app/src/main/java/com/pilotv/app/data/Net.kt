@@ -464,6 +464,7 @@ class PilotVClient(
             .url(url("/api/artifacts/voice/transcribe"))
             .header("Authorization", "Bearer ${host.token}")
             .header("Accept", "application/json")
+            .apply { if (host.deviceOrigin.isNotBlank()) header("X-PilotV-Device", host.deviceOrigin) }
             .post(body)
             .build()
         val payload = execute(req)
@@ -476,6 +477,7 @@ class PilotVClient(
             .url(full)
             .header("Authorization", "Bearer ${host.token}")
             .header("Accept", "audio/*")
+            .apply { if (host.deviceOrigin.isNotBlank()) header("X-PilotV-Device", host.deviceOrigin) }
             .get()
             .build()
         http.newCall(req).execute().use { response ->

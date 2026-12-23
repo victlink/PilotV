@@ -28,14 +28,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.ImageLoader
 import coil.compose.AsyncImage
 import com.pilotv.app.data.ArtifactFilter
+import com.pilotv.app.data.HttpClients
 import com.pilotv.app.data.PilotVRepository
 
 /**
@@ -46,6 +50,25 @@ import com.pilotv.app.data.PilotVRepository
 fun ArtifactsScreen(repo: PilotVRepository) {
     val page by repo.artifactPage.collectAsStateWithLifecycle()
     val filter by repo.artifactFilter.collectAsStateWithLifecycle()
+    val book by repo.book.collectAsStateWithLifecycle()
+    val host = book.hosts.firstOrNull { it.id == book.activeId }
+    val context = LocalContext.current
+    // 缩略图接口受 @_guard 保护，必须带 Bearer 与设备路由头，否则手机远程访问一律 401。
+    val imageLoader = remember(host?.id, host?.token, host?.deviceOrigin, host?.origin, context) {
+        if (host == null) ImageLoader(context) else runCatching {
+            val endpoint = host.candidates.firstOrNull { it.origin == host.origin } ?: host.candidates.first()
+            val http = HttpClients.build(endpoint.origin, endpoint.pinnedSha256).newBuilder()
+                .addInterceptor { chain ->
+                    val request = chain.request().newBuilder()
+                        .header("Authorization", "Bearer ${host.token}")
+                        .apply { if (host.deviceOrigin.isNotBlank()) header("X-PilotV-Device", host.deviceOrigin) }
+                        .build()
+                    chain.proceed(request)
+                }
+                .build()
+            ImageLoader.Builder(context).okHttpClient(http).build()
+        }.getOrDefault(ImageLoader(context))
+    }
 
     fun update(next: ArtifactFilter) = repo.setArtifactFilter(next)
 
@@ -142,6 +165,7 @@ fun ArtifactsScreen(repo: PilotVRepository) {
                         ) {
                             AsyncImage(
                                 model = item.previewUrl,
+                                imageLoader = imageLoader,
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
