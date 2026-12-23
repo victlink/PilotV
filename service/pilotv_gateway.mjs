@@ -864,6 +864,36 @@ export function createGateway(config) {
       return;
     }
 
+    // 更新检查 API：返回当前版本和是否有更新
+    if (url.pathname === '/api/update/info') {
+      const currentVersion = '1.0.0'; // TODO: 从 package.json 或版本文件读取
+      const latestVersion = '1.0.0'; // TODO: 从远程或本地版本文件读取
+      const hasUpdate = currentVersion !== latestVersion;
+      return sendJson(response, 200, {
+        current: currentVersion,
+        latest: latestVersion,
+        hasUpdate,
+        downloadUrl: hasUpdate ? '/download/pilotv-update.apk' : null,
+      });
+    }
+
+    // 更新下载 API：返回 APK 文件
+    if (url.pathname === '/api/update/download') {
+      const apkPath = path.join(downloadDir, 'pilotv-update.apk');
+      fs.stat(apkPath, (error, stat) => {
+        if (error || !stat.isFile()) {
+          response.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+          response.end(JSON.stringify({ error: '更新包尚未上传' }));
+          return;
+        }
+        sendFile(response, apkPath, {
+          'content-disposition': 'attachment; filename="pilotv-update.apk"',
+          'content-type': 'application/vnd.android.package-archive',
+        });
+      });
+      return;
+    }
+
     const file = resolveStaticFile(distDir, url.pathname);
     if (!file) { response.writeHead(400); response.end('bad path'); return; }
     if (file.endsWith(path.sep + 'index.html')) { sendFile(response, file); return; }

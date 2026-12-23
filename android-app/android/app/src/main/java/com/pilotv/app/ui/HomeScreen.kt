@@ -1,5 +1,9 @@
 package com.pilotv.app.ui
 
+import android.app.DownloadManager
+import android.content.Context
+import android.net.Uri
+import android.os.Environment
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,11 +72,15 @@ fun HomeScreen(
     val projects by repo.projects.collectAsStateWithLifecycle()
     val sessions by repo.sessions.collectAsStateWithLifecycle()
     val approvals by repo.approvals.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     var selectedProject by remember { mutableStateOf<Project?>(null) }
     var sheet by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var newProjectName by remember { mutableStateOf("") }
     var newProjectPath by remember { mutableStateOf("") }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<String?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
     val active = book.hosts.firstOrNull { it.id == book.activeId }
 
     Scaffold(
@@ -117,6 +127,16 @@ fun HomeScreen(
                             }
                             Box(Modifier.size(6.dp).background(dot, RoundedCornerShape(50)))
                         }
+                    }
+                    IconButton(onClick = {
+                        isCheckingUpdate = true
+                        repo.checkUpdate { result ->
+                            updateInfo = result
+                            showUpdateDialog = true
+                            isCheckingUpdate = false
+                        }
+                    }) {
+                        Icon(Icons.Filled.SystemUpdate, "检查更新", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     IconButton(onClick = { repo.refreshAll() }) {
                         Icon(Icons.Filled.Refresh, "刷新", tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -277,6 +297,59 @@ fun HomeScreen(
             dismissButton = {
                 TextButton(onClick = { showNewProjectDialog = false }) {
                     Text("取消")
+                }
+            },
+        )
+    }
+
+    if (showUpdateDialog) {
+        AlertDialog(
+            onDismissRequest = { showUpdateDialog = false },
+            title = { Text("检查更新") },
+            text = {
+                Column {
+                    if (isCheckingUpdate) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Text("正在检查更新...")
+                        }
+                    } else {
+                        Text(updateInfo ?: "未知状态")
+                    }
+                }
+            },
+            confirmButton = {
+                if (!isCheckingUpdate && updateInfo?.contains("有可用更新") == true) {
+                    TextButton(
+                        onClick = {
+                            // 下载更新
+                            val downloadUrl = "${active?.origin ?: ""}/api/update/download"
+                            val request = DownloadManager.Request(Uri.parse(downloadUrl))
+                                .setTitle("PilotV 更新")
+                                .setDescription("正在下载最新版本...")
+                                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "pilotv-update.apk")
+                            
+                            val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                            downloadManager.enqueue(request)
+                            
+                            showUpdateDialog = false
+                        }
+                    ) {
+                        Text("下载更新")
+                    }
+                } else {
+                    TextButton(onClick = { showUpdateDialog = false }) {
+                        Text("关闭")
+                    }
+                }
+            },
+            dismissButton = {
+                if (!isCheckingUpdate) {
+                    TextButton(onClick = { showUpdateDialog = false }) {
+                        Text("取消")
+                    }
                 }
             },
         )
