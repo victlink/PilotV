@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import DeviceSettingsDialog from './DeviceSettingsDialog';
 import type { Device } from './deviceRegistry';
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); delete window.PilotVApp; });
 
 const devices: Device[] = [
   { name: 'marc-linux-pc', origin: 'http://100.72.0.111:3001' },
@@ -123,5 +123,21 @@ describe('设备设置悬浮窗', () => {
     setup();
     const marked = screen.getByText('预置').closest('li');
     expect(marked?.textContent).toContain('marc-linux-pc');
+  });
+
+  it('浏览器里没有原生扫码桥，不出现扫码添加', () => {
+    setup();
+    expect(screen.queryByText('扫码添加')).toBeNull();
+  });
+
+  it('App 壳注入 PilotVApp 后，增加设备里能点扫码添加', () => {
+    const startScan = vi.fn();
+    window.PilotVApp = { startScan };
+    setup({ mode: 'add' });
+    const button = screen.getByText('扫码添加');
+    expect(button).toBeTruthy();
+    fireEvent.click(button);
+    expect(startScan).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/已打开相机/)).toBeTruthy();
   });
 });

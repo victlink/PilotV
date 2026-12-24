@@ -6,10 +6,13 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -19,40 +22,20 @@ import android.webkit.WebViewClient
 import android.webkit.SslErrorHandler
 import android.widget.FrameLayout
 import android.widget.Toast
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.pilotv.app.MainActivity
 import com.pilotv.app.data.CertFingerprint
@@ -70,6 +53,9 @@ import java.util.Date
  * 3. 文件选择 / 摄像头 / 麦克风 / 下载等 WebChrome 能力；
  * 4. 通知仍由 PilotVApp 的 EventService 在后台独立维持。
  *
+ * 不额外叠加任何悬浮按钮或自定义菜单：界面、设备选择、扫码添加入口全部来自官方 UI。
+ * 官方 UI 的「增加设备 -> 扫码添加」通过 JS 桥 window.PilotVApp.startScan() 调起原生扫码配对。
+ *
  * 项目团队（指挥/执行/审查/监督/巡检）、审核、任务等所有业务界面都来自官方 UI，
  * 不再在客户端复刻，因此不存在 Web/App 功能漂移。
  */
@@ -77,16 +63,12 @@ import java.util.Date
 fun WebViewScreen(
     host: Host,
     onAddHost: () -> Unit,
-    onSwitchHost: (String) -> Unit,
-    otherHosts: List<Host>,
 ) {
     val context = LocalContext.current
     var webView by remember { mutableStateOf<WebView?>(null) }
     var cleanupFullscreen by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var menuOpen by remember { mutableStateOf(false) }
-    var desktopMode by remember { mutableStateOf(false) }
     var fileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
-    var pageTitle by remember { mutableStateOf("") }
+    val currentOnAddHost by rememberUpdatedState(onAddHost)
 
     val fileChooser = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -139,8 +121,16 @@ fun WebViewScreen(
                         }
                     }
                     cleanupFullscreen = { hideCustomView() }
-                    configureSettings(this, desktopMode)
+                    configureSettings(this)
                     val currentWebView = this
+                    // 官方 UI「增加设备 -> 扫码添加」的唯一原生入口。
+                    // JS 桥回调运行在后台线程，切回主线程再改 Compose 状态。
+                    addJavascriptInterface(
+                        AppScanBridge {
+                            Handler(Looper.getMainLooper()).post { currentOnAddHost() }
+                        },
+                        "PilotVApp",
+                    )
                     CookieManager.getInstance().apply {
                         setAcceptCookie(true)
                         setAcceptThirdPartyCookies(currentWebView, true)
@@ -173,7 +163,7 @@ fun WebViewScreen(
                         ): Boolean {
                             val target = request?.url?.toString() ?: return false
                             if (target.startsWith("pilotv://", ignoreCase = true)) {
-                                onAddHost()
+                                currentOnAddHost()
                                 return true
                             }
                             val origin = host.origin.trimEnd('/')
@@ -186,7 +176,6 @@ fun WebViewScreen(
                         }
 
                         override fun onPageFinished(view: WebView?, loadedUrl: String?) {
-                            pageTitle = view?.title.orEmpty()
                             if (!tokenInjected) {
                                 tokenInjected = true
                                 injectAuthToken(view, host)
@@ -270,78 +259,36 @@ fun WebViewScreen(
             },
             update = { view ->
                 webView = view
-                configureSettings(view, desktopMode)
                 if (view.url != url) view.loadUrl(url)
             },
         )
-
-        // 悬浮菜单：不占官方 UI 的布局高度，避免和移动端侧栏/底部栏冲突。
-        FloatingActionButton(
-            onClick = { menuOpen = true },
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .windowInsetsPadding(WindowInsets.statusBars)
-                .padding(12.dp)
-                .size(42.dp),
-            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            shape = CircleShape,
-        ) {
-            Icon(Icons.Outlined.MoreVert, contentDescription = "PilotV 菜单")
-        }
-
-        DropdownMenu(
-            expanded = menuOpen,
-            onDismissRequest = { menuOpen = false },
-            modifier = Modifier.background(MaterialTheme.colorScheme.surface),
-        ) {
-            DropdownMenuItem(
-                text = { Text("刷新") },
-                onClick = { menuOpen = false; webView?.reload() },
-            )
-            DropdownMenuItem(
-                text = { Text(if (desktopMode) "切回移动视图" else "桌面视图（完整侧栏）") },
-                onClick = {
-                    menuOpen = false
-                    desktopMode = !desktopMode
-                    webView?.let { configureSettings(it, desktopMode) }
-                    webView?.reload()
-                },
-            )
-            otherHosts.forEach { item ->
-                DropdownMenuItem(
-                    text = { Text("切换宿主：${item.name}") },
-                    onClick = { menuOpen = false; onSwitchHost(item.id) },
-                )
-            }
-            DropdownMenuItem(
-                text = { Text("扫码 / 添加宿主") },
-                onClick = { menuOpen = false; onAddHost() },
-            )
-            if (pageTitle.isNotBlank()) {
-                DropdownMenuItem(
-                    text = { Text("当前：${pageTitle.take(28)}", color = Color.Gray) },
-                    onClick = { menuOpen = false },
-                    enabled = false,
-                )
-            }
-        }
     }
+}
+
+/** JS 桥对象：方法名与官方 UI 里 pilotvNative.ts 调用的 window.PilotVApp.startScan 对应。 */
+class AppScanBridge(private val onScan: () -> Unit) {
+    @JavascriptInterface
+    fun startScan() = onScan()
 }
 
 /** 官方 UI 的 WS 与 REST 都读 localStorage 中的 token；用配对凭据免掉二次登录。 */
 private fun injectAuthToken(view: WebView?, host: Host) {
     val token = host.token.ifBlank { return }
     val safeToken = JSONObject.quote(token)
+    // Web 端按「当前后端 origin」（pilotvRuntime.activeBackendOrigin）存令牌：
+    // 用 ?d= 指定了设备时是设备源地址，否则是页面自身 origin。两者都写一份，刷新后必命中。
+    val keyOrigin = host.deviceOrigin.ifBlank { host.origin }
+    val safeOrigin = JSONObject.quote(keyOrigin.trimEnd('/'))
     val js = """
       (function(){
         try {
-          localStorage.setItem('auth-token', $safeToken);
-          var key = window.location.origin;
+          var t = $safeToken, o = $safeOrigin;
           var map = {};
           try { map = JSON.parse(localStorage.getItem('pilotdeck-tokens') || '{}') || {}; } catch(e) {}
-          map[key] = $safeToken;
+          map[o] = t;
+          map[window.location.origin] = t;
           localStorage.setItem('pilotdeck-tokens', JSON.stringify(map));
+          if (!localStorage.getItem('auth-token')) localStorage.setItem('auth-token', t);
         } catch(e) {}
       })();
     """.trimIndent()
@@ -356,7 +303,7 @@ private fun buildWebUrl(host: Host): String {
 }
 
 @SuppressLint("SetJavaScriptEnabled")
-private fun configureSettings(view: WebView, desktopMode: Boolean) {
+private fun configureSettings(view: WebView) {
     view.settings.apply {
         javaScriptEnabled = true
         domStorageEnabled = true
@@ -369,10 +316,7 @@ private fun configureSettings(view: WebView, desktopMode: Boolean) {
         setSupportZoom(false)
         builtInZoomControls = false
         displayZoomControls = false
-        userAgentString = if (desktopMode) {
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        } else {
+        userAgentString =
             "Mozilla/5.0 (Linux; Android 13; PilotV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-        }
     }
 }

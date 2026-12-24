@@ -10,3 +10,8 @@
 
 # ZXing 用反射读取部分配置
 -keep class com.google.zxing.** { *; }
+
+# @JavascriptInterface 方法通过反射暴露给 WebView，release 混淆必须保留
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

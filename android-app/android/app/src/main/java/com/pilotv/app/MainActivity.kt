@@ -161,12 +161,12 @@ private fun PilotVHost(
     }
 
     Box(Modifier.fillMaxSize()) {
-        if (activeHost == null || pairing) {
+        if (activeHost == null) {
             PairScreen(
                 repo = repo,
                 deviceName = deviceName,
                 onPaired = { pairing = false },
-                onCancel = if (activeHost != null) ({ pairing = false }) else null,
+                onCancel = null,
                 initialLink = deepLink,
                 onInitialLinkConsumed = onDeepLinkHandled,
             )
@@ -174,10 +174,22 @@ private fun PilotVHost(
             androidx.compose.runtime.key(activeHost.id, activeHost.origin) {
                 WebViewScreen(
                     host = activeHost,
-                    otherHosts = book.hosts.filter { it.id != activeHost.id },
                     onAddHost = { pairing = true },
-                    onSwitchHost = { id -> repo.setActiveHost(id) },
                 )
+            }
+            // 扫码 / 添加宿主以整屏浮层盖在 WebView 上：取消后 Web 页面保持原状，
+            // 配对成功则 activeHost 变更，key 触发重载到新宿主。
+            if (pairing) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    PairScreen(
+                        repo = repo,
+                        deviceName = deviceName,
+                        onPaired = { pairing = false },
+                        onCancel = { pairing = false },
+                        initialLink = deepLink,
+                        onInitialLinkConsumed = onDeepLinkHandled,
+                    )
+                }
             }
         }
         SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter))

@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Pencil, Plus, Trash2, X } from 'lucide-react';
+import { Pencil, Plus, QrCode, Trash2, X } from 'lucide-react';
 import { validateDevice, type Device } from './deviceRegistry';
+import { nativeScanAvailable, startNativeScan } from './pilotvNative';
 
 type Draft = { origin: string | null; name: string; address: string };
 
@@ -47,6 +48,16 @@ export default function DeviceSettingsDialog({ devices, presetOrigins, mode = 'a
   // 用户正是要照着它改完再存一次，中途把它撤掉等于重新变回「保存了但没变」。
   // 本地校验的错排前面——那是这一下输入的问题，比上一次的保存失败更要紧。
   const message = error || commitError;
+  // App 壳（WebView）里才有原生扫码；浏览器里这个入口不渲染。
+  const canScan = nativeScanAvailable();
+  const [scanRequested, setScanRequested] = useState(false);
+  // 原生扫码浮层关掉回到 WebView 时会重新聚焦，把「已打开相机」提示收回。
+  useEffect(() => {
+    if (!scanRequested) return;
+    const reset = () => setScanRequested(false);
+    window.addEventListener('focus', reset);
+    return () => window.removeEventListener('focus', reset);
+  }, [scanRequested]);
 
   // onClose 是父组件传的内联箭头，每次渲染都是新函数。要是把它放进下面那个
   // effect 的依赖里，上层每收到一条推送重渲染一次，这个 effect 就重跑一轮：
@@ -135,11 +146,21 @@ export default function DeviceSettingsDialog({ devices, presetOrigins, mode = 'a
             {message && <p role="alert" className="rounded-md bg-destructive/10 p-3 text-destructive">{message}</p>}
           </form>
           <p id={hintId} className="mt-3 text-xs text-muted-foreground">仅本浏览器保存名称与地址，不保存密码或 Token。切换设备会打开目标网页并使用其独立登录态。</p>
+          {canScan && <p className="mt-2 text-xs text-muted-foreground" role="status">
+            {scanRequested
+              ? '已打开相机：对准电脑上的 PilotV 配对二维码，配对成功后自动切到新设备。'
+              : '已连接 App：也可以点「扫码添加」，直接扫电脑上的 PilotV 配对二维码。'}
+          </p>}
         </div>
 
         <footer className="flex items-center justify-between gap-2 border-t border-border bg-muted/30 px-5 py-3">
-          <button type="button" onClick={() => { setDraft({ origin: null, name: '', address: '' }); setError(''); nameField.current?.focus(); }}
-            className="inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-sm font-medium text-muted-foreground hover:bg-accent"><Plus className="h-4 w-4" />新增</button>
+          <div className="flex items-center gap-1">
+            <button type="button" onClick={() => { setDraft({ origin: null, name: '', address: '' }); setError(''); nameField.current?.focus(); }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-sm font-medium text-muted-foreground hover:bg-accent"><Plus className="h-4 w-4" />新增</button>
+            {canScan && <button type="button" aria-label="扫码添加设备"
+              onClick={() => { setScanRequested(startNativeScan()); }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-sm font-medium text-muted-foreground hover:bg-accent"><QrCode className="h-4 w-4" />扫码添加</button>}
+          </div>
           <div className="flex items-center gap-2">
             <button type="button" onClick={onClose} className="h-9 shrink-0 rounded-md border border-border bg-background px-3 text-sm font-medium text-foreground hover:bg-accent">取消</button>
             <button type="submit" form="pd-device-settings-form"

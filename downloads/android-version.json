@@ -1,9 +1,9 @@
 {
-  "versionName": "0.6.1",
-  "versionCode": 18,
+  "versionName": "0.6.2",
+  "versionCode": 19,
   "apk": "pilotv-android-latest.apk",
-  "sha256": "a431fff05f1a69bf3b11f47c376924a38e0a046adcdcc763f70799b776136898",
-  "size": 2293219,
-  "notes": "连接后沉浸式全屏：隐藏安卓系统顶栏，全屏画面与悬浮菜单置于最前端，不再被系统状态栏遮挡",
+  "sha256": "3ca5eadf49064bf9e6cba401cbe1b7993839dfee606de992c15b100d1bdce935",
+  "size": 2276779,
+  "notes": "去掉右上角悬浮菜单，App 与 Web 界面完全一致；设备选择「增加设备」新增「扫码添加」，App 内直接调起原生扫码配对",
   "updatedAt": "2026-12-24"
 }
