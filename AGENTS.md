@@ -6,7 +6,7 @@ git 是两边唯一的同步媒介——不通过复制目录、不通过另建�
 ## 唯一工作目录
 
 - 本机代码树：`C:\Users\music\projects\pilotv`（本文件所在目录）
-- NAS 对应目录：`/vol3/1000/Work/00/PilotV`
+- NAS 主仓：`/vol1/1000/Project/PilotV`（唯一主仓，2026-12-24 起；旧的 `/vol3/1000/Work/00/PilotV` 硬盘已卸载作废）
 - `C:\Users\music\Documents\Work\PilotV` 只有 README 等文档、**没有 .git，不是代码树**，不要在那里改代码，也不要把它当项目打开。
 
 ## 开工与收工
@@ -26,8 +26,15 @@ git 是两边唯一的同步媒介——不通过复制目录、不通过另建�
 ## 提交与推送
 
 - 小步提交，提交信息写清楚改了什么、为谁改的。
-- 本机密钥未注册 GitHub，**本机不能 push 到 `origin`**；对外推送统一在 NAS 侧执行。
-- remote：`origin` = GitHub，`nas` = NAS 主仓，`hub` = NAS 裸仓中转。判断本机是否落后，先 `git fetch nas` 再看，不要凭本地 `origin/main` 旧引用判断。
+- 本机唯一远端 `origin` = `ssh://Marc@nas/vol1/1000/Project/PilotV`（NAS 主仓），本机可直接 `git push origin main` / `git fetch origin`。
+- GitHub 同步在 NAS 侧做：SSH 到 NAS 后在主仓执行 `git push github main`（本机密钥未注册 GitHub）。
+- 旧的 `nas`（/vol3 路径）、`hub`（NAS 裸仓中转）已作废移除；判断是否落后先 `git fetch origin` 再看，不要凭过期的远端引用判断。
+
+## APK 分发规则
+
+- `*.apk` 与构建目录被 gitignore（`android-app/.gitignore` 的 `**/build/` + `*.apk`），构建产物永远不进 git——push/fetch 看不到是正常的。
+- APK 更新统一放到 NAS `/vol1/1000/Project/PilotV/downloads/`（该目录在仓内且不被 ignore，作为分发点）。
+- 更新流程：本机构建（如 `./gradlew assembleRelease`）→ scp 最新签名包（如 `pilotv-latest-signed.apk`）到 NAS `downloads/` → 可选 commit+push origin。
 
 ## 环境注意事项
 
