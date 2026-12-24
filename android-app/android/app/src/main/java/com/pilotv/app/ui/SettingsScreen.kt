@@ -46,7 +46,6 @@ import com.pilotv.app.data.SettingsSection
 fun SettingsScreen(repo: PilotVRepository, onAddHost: () -> Unit) {
     val book by repo.book.collectAsStateWithLifecycle()
     val link by repo.link.collectAsStateWithLifecycle()
-    var updateText by remember { mutableStateOf("") }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -88,24 +87,7 @@ fun SettingsScreen(repo: PilotVRepository, onAddHost: () -> Unit) {
             }
 
             Spacer(Modifier.height(4.dp))
-            Panel(Modifier.fillMaxWidth()) {
-                Column {
-                    Text("宿主更新", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "客户端不自己改宿主代码。这里查的是宿主已有的 /api/update，应用更新仍在桌面端完成。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Button(onClick = { repo.checkUpdate { updateText = it } }) { Text("检查更新") }
-                        if (updateText.isNotBlank()) {
-                            Text(updateText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-            }
+            AppUpdatePanel(repo)
 
             Panel(Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -136,7 +118,7 @@ private val WEB_SETTINGS = listOf(
     SettingsSection("memory", "记忆概览", "/api/memory/overview", "agent 记忆索引状态"),
     SettingsSection("usage", "用量", "/api/usage", "模型调用统计"),
     SettingsSection("gateway", "网关状态", "/api/gateway/status", "已接入的通道与状态"),
-    SettingsSection("update", "更新信息", "/api/update/info", "宿主版本与可用更新"),
+    SettingsSection("update", "宿主更新信息", "/api/update/info", "桌面端宿主版本（安卓客户端更新见上方卡片）"),
 )
 
 @Composable

@@ -1,5 +1,8 @@
 package com.pilotv.app.ui
 
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -29,6 +32,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -95,10 +100,12 @@ fun ChatScreen(
     }
 
     fun submit() {
-        val text = draft
-        if (text.isBlank()) return
+        val text = draft.trim()
+        val files = pendingFiles.map { it.file }
+        if (text.isEmpty() && files.isEmpty()) return
         draft = ""
-        if (isNewSession && projectPath != null) repo.startNewSession(projectPath, text) else repo.send(text)
+        pendingFiles = emptyList()
+        if (isNewSession && projectPath != null) repo.startNewSession(projectPath, text, files) else repo.send(text, files)
     }
 
     Scaffold(
@@ -152,11 +159,41 @@ fun ChatScreen(
         bottomBar = {
             Surface(color = MaterialTheme.colorScheme.background) {
                 Column(Modifier.imePadding().navigationBarsPadding()) {
+                    if (pendingFiles.isNotEmpty()) {
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            pendingFiles.forEach { item ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(start = 8.dp, end = 2.dp),
+                                    ) {
+                                        Text(item.name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        IconButton(
+                                            onClick = { pendingFiles = pendingFiles.filterNot { it === item } },
+                                            modifier = Modifier.size(24.dp),
+                                        ) {
+                                            Icon(Icons.Filled.Close, "移除附件", modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        IconButton(onClick = { attachPicker.launch(arrayOf("*/*")) }, modifier = Modifier.size(46.dp)) {
+                            Icon(Icons.Filled.AttachFile, "导入文件")
+                        }
                         OutlinedTextField(
                             value = draft,
                             onValueChange = { draft = it },
@@ -169,7 +206,7 @@ fun ChatScreen(
                         )
                         IconButton(
                             onClick = ::submit,
-                            enabled = draft.isNotBlank(),
+                            enabled = draft.isNotBlank() || pendingFiles.isNotEmpty(),
                             modifier = Modifier
                                 .size(46.dp)
                                 .background(PilotOrange, RoundedCornerShape(14.dp)),

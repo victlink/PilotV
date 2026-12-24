@@ -31,6 +31,7 @@ import com.pilotv.app.data.FieldReader.int
 import com.pilotv.app.data.FieldReader.long
 import com.pilotv.app.data.FieldReader.obj
 import com.pilotv.app.data.FieldReader.str
+import com.pilotv.app.BuildConfig
 
 class ApiException(message: String, val status: Int = 0, val code: String? = null) : Exception(message)
 
@@ -288,6 +289,47 @@ class PilotVClient(
     }
 
     suspend fun updateInfo(): JsonObject = withContext(Dispatchers.IO) { execute(request("/api/update/info")) }
+
+    /** 安卓客户端更新清单：带上当前版本，让网关算出是否有新版。 */
+    suspend fun androidUpdateInfo(): JsonObject = withContext(Dispatchers.IO) {
+        execute(request("/api/android/update/info?v=${BuildConfig.VERSION_NAME}&c=${BuildConfig.VERSION_CODE}"))
+    }
+
+    /** 带鉴权与设备路由下载 APK；读超时放宽到 2 分钟，避免慢网半途失败。 */
+    suspend fun downloadAndroidUpdate(
+        toFile: File,
+        path: String = "/api/android/update/download",
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): File = withContext(Dispatchers.IO) {
+        val full = if (path.startsWith("http://", true) || path.startsWith("https://", true)) path else url(path)
+        val req = Request.Builder().url(full)
+            .header("Authorization", "Bearer ${host.token}")
+            .header("Accept", "*/*")
+            .apply { if (host.deviceOrigin.isNotBlank()) header("X-PilotV-Device", host.deviceOrigin) }
+            .get()
+            .build()
+        val slow = http.newBuilder().readTimeout(120, TimeUnit.SECONDS).build()
+        slow.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) throw errorOf(response, response.body?.string().orEmpty())
+            val body = response.body ?: throw ApiException("更新包内容为空")
+            val total = body.contentLength()
+            toFile.parentFile?.mkdirs()
+            var written = 0L
+            toFile.outputStream().use { out ->
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        written += read
+                        onProgress(written, total)
+                    }
+                }
+            }
+            toFile
+        }
+    }
 
     /** 模型目录：Web 端 Composer 的同一个来源；defaultSelection 是服务器默认项。 */
     suspend fun models(): Pair<List<ModelOption>, ModelChoice?> = withContext(Dispatchers.IO) {
@@ -658,8 +700,8 @@ class PilotVClient(
             else if (!model.isNullOrBlank()) put("model", model)
             // WS 的 options.images / options.attachments 由 bridge submitTurn 直接消费
             // （uiImagesToAttachments + uiFilesToAttachments），与 HTTP 提交同一套字段，无需另发请求。
-            if (images.size() > 0) put("images", images)
-            if (attachments.size() > 0) put("attachments", attachments)
+            if (images.isNotEmpty()) put("images", images)
+            if (attachments.isNotEmpty()) put("attachments", attachments)
         }
         val frame = buildJsonObject {
             put("type", "pilotdeck-command")

@@ -1,0 +1,9 @@
+{
+  "versionName": "0.5.0",
+  "versionCode": 14,
+  "apk": "pilotv-android-latest.apk",
+  "sha256": "3dd2a37616605e0df6fa2ec42a71e9910e35c7b5ba6a56677b9a90e106857751",
+  "size": 2575899,
+  "notes": "完整 Web 模式（与浏览器功能一致）、设置页一键更新、聊天附件导入与多文件选择",
+  "updatedAt": "2026-12-24"
+}

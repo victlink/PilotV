@@ -2,6 +2,7 @@ package com.pilotv.app.data
 
 import android.content.Context
 import android.media.MediaPlayer
+import com.pilotv.app.BuildConfig
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +45,7 @@ sealed interface Alert {
  *  3. 通知与界面共用一个事件流：任务完成、待授权都只在一个地方判断一次。
  */
 class PilotVRepository(context: Context) {
+    private val appContext = context.applicationContext
     private val hostStore = HostStore(context)
     private val prefs = context.getSharedPreferences("pilotv-ui", Context.MODE_PRIVATE)
     private val voiceDir = File(context.cacheDir, "voice").apply { mkdirs() }
@@ -569,17 +571,45 @@ class PilotVRepository(context: Context) {
         }
     }
 
-    /** 更新检查走宿主已有的 /api/update/info，客户端只负责把结论说人话。 */
-    fun checkUpdate(onResult: (String) -> Unit) {
-        val api = client ?: run { onResult("还未连接宿主"); return }
+    /** 更新检查走网关 /api/android/update/info，版本清单来自 downloads/android-version.json。 */
+    fun checkUpdate(onInfo: (AndroidUpdateInfo) -> Unit, onError: (String) -> Unit) {
+        val api = client ?: run { onError("还未连接宿主，请先扫码配对"); return }
         scope.launch {
-            val text = runCatching {
-                val info = api.updateInfo()
-                val hasUpdate = info["hasUpdate"]?.toString()?.toBoolean() ?: false
-                val current = info["current"]?.toString()?.take(80).orEmpty()
-                if (hasUpdate) "有可用更新，可在桌面端「设置 → 更新」里应用" else "已是最新（$current）"
-            }.getOrElse { "查询失败：${it.message}" }
-            onResult(text)
+            runCatching {
+                AndroidUpdate.parse(
+                    api.androidUpdateInfo(),
+                    BuildConfig.VERSION_NAME,
+                    BuildConfig.VERSION_CODE,
+                )
+            }.onSuccess { info ->
+                if (info.latest.isBlank()) onError("宿主没有返回有效的版本信息")
+                else onInfo(info)
+            }.onFailure { onError("查询失败：${it.message}") }
+        }
+    }
+
+    /** 下载新 APK 并校验 sha256，成功后交给系统安装器（同签名覆盖安装）。 */
+    fun downloadUpdate(
+        info: AndroidUpdateInfo,
+        onProgress: (Long, Long) -> Unit,
+        onReady: (File) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        val api = client ?: run { onError("还未连接宿主，请先扫码配对"); return }
+        scope.launch {
+            runCatching {
+                val dir = File(appContext.cacheDir, "updates").apply { mkdirs() }
+                val apk = File(dir, "pilotv-${info.versionCode}.apk")
+                api.downloadAndroidUpdate(
+                    apk,
+                    info.downloadUrl.ifBlank { "/api/android/update/download" },
+                    onProgress,
+                )
+                if (!AndroidUpdate.verifySha256(apk, info.sha256)) {
+                    throw ApiException("安装包校验失败，请重新下载")
+                }
+                apk
+            }.onSuccess(onReady).onFailure { onError("下载失败：${it.message}") }
         }
     }
 

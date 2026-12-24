@@ -72,6 +72,7 @@ fun WebScreen(repo: PilotVRepository, onLightMode: () -> Unit) {
     var cleanupWebView by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingPermission by remember { mutableStateOf<PermissionRequest?>(null) }
     var pendingFileChooser by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -89,8 +90,9 @@ fun WebScreen(repo: PilotVRepository, onLightMode: () -> Unit) {
         }
         pendingPermission = null
     }
-    val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        pendingFileChooser?.onReceiveValue(if (uri != null) arrayOf(uri) else emptyArray())
+    // Web 端有批量导入/多附件选择，必须用 OpenMultipleDocuments 而不是单文件 GetContent。
+    val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        pendingFileChooser?.onReceiveValue(uris.toTypedArray())
         pendingFileChooser = null
     }
 
@@ -107,7 +109,7 @@ fun WebScreen(repo: PilotVRepository, onLightMode: () -> Unit) {
 
     fun openFileChooser(callback: ValueCallback<Array<Uri>>) {
         pendingFileChooser = callback
-        runCatching { fileLauncher.launch("*/*") }.onFailure {
+        runCatching { fileLauncher.launch(arrayOf("*/*")) }.onFailure {
             callback.onReceiveValue(emptyArray())
             pendingFileChooser = null
         }
@@ -155,9 +157,11 @@ fun WebScreen(repo: PilotVRepository, onLightMode: () -> Unit) {
                 IconButton(onClick = { reloadKey += 1 }) {
                     Icon(Icons.Filled.Refresh, "刷新网页", Modifier.size(18.dp))
                 }
+                TextButton(onClick = { showUpdateDialog = true }) { Text("更新") }
                 TextButton(onClick = onLightMode) { Text("轻量模式") }
             }
         }
+        if (showUpdateDialog) AppUpdateDialog(repo, onDismiss = { showUpdateDialog = false })
         val url = WebRuntime.entryUrl(host)
         androidx.compose.runtime.key(host.id, reloadKey) {
             AndroidView(

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 应用更新包只放在私有 cacheDir/updates，通过 FileProvider 临时授权给系统安装器。 -->
+    <cache-path name="updates" path="updates/" />
+</paths>

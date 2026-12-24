@@ -378,6 +378,95 @@ function sendFile(res, filePath, extraHeaders) {
   stream.pipe(res);
 }
 
+/** 比较 x.y.z 形式的版本号；无法解析时返回 0。 */
+export function compareVersions(a, b) {
+  const parse = value => String(value || '').split(/[-+]/)[0].split('.').map(part => Number(part) || 0);
+  const left = parse(a);
+  const right = parse(b);
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    const diff = (left[i] || 0) - (right[i] || 0);
+    if (diff !== 0) return Math.sign(diff);
+  }
+  return 0;
+}
+
+/**
+ * 安卓客户端版本清单在 downloads/android-version.json，APK 本体由同目录的
+ * pilotv-android-latest.apk 发出。构建脚本负责把两者同步，避免「文件名叫 latest
+ * 实际是旧包」这种事再次发生。
+ */
+async function readAndroidRelease(downloadDir) {
+  let manifest = null;
+  try {
+    manifest = JSON.parse(await fsp.readFile(path.join(downloadDir, 'android-version.json'), 'utf-8'));
+  } catch {
+    manifest = null;
+  }
+  const name = path.basename(String(manifest?.apk || 'pilotv-android-latest.apk'));
+  const apkPath = resolveDownloadFile(downloadDir, `/download/${name}`);
+  if (!apkPath) return null;
+  try {
+    const stat = await fsp.stat(apkPath);
+    if (!stat.isFile() || stat.size < 1000) return null;
+    return {
+      versionName: String(manifest?.versionName || '0.4.0'),
+      versionCode: Number(manifest?.versionCode) || 13,
+      apk: name,
+      apkPath,
+      size: stat.size,
+      sha256: String(manifest?.sha256 || ''),
+      notes: String(manifest?.notes || ''),
+      updatedAt: String(manifest?.updatedAt || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sendAndroidUpdateInfo(request, response, url, downloadDir) {
+  readAndroidRelease(downloadDir).then(release => {
+    if (!release) {
+      return sendJson(response, 404, { error: 'no-android-package', message: '暂无可用的安卓安装包' });
+    }
+    const clientVersion = String(url.searchParams.get('v') || url.searchParams.get('version') || '');
+    const rawCode = Number(url.searchParams.get('c') || url.searchParams.get('code') || '');
+    let hasUpdate = true;
+    if (Number.isFinite(rawCode) && rawCode > 0) {
+      hasUpdate = rawCode < release.versionCode;
+    } else if (clientVersion) {
+      hasUpdate = compareVersions(clientVersion, release.versionName) < 0;
+    }
+    return sendJson(response, 200, {
+      // current 保留给旧版客户端显示；语义为本机可提供的版本。
+      current: release.versionName,
+      latest: release.versionName,
+      versionCode: release.versionCode,
+      clientVersion,
+      hasUpdate,
+      downloadUrl: '/api/android/update/download',
+      directUrl: `/download/${release.apk}`,
+      apk: release.apk,
+      sha256: release.sha256,
+      size: release.size,
+      notes: release.notes,
+      updatedAt: release.updatedAt,
+    });
+  }).catch(() => sendJson(response, 500, { error: 'update-info-failed' }));
+}
+
+function sendAndroidUpdateApk(request, response, downloadDir) {
+  readAndroidRelease(downloadDir).then(release => {
+    if (!release) {
+      return sendJson(response, 404, { error: 'no-android-package', message: '暂无可用的安卓安装包' });
+    }
+    return sendFile(response, release.apkPath, {
+      'content-disposition': `attachment; filename="${release.apk}"`,
+      'content-type': 'application/vnd.android.package-archive',
+      ...(release.sha256 ? { 'x-pilotv-apk-sha256': release.sha256 } : {}),
+    });
+  }).catch(() => sendJson(response, 500, { error: 'update-download-failed' }));
+}
+
 /**
  * 长连接隧道（/ws、/shell）的空闲上限。
  *
@@ -784,6 +873,19 @@ export function createGateway(config) {
   const handleRequest = (request, response) => {
     const url = new URL(request.url, 'http://pilotv.local');
 
+    // 安卓客户端更新：必须在 classifyPath 的 backend 转发之前处理，
+    // 否则 /api/update/info 会被当成后端 API 转走，永远回不到这里。
+    // 桌面前端自己也调 /api/update/info 看宿主版本，因此安卓接口用独立路径
+    // /api/android/update/*；只有带 client/v/c 参数的旧版安卓请求才走安卓语义。
+    if (url.pathname === '/api/android/update/info'
+      || (url.pathname === '/api/update/info'
+        && (url.searchParams.has('client') || url.searchParams.has('v') || url.searchParams.has('c')))) {
+      return sendAndroidUpdateInfo(request, response, url, downloadDir);
+    }
+    if (url.pathname === '/api/android/update/download' || url.pathname === '/api/update/download') {
+      return sendAndroidUpdateApk(request, response, downloadDir);
+    }
+
     // 只有网关自己的设备管理接口才就地处理；扫码配对一律转发给当前设备的后端。
     if (registry && url.pathname.startsWith(PILOTV_API_PREFIX)
       && !url.pathname.startsWith(PILOTV_PAIR_PREFIX)) {
@@ -859,36 +961,6 @@ export function createGateway(config) {
         }
         sendFile(response, file, {
           'content-disposition': `attachment; filename="${path.basename(file)}"`,
-        });
-      });
-      return;
-    }
-
-    // 更新检查 API：返回当前版本和是否有更新
-    if (url.pathname === '/api/update/info') {
-      const currentVersion = '1.0.0'; // TODO: 从 package.json 或版本文件读取
-      const latestVersion = '1.0.0'; // TODO: 从远程或本地版本文件读取
-      const hasUpdate = currentVersion !== latestVersion;
-      return sendJson(response, 200, {
-        current: currentVersion,
-        latest: latestVersion,
-        hasUpdate,
-        downloadUrl: hasUpdate ? '/download/pilotv-update.apk' : null,
-      });
-    }
-
-    // 更新下载 API：返回 APK 文件
-    if (url.pathname === '/api/update/download') {
-      const apkPath = path.join(downloadDir, 'pilotv-update.apk');
-      fs.stat(apkPath, (error, stat) => {
-        if (error || !stat.isFile()) {
-          response.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-          response.end(JSON.stringify({ error: '更新包尚未上传' }));
-          return;
-        }
-        sendFile(response, apkPath, {
-          'content-disposition': 'attachment; filename="pilotv-update.apk"',
-          'content-type': 'application/vnd.android.package-archive',
         });
       });
       return;

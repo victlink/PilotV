@@ -9,9 +9,10 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
+import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import {
-  DEVICE_COOKIE, DEVICE_HEADER, ADMIN_COOKIE, adminTokenFor, claimRegistryLock, classifyPath, createGateway,
+  DEVICE_COOKIE, DEVICE_HEADER, ADMIN_COOKIE, adminTokenFor, claimRegistryLock, classifyPath, compareVersions, createGateway,
   injectRuntime, loadConfigFromEnv, normalizeOrigin, readTlsOptions,
   readCookie, readDevices, resolveArtifactsOrigin, resolveBackend, resolveDeviceParam, resolveWeknoraUrl,
   slugify, verifyAdmin,
@@ -1312,6 +1313,75 @@ test('/download 直接发安装包，拒绝子路径与穿目录', async () => {
     // 普通静态文件仍然照常工作，别把 /download 的拦截泄漏到其它路径。
     const index = await get('/');
     assert.equal(index.status, 200);
+  } finally {
+    await new Promise(resolve => { gateway.closeAllConnections(); gateway.close(resolve); });
+    await fsp.rm(root, { recursive: true, force: true });
+    await fsp.rm(distDir, { recursive: true, force: true });
+  }
+});
+
+// 安卓「设置里检查更新」必须拿到真实版本清单，而不是被 /api/ 代理转给后端。
+test('/api/android/update/info 与 download 由网关就地处理', async () => {
+  const distDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'pilotv-dist-'));
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'pilotv-upd-'));
+  const downloadDir = path.join(root, 'downloads');
+  await fsp.mkdir(downloadDir, { recursive: true });
+  await fsp.writeFile(path.join(distDir, 'index.html'), '<html><head><title>PilotV</title></head></html>');
+  const apk = Buffer.concat([Buffer.from('PK\u0003\u0004-pilotv-fake-apk-'), Buffer.alloc(2048, 0x41)]);
+  const sha256 = crypto.createHash('sha256').update(apk).digest('hex');
+  await fsp.writeFile(path.join(downloadDir, 'pilotv-android-latest.apk'), apk);
+  await fsp.writeFile(path.join(downloadDir, 'android-version.json'), JSON.stringify({
+    versionName: '0.5.0', versionCode: 14, apk: 'pilotv-android-latest.apk',
+    sha256, notes: '完整 Web 模式与设置页更新', updatedAt: '2026-12-24',
+  }));
+
+  const gateway = createGateway({
+    distDir,
+    downloadDir,
+    devices: [],
+    registry: null,
+    registryFile: path.join(root, 'devices.json'),
+    adminSecret: TEST_ADMIN_SECRET,
+    allowRegistryWrites: false,
+    defaultBackend: 'http://127.0.0.1:3001',
+    artifactsTarget: 'http://127.0.0.1:8799',
+    artifactsPerDevice: true,
+  });
+  await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+  const port = gateway.address().port;
+  const get = pathname => new Promise(resolve => {
+    http.get({ host: '127.0.0.1', port, path: pathname }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    }).on('error', error => resolve({ status: 0, body: Buffer.from(error.message) }));
+  });
+
+  try {
+    const older = await get('/api/android/update/info?v=0.4.0&c=13');
+    assert.equal(older.status, 200);
+    const info = JSON.parse(older.body.toString());
+    assert.equal(info.latest, '0.5.0');
+    assert.equal(info.versionCode, 14);
+    assert.equal(info.hasUpdate, true);
+    assert.equal(info.downloadUrl, '/api/android/update/download');
+    assert.equal(info.sha256, sha256);
+    assert.equal(info.size, apk.length);
+
+    const same = await get('/api/android/update/info?v=0.5.0&c=14');
+    assert.equal(JSON.parse(same.body.toString()).hasUpdate, false);
+
+    // 旧版客户端按 /api/update/info?v=&c= 查询，也应得到安卓版本信息。
+    const legacy = await get('/api/update/info?v=0.4.0&c=13');
+    assert.equal(JSON.parse(legacy.body.toString()).latest, '0.5.0');
+
+    const file = await get('/api/android/update/download');
+    assert.equal(file.status, 200);
+    assert.equal(file.body.toString('binary'), apk.toString('binary'));
+    assert.match(file.headers['content-type'], /android\.package-archive/);
+    assert.equal(file.headers['x-pilotv-apk-sha256'], sha256);
+    assert.ok(compareVersions('0.10.0', '0.9.0') > 0, '版本号按数值段比较');
+    assert.ok(compareVersions('0.4.0', '0.5.0') < 0);
   } finally {
     await new Promise(resolve => { gateway.closeAllConnections(); gateway.close(resolve); });
     await fsp.rm(root, { recursive: true, force: true });

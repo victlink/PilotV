@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 扫到码时震一下：手机常被静音，光靠提示音会让人以为「没反应」。 -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 在 App 设置里下载新 APK 后拉起系统安装器；同签名可直接覆盖旧版。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- 相机只是「扫码」这一个入口要用，粘贴/手输都能配对。
          不显式声明 required="false"，CAMERA 权限会让系统推断成「必须有摄像头」，
@@ -61,5 +63,15 @@
         <receiver
             android:name=".service.NotificationActionReceiver"
             android:exported="false" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

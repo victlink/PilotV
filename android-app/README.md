@@ -3,9 +3,14 @@
 扫码连接装在 Linux / Windows / macOS 上的 PilotV 宿主，然后在手机上收发会话、处理授权、
 看成果，并在「任务完成 / 等你授权」时收到通知。
 
-> **当前交付（v0.4.0）**：`versionCode=13`，默认进入**完整 Web 模式**——内嵌 WebView 直连宿主
-> 权威 Web UI，覆盖语音房间舞台与 OBS 输出、成果标注、全部设置页等与浏览器完全一致的功能；
+> **当前交付（v0.5.0）**：`versionCode=14`，默认进入**完整 Web 模式**——内嵌 WebView 直连宿主
+> 权威 Web UI，覆盖语音房间舞台与 OBS 输出、成果标注、聊天附件上传、全部设置页等与浏览器完全一致的功能；
 > 原生壳保留扫码配对、证书钉扎、多宿主切换、前台服务通知，导航里仍可切到原生「轻量模式」。
+> 「设置 → 应用更新」（以及 Web 模式顶栏「更新」）可检查宿主提供的最新 APK，一键下载校验并拉起系统安装器。
+> 宿主网关统一从 `/download/pilotv-android-latest.apk` 与 `/api/android/update/download` 发送这份包，
+> 版本信息见 `downloads/android-version.json`，避免再次出现「文件名叫 latest、实际是旧包」。
+>
+> **历史交付（v0.4.0）**：`versionCode=13`，首次引入完整 Web 模式。
 >
 > **历史交付（v0.3.0）**：`dist/PilotV-0.3.0.apk`（`versionCode=12`），在聊天里选模型、
 > 进语音房间（成员/发言顺序/文字/TTS 播放/话筒识别）、按类型/状态/agent 筛成果、
@@ -56,7 +61,7 @@
 | **调研：双平台一键安装与自动更新** | `docs/01-调研-双平台安装与自动更新.md` |
 | **客户端架构与协议** | `docs/02-客户端架构与协议.md` |
 | **安卓工程** | `android/`（Kotlin + Compose，Android Studio 直接打开） |
-| **装到手机上** | `PilotV-0.1.5.apk`（混淆后 2.4 MB，测试签名，**当前版本**）· 或让手机直接下载 `/download/pilotv-android-latest.apk` |
+| **装到手机上** | `downloads/PilotV-0.5.0.apk`（混淆后 2.5 MB，测试签名，**当前版本**）· 或让手机直接下载 `/download/pilotv-android-latest.apk`，也可以在 App「设置 → 应用更新」里一键升级 |
 | 只想扫一眼截图 | `prototype/preview-home.png` · `preview-chat.png` · `preview-tablet.png` |
 
 > 已归档到 NAS：`/vol4/1000/00/产物/PilotV/PilotV_安卓客户端_v0.1.0_20261109/`
