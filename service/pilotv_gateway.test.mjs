@@ -65,6 +65,8 @@ test('readCookie 只取自己那一个', () => {
 test('classifyPath 让成果台先于通用 /api', () => {
   assert.equal(classifyPath('/api/artifacts'), 'artifacts');
   assert.equal(classifyPath('/api/artifacts/abc'), 'artifacts');
+  assert.equal(classifyPath('/api/artifacts/rooms'), 'artifacts');
+  assert.equal(classifyPath('/api/artifacts/rooms/r1/messages'), 'artifacts');
   assert.equal(classifyPath('/artifacts-static/x.png'), 'artifacts');
   assert.equal(classifyPath('/rooms'), 'artifacts');
   assert.equal(classifyPath('/rooms/'), 'artifacts');
@@ -341,6 +343,96 @@ test('成果台路由跟着设备走，与通用 /api 分开', async () => {
     assert.equal(missing.status, 503);
     assert.equal(JSON.parse(missing.body).error, 'device-has-no-artifacts');
   });
+});
+
+test('群聊 rooms API 跟随当前设备，不再固定转发到本机房间服务', async () => {
+  const distDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'pilotv-rooms-'));
+  await fsp.writeFile(path.join(distDir, 'index.html'), '<html><head></head><body>ok</body></html>');
+  await fsp.writeFile(path.join(distDir, 'devices.json'), '{"devices":[]}');
+  const seen = [];
+  const fakeArtifacts = label => (req, res) => {
+    seen.push({
+      label,
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization || null,
+      cookie: req.headers.cookie || null,
+    });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ artifacts: label, url: req.url }));
+  };
+  const backendA = await listen(fakeBackend('A'));
+  const backendB = await listen(fakeBackend('B'));
+  const localConsole = await listen(fakeArtifacts('LOCAL-ARTIFACTS'));
+  const remoteConsole = await listen(fakeArtifacts('B-ARTIFACTS'));
+  const originA = `http://127.0.0.1:${backendA.port}`;
+  const originB = `http://127.0.0.1:${backendB.port}`;
+  const gateway = createGateway({
+    distDir,
+    devices: [
+      { name: '本机', origin: originA, backend: originA, artifactsPort: localConsole.port },
+      { name: 'B机', origin: originB, backend: originB, artifactsPort: remoteConsole.port },
+    ],
+    defaultBackend: originA,
+    artifactsTarget: `http://127.0.0.1:${localConsole.port}`,
+    artifactsPerDevice: true,
+    artifactsToken: 'gateway-artifacts-token',
+  });
+  await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+  const port = gateway.address().port;
+  const request = (method, pathname, headers) => new Promise(resolve => {
+    const req = http.request({ host: '127.0.0.1', port, path: pathname, method, headers }, res => {
+      let body = '';
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    req.on('error', error => resolve({ status: 0, body: error.message }));
+    req.end();
+  });
+  try {
+    // 默认（本机）仍然走本机成果台。
+    const local = await request('GET', '/api/artifacts/rooms');
+    assert.equal(local.status, 200);
+    assert.equal(JSON.parse(local.body).artifacts, 'LOCAL-ARTIFACTS');
+
+    // 切到 B 机：群聊列表/详情/消息/删除都跟着 B 机自己的成果台走。
+    // 前端 Sidebar 用 X-PilotV-Device 头，iframe / Cookie 场景用 pdv_backend Cookie，两种都要认。
+    for (const headers of [
+      { [DEVICE_HEADER]: originB },
+      { cookie: `${DEVICE_COOKIE}=${encodeURIComponent(originB)}` },
+    ]) {
+      const listed = await request('GET', '/api/artifacts/rooms', headers);
+      assert.equal(listed.status, 200);
+      assert.equal(JSON.parse(listed.body).artifacts, 'B-ARTIFACTS');
+      assert.equal(JSON.parse(listed.body).url, '/api/artifacts/rooms');
+
+      const messages = await request('GET', '/api/artifacts/rooms/room_1/messages', headers);
+      assert.equal(JSON.parse(messages.body).artifacts, 'B-ARTIFACTS');
+      assert.equal(JSON.parse(messages.body).url, '/api/artifacts/rooms/room_1/messages');
+
+      const created = await request('POST', '/api/artifacts/rooms', headers);
+      assert.equal(JSON.parse(created.body).artifacts, 'B-ARTIFACTS');
+    }
+
+    // /rooms 静态房间页和 rooms API 必须落在同一台设备的成果台，不能一个跟设备一个固定本机。
+    const page = await request('GET', '/rooms', { cookie: `${DEVICE_COOKIE}=${encodeURIComponent(originB)}` });
+    assert.equal(JSON.parse(page.body).artifacts, 'B-ARTIFACTS');
+    assert.equal(JSON.parse(page.body).url, '/rooms');
+
+    // 转发到成果台时不能把浏览器的 Cookie 带过去，Authorization 换成网关自己的令牌。
+    const remoteSeen = seen.filter(item => item.label === 'B-ARTIFACTS');
+    assert.ok(remoteSeen.length >= 4);
+    for (const item of remoteSeen) {
+      assert.equal(item.authorization, 'Bearer gateway-artifacts-token');
+      assert.equal(item.cookie, null);
+    }
+  } finally {
+    await new Promise(resolve => { gateway.closeAllConnections(); gateway.close(resolve); });
+    for (const entry of [backendA, backendB, localConsole, remoteConsole]) {
+      await new Promise(resolve => { entry.server.closeAllConnections(); entry.server.close(resolve); });
+    }
+    await fsp.rm(distDir, { recursive: true, force: true });
+  }
 });
 
 test('转发时带上公网地址，成果台才知道链接该发给谁', async () => {

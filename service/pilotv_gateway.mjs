@@ -157,11 +157,10 @@ export function adminCookieHeader(config) {
  * artifacts 必须排在 /api 前面：成果台自己的路由同样挂在 /api/artifacts 下面。
  */
 export function classifyPath(pathname) {
-  // 项目室 API 在 NAS 本机部署；普通成果继续按原有目标转发。
-  if (pathname === '/api/artifacts/rooms' || pathname.startsWith('/api/artifacts/rooms/')) {
-    return 'room';
-  }
-  // 语音聊天室规范入口：/rooms 交给成果台服务（8799）伺服静态房间页。
+  // 群聊（语音聊天室）的接口和页面都是成果台的一部分：/rooms 与 /api/artifacts/rooms*
+  // 必须一起按「当前所选设备」的成果台转发，不能固定落到本机 8799 —— 否则切换设备后
+  // 群聊列表/消息仍是本机那一份（其它设备看起来共用同一个群聊）。
+  // 语音聊天室规范入口：/rooms 交给成果台服务伺服静态房间页；
   // /artifacts/rooms 是历史兼容别名，同一份页面，两者都归 artifacts。
   if (pathname === '/rooms' || pathname.startsWith('/rooms/')) {
     return 'artifacts';
@@ -895,12 +894,6 @@ export function createGateway(config) {
     const devices = registry ? registry.devices() : config.devices;
     const route = classifyPath(url.pathname);
 
-    if (route === 'room') {
-      // 房间服务只绑定 NAS loopback；不复用远端成果令牌。
-      return forward(request, response, config.roomTarget,
-        url.pathname + url.search, null, true);
-    }
-
     if (route === 'artifacts' || route === 'backend') {
       const backend = resolveBackend(request, config, devices);
       // 未知设备不再「照样发给本机」。发出去的话前端会拿到一份**别的机器**的数据
@@ -1074,7 +1067,6 @@ export function loadConfigFromEnv(env = process.env) {
       ? null
       : (normalizeOrigin(env.PILOTV_NATIVE_GATEWAY || `http://127.0.0.1:${env.PILOTV_GATEWAY_PORT || 18789}`) || `http://127.0.0.1:${env.PILOTV_GATEWAY_PORT || 18789}`),
     artifactsTarget: normalizeOrigin(env.ARTIFACTS_TARGET || env.PILOTV_ARTIFACTS_TARGET || 'http://127.0.0.1:8799') || 'http://127.0.0.1:8799',
-    roomTarget: normalizeOrigin(env.PILOTV_ROOM_TARGET || 'http://127.0.0.1:8799') || 'http://127.0.0.1:8799',
     artifactsPerDevice: env.PILOTV_ARTIFACTS_PER_DEVICE !== '0',
     // 远端成果台的令牌：只存在于网关进程，前端永远看不到。
     artifactsToken: env.PILOTV_ARTIFACTS_TOKEN || '',
