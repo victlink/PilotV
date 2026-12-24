@@ -13,6 +13,7 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -197,7 +198,7 @@ fun WebViewScreen(
                             customCallback?.onCustomViewHidden()
                             customCallback = null
                             (hostActivity as? MainActivity)?.let {
-                                it.setStatusBarHidden(it.isImmersiveStatusBar())
+                                it.setStatusBarHidden(false)
                             }
                         }
                         cleanupFullscreen = { hideCustomView() }
@@ -327,13 +328,19 @@ fun WebViewScreen(
                             ): Boolean {
                                 fileCallback?.onReceiveValue(null)
                                 fileCallback = filePathCallback
-                                val accept = fileChooserParams?.acceptTypes
-                                    ?.takeIf { it.isNotEmpty() && !it.contains("*/*") }
-                                    ?: arrayOf("*/*")
+                                // acceptTypes 可能是扩展名（.png）/ 空串 / 混合串，直接交给 SAF 会把
+                                // 文件全过滤成不可选（表现为「无法选择文件」）。先归一化成合法 MIME。
+                                val accept = normalizeChooserMimeTypes(fileChooserParams?.acceptTypes?.toList()) { ext ->
+                                    MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                                }
                                 runCatching { fileChooser.launch(accept) }
                                     .onFailure {
-                                        fileCallback?.onReceiveValue(null)
-                                        fileCallback = null
+                                        // 个别 ROM 对特定 MIME 组合直接抛异常：退回不限类型再试一次。
+                                        runCatching { fileChooser.launch(arrayOf("*/*")) }
+                                            .onFailure {
+                                                fileCallback?.onReceiveValue(null)
+                                                fileCallback = null
+                                            }
                                     }
                                 return true
                             }

@@ -111,7 +111,7 @@ object WebRuntime {
             customView = null
             customCallback?.onCustomViewHidden()
             customCallback = null
-            (activity as? MainActivity)?.let { it.setStatusBarHidden(it.isImmersiveStatusBar()) }
+            (activity as? MainActivity)?.setStatusBarHidden(false)
         }
         webView.webViewClient = object : WebViewClient() {
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
@@ -205,7 +205,7 @@ object WebRuntime {
                     setOnDismissListener {
                         dialogs.remove(this)
                         popup.destroy()
-                        (activity as? MainActivity)?.let { it.setStatusBarHidden(it.isImmersiveStatusBar()) }
+                        (activity as? MainActivity)?.setStatusBarHidden(false)
                     }
                 }
                 dialogs.add(dialog)

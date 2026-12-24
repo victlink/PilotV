@@ -9,14 +9,20 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,30 +53,9 @@ class MainActivity : ComponentActivity() {
     /** 从浏览器 / 分享面板点开的 `pilotv://pair?…` 链接。 */
     private val deepLink = mutableStateOf<String?>(null)
 
-    /** 已配对宿主后常驻沉浸；从边缘下滑可临时唤出系统栏。 */
-    private var immersiveStatusBar = false
-
-    override fun onResume() {
-        super.onResume()
-        if (immersiveStatusBar) setStatusBarHidden(true)
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && immersiveStatusBar) setStatusBarHidden(true)
-    }
-
-    /** 连接后 / 全屏输出时调用：隐藏安卓顶栏，让画面真正铺到屏幕最上沿。 */
-    fun setImmersiveStatusBar(immersive: Boolean) {
-        immersiveStatusBar = immersive
-        setStatusBarHidden(immersive)
-    }
-
-    fun isImmersiveStatusBar(): Boolean = immersiveStatusBar
-
-    /** 仅调整当前显示态，不改变常驻沉浸开关（供 WebView 全屏进出使用）。 */
+    /** 仅 HTML 全屏（视频等）时临时隐藏系统顶栏；退出全屏立即恢复，不做常驻沉浸。 */
     fun setStatusBarHidden(hidden: Boolean) {
-        WindowCompat.setDecorFitsSystemWindows(window, !hidden)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             if (hidden) {
                 hide(WindowInsetsCompat.Type.statusBars())
@@ -84,11 +69,22 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 统一走 edge-to-edge：系统顶栏始终保留，由 Compose 按状态栏/键盘 inset 给内容让位。
+        // 之前连接后隐藏状态栏（常驻沉浸）会让 Web 顶栏直接顶到屏幕上沿，还会盖住刘海/挖孔。
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         val repo = (application as PilotVApp).repo
         maybeAskNotifications()
         deepLink.value = pairLinkOf(intent)
 
         setContent {
+            val dark = isSystemInDarkTheme()
+            // 状态栏透明铺底色后，图标颜色要跟着宿主主题走，否则浅色底上白字看不见。
+            SideEffect {
+                WindowInsetsControllerCompat(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
+            }
             PilotVTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     PilotVHost(
@@ -96,7 +92,6 @@ class MainActivity : ComponentActivity() {
                         deviceName = Build.MODEL ?: "Android",
                         deepLink = deepLink.value,
                         onDeepLinkHandled = { deepLink.value = null },
-                        onImmersiveChange = { hidden -> setImmersiveStatusBar(hidden) },
                     )
                 }
             }
@@ -131,7 +126,6 @@ private fun PilotVHost(
     deviceName: String,
     deepLink: String? = null,
     onDeepLinkHandled: () -> Unit = {},
-    onImmersiveChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val book by repo.book.collectAsStateWithLifecycle()
@@ -149,18 +143,16 @@ private fun PilotVHost(
         if (notice.isNotBlank()) snackbar.showSnackbar(notice)
     }
 
-    // 配对连接后进入沉浸全屏；配对页/未连接时保留系统顶栏方便操作。
-    val connected = book.hosts.isNotEmpty() && !pairing
-    DisposableEffect(connected, onImmersiveChange) {
-        onImmersiveChange(connected)
-        onDispose { }
-    }
-
     val activeHost = remember(book) {
         book.hosts.firstOrNull { it.id == book.activeId } ?: book.hosts.firstOrNull()
     }
 
-    Box(Modifier.fillMaxSize()) {
+    // 给系统状态栏和软键盘留出空间：连接后也保留手机顶栏，不再让 Web 顶栏顶到屏幕上沿。
+    Box(
+        Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.ime))
+    ) {
         if (activeHost == null) {
             PairScreen(
                 repo = repo,

@@ -1,9 +1,9 @@
 {
-  "versionName": "0.6.3",
-  "versionCode": 20,
+  "versionName": "0.6.4",
+  "versionCode": 21,
   "apk": "pilotv-android-latest.apk",
-  "sha256": "3f21a0bf0f88c01332b7b5052da7bdb1edc2dc21fbb59c29fa2f60f3ca86f088",
-  "size": 2276779,
-  "notes": "修复手机 App 显示无法连接宿主：WebView 优先加载 IP 字面量入口（不依赖 MagicDNS/系统 DNS），自动切换候选入口，全部失败时提供重试与重新扫码；配对二维码从 ts.net 页面生成时改用 IP 入口为主码",
+  "sha256": "baa872350e2a37c10df99d1aa787c10980e0f664e4903d15575575186225ff23",
+  "size": 2293275,
+  "notes": "修复 App 无法输入/上传文件（补齐 WebView 文件选择回调与 MIME 归一化）；修复顶部系统状态栏被 Web 顶栏遮挡（统一 edge-to-edge 并按系统栏/键盘留白）；修复项目设置提示“读取项目团队配置失败（HTTP 404）”并在错误时展示可读信息",
   "updatedAt": "2026-12-25"
 }
