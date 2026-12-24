@@ -1,9 +1,9 @@
 {
-  "versionName": "0.5.3",
-  "versionCode": 17,
+  "versionName": "0.6.1",
+  "versionCode": 18,
   "apk": "pilotv-android-latest.apk",
-  "sha256": "d06fb5dbf0a539399f9c39f18d13a6a1a2239e898e5dc94a08c247811fe6c081",
-  "size": 2625051,
-  "notes": "连接后沉浸式全屏：隐藏安卓系统顶栏，输出窗口与 Web 全屏画面置于最前端，不再被系统状态栏遮挡",
+  "sha256": "a431fff05f1a69bf3b11f47c376924a38e0a046adcdcc763f70799b776136898",
+  "size": 2293219,
+  "notes": "连接后沉浸式全屏：隐藏安卓系统顶栏，全屏画面与悬浮菜单置于最前端，不再被系统状态栏遮挡",
   "updatedAt": "2026-12-24"
 }
