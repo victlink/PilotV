@@ -217,6 +217,48 @@ class PilotVRepository(context: Context) {
     }
 
     /**
+     * WebView 用：按「IP 字面量优先（不依赖系统 DNS）」的顺序探测候选入口，
+     * 返回第一个确认可达的入口。探测在 IO 线程跑（OkHttp 同步调用不能在主线程）。
+     */
+    suspend fun pickWebEndpoint(host: Host, exclude: Set<String> = emptySet()): HostEndpoint? =
+        withContext(Dispatchers.IO) {
+            for (cand in webEndpointOrder(host.candidates)) {
+                if (cand.origin in exclude) continue
+                val probe = CertificateProbe.probe(cand.origin, 4).getOrNull() ?: continue
+                val observedPin = if (probe.plaintext || probe.trustedBySystem) null else probe.fingerprint
+                // 已钉指纹的入口必须核对：证书换过（自签换证 / 续期）不能默默继续信任。
+                if (cand.pinnedSha256 != null && observedPin != null && observedPin != cand.pinnedSha256) continue
+                return@withContext HostEndpoint(cand.origin, cand.pinnedSha256 ?: observedPin)
+            }
+            null
+        }
+
+    /**
+     * WebView 实际加载成功的入口：写回宿主候选列表（派生 IP 入口需要持久化指纹），
+     * 并让原生 API / WebSocket 也切到同一入口，避免界面走 A 入口、数据走 B 入口。
+     */
+    suspend fun adoptEndpoint(hostId: String, endpoint: HostEndpoint): Unit = ioLock.withLock {
+        val host = bookState.value.hosts.firstOrNull { it.id == hostId } ?: return@withLock
+        val existing = host.candidates.toMutableList()
+        val index = existing.indexOfFirst { it.origin == endpoint.origin }
+        val merged = existing.toMutableList()
+        if (index < 0) {
+            merged += endpoint
+        } else if (endpoint.pinnedSha256 != null && existing[index].pinnedSha256 != endpoint.pinnedSha256) {
+            merged[index] = endpoint
+        }
+        val updated = host.copy(endpoints = merged)
+        if (merged != existing) {
+            publish(hostStore.patch(hostId) { current -> current.copy(endpoints = merged) })
+        }
+        val chosenIndex = updated.candidates.indexOfFirst { it.origin == endpoint.origin }
+        if (chosenIndex < 0) return@withLock
+        val changed = endpointIndex != chosenIndex
+        endpointIndex = chosenIndex
+        if (changed || socket == null) connect()
+    }
+
+    /**
      * 当前入口连着不上了就换下一个（局域网 ↔ 公网隧道），然后重建连接。
      *
      * 典型场景：扫码时在家（局域网快），出门切到 4G 后局域网地址不可达 ——

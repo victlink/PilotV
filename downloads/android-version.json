@@ -1,9 +1,9 @@
 {
-  "versionName": "0.6.2",
-  "versionCode": 19,
+  "versionName": "0.6.3",
+  "versionCode": 20,
   "apk": "pilotv-android-latest.apk",
-  "sha256": "3ca5eadf49064bf9e6cba401cbe1b7993839dfee606de992c15b100d1bdce935",
+  "sha256": "3f21a0bf0f88c01332b7b5052da7bdb1edc2dc21fbb59c29fa2f60f3ca86f088",
   "size": 2276779,
-  "notes": "去掉右上角悬浮菜单，App 与 Web 界面完全一致；设备选择「增加设备」新增「扫码添加」，App 内直接调起原生扫码配对",
-  "updatedAt": "2026-12-24"
+  "notes": "修复手机 App 显示无法连接宿主：WebView 优先加载 IP 字面量入口（不依赖 MagicDNS/系统 DNS），自动切换候选入口，全部失败时提供重试与重新扫码；配对二维码从 ts.net 页面生成时改用 IP 入口为主码",
+  "updatedAt": "2026-12-25"
 }

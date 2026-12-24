@@ -14,6 +14,7 @@
 import express from 'express';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -132,6 +133,23 @@ export function collectAlternates(primary, env = process.env, interfaces = os.ne
   const httpsFrontPort = Number(env.PILOTV_LAN_HTTPS_PORT || 5186);
   if (Number.isInteger(httpsFrontPort) && httpsFrontPort > 0 && httpsFrontPort < 65536) {
     for (const item of lanIfaces) push(`https://${item.address}:${httpsFrontPort}`);
+    // Tailscale 网卡（100.64/10）单独作为候选：手机在蜂窝网络且开着 Tailscale 时，
+    // IP 字面量入口不需要 MagicDNS / 系统 DNS 也能连网关（WebView 走系统 DNS，
+    // 经常解析不了 *.ts.net）。只在主入口本身就是 Tailscale MagicDNS 域名时附带，
+    // 公网隧道部署仍沿用原来的「公网 + 局域网」两位候选。
+    let primaryHost = '';
+    try { primaryHost = new URL(primary).hostname.toLowerCase(); } catch { primaryHost = ''; }
+    if (primaryHost.endsWith('.ts.net')) {
+      for (const list of Object.values(interfaces || {})) {
+        for (const entry of list || []) {
+          if (entry.family !== 'IPv4' && entry.family !== 4) continue;
+          if (entry.internal) continue;
+          if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(entry.address)) {
+            push(`https://${entry.address}:${httpsFrontPort}`);
+          }
+        }
+      }
+    }
   }
 
   // 明文局域网（需把 PILOTV_BIND 改成 0.0.0.0 才会真通；网关回环时这是死地址，
@@ -146,6 +164,38 @@ export function collectAlternates(primary, env = process.env, interfaces = os.ne
   // 二维码容量有限：每多一个地址约多 30 字符，带三个以上会把版本推到 v12+，
   // 屏幕上更难扫。公网 + 局域网两个足够。
   return out.slice(0, 2);
+}
+
+/**
+ * 二维码候选入口的排序：从 Tailscale MagicDNS（*.ts.net）页面生成码时，把 IP 字面量
+ * 入口提到主位（h），MagicDNS 域名退到备用（a）。
+ *
+ * 原因：手机 App 的 WebView 用系统 DNS，Android 上经常解析不了 *.ts.net（Tailscale
+ * 按应用排除 DNS / 未开 MagicDNS），于是配对成功、WebView 却报「无法连接宿主」。
+ * IP 字面量入口不依赖 DNS，证书按配对时钉住的指纹校验；页面当时用的域名原样保留
+ * 在备用列表里，浏览器/公共 CA 场景不受影响。
+ */
+export function preferIpCandidates(origin, alternates = []) {
+  let host = '';
+  try { host = new URL(origin).hostname.toLowerCase(); } catch { return { origin, alternates }; }
+  if (!host.endsWith('.ts.net')) return { origin, alternates };
+  const isIp = (value) => {
+    try { return net.isIP(new URL(value).hostname) !== 0; } catch { return false; }
+  };
+  const ipEntries = alternates.filter(isIp);
+  if (!ipEntries.length) return { origin, alternates };
+  const primary = ipEntries[0];
+  const rest = [
+    ...ipEntries.slice(1),
+    ...alternates.filter(item => item !== primary && !ipEntries.includes(item) && item !== origin),
+    origin,
+  ];
+  return {
+    origin: primary,
+    alternates: rest
+      .filter((item, index) => item !== primary && rest.indexOf(item) === index)
+      .slice(0, 2),
+  };
 }
 
 export function buildPairUri({ origin, alternates = [], code, secret, serverName, ttlSeconds }) {
@@ -199,10 +249,11 @@ export function createPilotVPairRouter({
     // 都要带 X-PilotV-Device 才不会被路由到默认设备上。只接受 http(s) 源。
     const deviceOrigin = parseOrigin(body.deviceOrigin) || '';
     // 备用入口：手机扫到码之后可以逐个试连，哪个通就用哪个。
-    const alternates = collectAlternates(origin);
+    // 从 *.ts.net 页面生成时，IP 字面量入口会排到主位（见 preferIpCandidates）。
+    const preferred = preferIpCandidates(origin, collectAlternates(origin));
     const issued = store.issue({
-      origin,
-      alternates,
+      origin: preferred.origin,
+      alternates: preferred.alternates,
       deviceOrigin,
       serverName: String(body.serverName || serverName || '').slice(0, 60),
       userId: req.user?.id ?? null,

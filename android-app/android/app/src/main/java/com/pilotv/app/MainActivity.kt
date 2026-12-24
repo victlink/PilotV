@@ -174,7 +174,9 @@ private fun PilotVHost(
             androidx.compose.runtime.key(activeHost.id, activeHost.origin) {
                 WebViewScreen(
                     host = activeHost,
+                    repo = repo,
                     onAddHost = { pairing = true },
+                    onRepair = { pairing = true },
                 )
             }
             // 扫码 / 添加宿主以整屏浮层盖在 WebView 上：取消后 Web 页面保持原状，

@@ -59,6 +59,9 @@ object TailnetDns : Dns {
 
     private val system = Dns.SYSTEM
 
+    /** 已配置的 Tailscale 节点地址；WebView 用不上自定义 DNS，只能改写 URL 主机名。 */
+    fun ipLiteralFor(hostname: String): String? = tailnetIps[hostname.trimEnd('.').lowercase()]
+
     override fun lookup(hostname: String): List<InetAddress> {
         val host = hostname.trimEnd('.')
         val bySystem = try {
