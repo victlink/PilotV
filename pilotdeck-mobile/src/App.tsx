@@ -104,7 +104,7 @@ export default function App() {
     catch (e) { if (scope.active() && selectionRef.current === selection) setNotice(errorMessage(e)); }
     finally { if (scope.active() && selectionRef.current === selection) setBusy(false); }
   }
-  async function abort() { const scope = scopeRef.current; try { await gatewayRef.current?.request('abort_turn', { sessionKey }); if (scope?.active()) setNotice('已请求停止'); } catch (e) { if (scope?.active()) setNotice(errorMessage(e)); } }
+  async function abort() { const scope = scopeRef.current; const selection = selectionRef.current; setBusy(false); try { await gatewayRef.current?.request('abort_turn', { sessionKey }); if (scope?.active() && selectionRef.current === selection) { setNotice('已请求停止'); setEvents([]); } } catch (e) { if (scope?.active() && selectionRef.current === selection) setNotice(errorMessage(e)); } }
   function save() {
     if (!editor) return;
     try { const parsed = parseConfig(editor); const next = editingId ? configs.map(c => c.id === editingId ? { ...parsed, id: editingId } : c) : [...configs, { ...parsed, id: crypto.randomUUID() }]; setConfigs(next); saveConfigs(next); const target = editingId || next[next.length - 1].id; if (target === id) setConnectionRevision(n => n + 1); else setId(target); setEditor(null); setEditingId(''); setDrawer(false); }
