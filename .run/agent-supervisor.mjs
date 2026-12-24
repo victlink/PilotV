@@ -235,6 +235,10 @@ async function spawnGateway(reason) {
 
     const pid = gateway.pid;
     tracker.recordStart();
+    // 启动宽限期：tsx 首次编译/网关绑定端口可能超过一个 CHECK_MS 周期。
+    // 不设宽限期时，ownsProcess=true 且 portUp=false 会被策略判成
+    // our-process-lost-port 并立即再 spawn，形成启动风暴。
+    nextSpawnAt = Date.now() + 45000;
     log('gateway spawned pid=' + pid + ' detached=true (survives this supervisor)'
       + ' node=' + NODE_VERSION
       + ' nodeFlags=' + (nodeFlags.length ? nodeFlags.join(' ') : '(none)'));
