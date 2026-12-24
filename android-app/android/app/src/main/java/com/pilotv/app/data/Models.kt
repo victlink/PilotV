@@ -168,6 +168,41 @@ data class ArtifactItem(
     val updatedAt: Long,
     val previewUrl: String?,
     val agent: String?,
+    /** 后端 open_notes：未解决的标注数，用来在成果卡上提示「已有手绘标注」。 */
+    val annotationCount: Int = 0,
+)
+
+/** 成果上的一条标注（对齐后端 annotations 表；anchor 里可带手绘 strokes）。 */
+data class AnnotationItem(
+    val id: String,
+    val seq: Int = 0,
+    val surface: String = "image",
+    val severity: String = "minor",
+    val body: String = "",
+    val anchor: JsonObject = kotlinx.serialization.json.buildJsonObject { },
+    val status: String = "open",
+    val createdAt: Long = 0L,
+    val author: String = "",
+)
+
+/** GET /api/artifacts/{aid} 的详情：视频标注要拿 entry.meta 的 duration/fps。 */
+data class ArtifactDetail(
+    val item: ArtifactItem,
+    val annotations: List<AnnotationItem> = emptyList(),
+    val duration: Double = 0.0,
+    val fps: Double = 0.0,
+)
+
+/**
+ * 手绘标注导出后准备发到会话输入框的草稿。
+ * 图片是渲染好的 PNG（底图 + 手绘），note 会预填到输入框，anchor 保留可回写成果的锚点。
+ */
+data class AnnotationDraft(
+    val file: java.io.File,
+    val name: String,
+    val note: String,
+    val artifactId: String? = null,
+    val anchor: JsonObject = kotlinx.serialization.json.buildJsonObject { },
 )
 
 sealed interface ChatItem {

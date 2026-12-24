@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
@@ -70,6 +71,7 @@ fun ChatScreen(
     isNewSession: Boolean,
     onBack: () -> Unit,
     onOpenApprovals: () -> Unit,
+    onOpenAnnotation: () -> Unit = {},
 ) {
     val session by repo.current.collectAsStateWithLifecycle()
     val messages by repo.messages.collectAsStateWithLifecycle()
@@ -97,6 +99,13 @@ fun ChatScreen(
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    }
+    // 标注画布「发到输入框」：作为待发图片附件 + 预填说明落进输入框，用户确认后再发送。
+    LaunchedEffect(Unit) {
+        repo.consumeAnnotation()?.let { anno ->
+            pendingFiles = pendingFiles + PendingAttachment(anno.file, anno.name)
+            if (anno.note.isNotBlank()) draft = anno.note
+        }
     }
 
     fun submit() {
@@ -191,6 +200,9 @@ fun ChatScreen(
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        IconButton(onClick = onOpenAnnotation, modifier = Modifier.size(46.dp)) {
+                            Icon(Icons.Filled.Brush, "手绘标注", tint = PilotOrange)
+                        }
                         IconButton(onClick = { attachPicker.launch(arrayOf("*/*")) }, modifier = Modifier.size(46.dp)) {
                             Icon(Icons.Filled.AttachFile, "导入文件")
                         }

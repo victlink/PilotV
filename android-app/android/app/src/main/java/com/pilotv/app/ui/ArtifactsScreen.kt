@@ -1,6 +1,7 @@
 package com.pilotv.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,13 +13,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -28,47 +33,30 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import com.pilotv.app.data.ArtifactFilter
-import com.pilotv.app.data.HttpClients
 import com.pilotv.app.data.PilotVRepository
 
 /**
- * 成果台。手机上不做标注（那件事需要精确落点），但筛选要与 Web 端同源：
- * kind/status/agent 全部由 /api/artifacts 的服务端参数完成，不在手机上二次过滤。
+ * 成果台。筛选与 Web 端同源（kind/status/agent 服务端参数），
+ * 手绘标注入口常驻顶栏；点任意成果卡即可在图片/视频时间帧上手绘，也可新建空白画布。
  */
 @Composable
-fun ArtifactsScreen(repo: PilotVRepository) {
+fun ArtifactsScreen(
+    repo: PilotVRepository,
+    imageLoader: ImageLoader,
+    onOpenAnnotation: (String?) -> Unit,
+) {
     val page by repo.artifactPage.collectAsStateWithLifecycle()
     val filter by repo.artifactFilter.collectAsStateWithLifecycle()
-    val book by repo.book.collectAsStateWithLifecycle()
-    val host = book.hosts.firstOrNull { it.id == book.activeId }
-    val context = LocalContext.current
-    // 缩略图接口受 @_guard 保护，必须带 Bearer 与设备路由头，否则手机远程访问一律 401。
-    val imageLoader = remember(host?.id, host?.token, host?.deviceOrigin, host?.origin, context) {
-        if (host == null) ImageLoader(context) else runCatching {
-            val endpoint = host.candidates.firstOrNull { it.origin == host.origin } ?: host.candidates.first()
-            val http = HttpClients.build(endpoint.origin, endpoint.pinnedSha256).newBuilder()
-                .addInterceptor { chain ->
-                    val request = chain.request().newBuilder()
-                        .header("Authorization", "Bearer ${host.token}")
-                        .apply { if (host.deviceOrigin.isNotBlank()) header("X-PilotV-Device", host.deviceOrigin) }
-                        .build()
-                    chain.proceed(request)
-                }
-                .build()
-            ImageLoader.Builder(context).okHttpClient(http).build()
-        }.getOrDefault(ImageLoader(context))
-    }
 
     fun update(next: ArtifactFilter) = repo.setArtifactFilter(next)
 
@@ -84,6 +72,14 @@ fun ArtifactsScreen(repo: PilotVRepository) {
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                    FilledTonalButton(
+                        onClick = { onOpenAnnotation(null) },
+                        modifier = Modifier.padding(end = 6.dp),
+                    ) {
+                        Icon(Icons.Filled.Brush, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("手绘标注", style = MaterialTheme.typography.labelMedium)
                     }
                     IconButton(onClick = { repo.refreshArtifacts() }) {
                         Icon(Icons.Filled.Refresh, "刷新", tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -137,8 +133,13 @@ fun ArtifactsScreen(repo: PilotVRepository) {
         },
     ) { padding ->
         if (page.items.isEmpty()) {
-            Column(Modifier.fillMaxSize().padding(padding)) {
-                EmptyState("没有符合条件的成果", "换一个筛选条件，或回桌面端发布成果")
+            Column(Modifier.fillMaxSize().padding(padding), horizontalAlignment = Alignment.CenterHorizontally) {
+                EmptyState("没有符合条件的成果", "可以新建空白画布手绘后发到会话，或换一个筛选条件")
+                FilledTonalButton(onClick = { onOpenAnnotation(null) }) {
+                    Icon(Icons.Filled.Brush, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("新建手绘画布")
+                }
             }
             return@Scaffold
         }
@@ -154,6 +155,7 @@ fun ArtifactsScreen(repo: PilotVRepository) {
                     shape = RoundedCornerShape(13.dp),
                     color = MaterialTheme.colorScheme.surface,
                     border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.clickable { onOpenAnnotation(item.id) },
                 ) {
                     Column {
                         Box(
@@ -171,16 +173,34 @@ fun ArtifactsScreen(repo: PilotVRepository) {
                                 modifier = Modifier.fillMaxSize(),
                             )
                             Surface(
-                                color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f),
+                                color = Color.Black.copy(alpha = 0.55f),
                                 shape = RoundedCornerShape(6.dp),
                                 modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
                             ) {
                                 Text(
                                     item.status,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = androidx.compose.ui.graphics.Color.White,
+                                    color = Color.White,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                 )
+                            }
+                            Surface(
+                                color = PilotOrange.copy(alpha = 0.9f),
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                ) {
+                                    Icon(Icons.Filled.Brush, null, tint = Color.White, modifier = Modifier.size(12.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text(
+                                        if (item.annotationCount > 0) "标注 ${item.annotationCount}" else "手绘标注",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                    )
+                                }
                             }
                         }
                         Column(Modifier.padding(10.dp)) {

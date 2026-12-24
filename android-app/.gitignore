@@ -4,6 +4,7 @@
 # 构建产物
 **/build/
 **/.gradle/
+**/.kotlin/
 dist/
 captures/
 

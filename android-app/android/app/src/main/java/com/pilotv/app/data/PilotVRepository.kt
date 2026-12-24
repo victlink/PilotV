@@ -84,6 +84,10 @@ class PilotVRepository(context: Context) {
     private val _projects = MutableStateFlow<List<Project>>(emptyList())
     val projects = _projects.asStateFlow()
 
+    /** 左栏与会话页共用的当前项目，切项目后两边同步高亮。 */
+    private val _selectedProject = MutableStateFlow<Project?>(null)
+    val selectedProject = _selectedProject.asStateFlow()
+
     private val _sessions = MutableStateFlow<List<SessionSummary>>(emptyList())
     val sessions = _sessions.asStateFlow()
 
@@ -104,6 +108,18 @@ class PilotVRepository(context: Context) {
 
     private val _artifactFilter = MutableStateFlow(ArtifactFilter())
     val artifactFilter = _artifactFilter.asStateFlow()
+
+    /** 标注画布「发送到输入框」的草稿；ChatScreen 挂载时取走一次。 */
+    private val _annotationDraft = MutableStateFlow<AnnotationDraft?>(null)
+    val annotationDraft = _annotationDraft.asStateFlow()
+
+    fun queueAnnotation(draft: AnnotationDraft) { _annotationDraft.value = draft }
+
+    fun consumeAnnotation(): AnnotationDraft? {
+        val draft = _annotationDraft.value
+        _annotationDraft.value = null
+        return draft
+    }
 
     private val _models = MutableStateFlow<List<ModelOption>>(emptyList())
     val models = _models.asStateFlow()
@@ -309,6 +325,7 @@ class PilotVRepository(context: Context) {
         _projects.value = projects
         val project = projects.firstOrNull { it.path == activeHost?.lastProjectPath } ?: projects.firstOrNull()
         if (project != null) {
+            _selectedProject.value = project
             _sessions.value = api.sessions(project)
             activeHost?.let { publish(hostStore.patch(it.id) { h -> h.copy(lastProjectPath = project.path) }) }
         }
@@ -319,6 +336,7 @@ class PilotVRepository(context: Context) {
     }
 
     fun openProject(project: Project) {
+        _selectedProject.value = project
         scope.launch {
             runCatching { _sessions.value = client?.sessions(project) ?: emptyList() }.onFailure(::report)
             activeHost?.let { publish(hostStore.patch(it.id) { h -> h.copy(lastProjectPath = project.path) }) }
@@ -330,6 +348,7 @@ class PilotVRepository(context: Context) {
             val result = runCatching {
                 val project = client?.createProject(name, path) ?: throw ApiException("未连接宿主")
                 _projects.value = _projects.value + project
+                openProject(project)
                 project
             }
             onResult(result)
@@ -479,6 +498,23 @@ class PilotVRepository(context: Context) {
         _artifactFilter.value = filter
         refreshArtifacts()
     }
+
+    suspend fun fetchArtifactDetail(aid: String): ArtifactDetail =
+        client?.artifactDetail(aid) ?: throw ApiException("未连接宿主")
+
+    suspend fun postAnnotation(aid: String, payload: JsonObject): JsonObject {
+        val out = client?.addAnnotation(aid, payload) ?: throw ApiException("未连接宿主")
+        refreshArtifacts()
+        return out
+    }
+
+    suspend fun removeAnnotation(aid: String, nid: String) {
+        client?.deleteAnnotation(aid, nid) ?: throw ApiException("未连接宿主")
+        refreshArtifacts()
+    }
+
+    suspend fun downloadArtifactBytes(aid: String, dest: File): File =
+        client?.downloadArtifactBytes(aid, dest) ?: throw ApiException("未连接宿主")
 
     private fun loadModelChoice(): ModelChoice {
         val mode = prefs.getString("model-mode", "auto") ?: "auto"

@@ -67,7 +67,7 @@ fun HomeScreen(
     val projects by repo.projects.collectAsStateWithLifecycle()
     val sessions by repo.sessions.collectAsStateWithLifecycle()
     val approvals by repo.approvals.collectAsStateWithLifecycle()
-    var selectedProject by remember { mutableStateOf<Project?>(null) }
+    val selectedProject by repo.selectedProject.collectAsStateWithLifecycle()
     var sheet by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var newProjectName by remember { mutableStateOf("") }
@@ -162,10 +162,7 @@ fun HomeScreen(
                         val selected = (selectedProject ?: projects.firstOrNull())?.path == project.path
                         FilterChip(
                             selected = selected,
-                            onClick = {
-                                selectedProject = project
-                                repo.openProject(project)
-                            },
+                        onClick = { repo.openProject(project) },
                             label = { Text(project.name, style = MaterialTheme.typography.labelSmall) },
                         )
                     }
@@ -188,10 +185,7 @@ fun HomeScreen(
                         val selected = (selectedProject ?: projects.firstOrNull())?.path == project.path
                         FilterChip(
                             selected = selected,
-                            onClick = {
-                                selectedProject = project
-                                repo.openProject(project)
-                            },
+                        onClick = { repo.openProject(project) },
                             label = { Text(project.name, style = MaterialTheme.typography.labelSmall) },
                         )
                     }
@@ -262,7 +256,6 @@ fun HomeScreen(
                         if (newProjectName.isNotBlank() && newProjectPath.isNotBlank()) {
                             repo.createProject(newProjectName, newProjectPath) { result ->
                                 result.onSuccess { project ->
-                                    selectedProject = project
                                     repo.openProject(project)
                                     newProjectName = ""
                                     newProjectPath = ""

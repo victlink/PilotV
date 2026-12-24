@@ -284,6 +284,7 @@ class PilotVClient(
                 updatedAt = FieldReader.parseIsoMillis(item.str("updatedAt", "updated_at", "createdAt")) ?: 0L,
                 previewUrl = origin.trimEnd('/') + "/api/artifacts/$id/thumb",
                 agent = item.str("agent"),
+                annotationCount = item.int("open_notes") ?: 0,
             )
         }
     }
@@ -390,6 +391,7 @@ class PilotVClient(
                 updatedAt = FieldReader.parseIsoMillis(item.str("updatedAt", "updated_at", "createdAt")) ?: 0L,
                 previewUrl = origin.trimEnd('/') + "/api/artifacts/$id/thumb",
                 agent = item.str("agent"),
+                annotationCount = item.int("open_notes") ?: 0,
             )
         }
         val stats = runCatching { payload["stats"]!!.jsonObject }.getOrNull()
@@ -410,6 +412,66 @@ class PilotVClient(
             byStatus = countMap("by_status"),
             agents = agents,
         )
+    }
+
+    /** 成果详情（含 annotations 与视频 entry.meta 的 duration/fps）。 */
+    suspend fun artifactDetail(aid: String): ArtifactDetail = withContext(Dispatchers.IO) {
+        val payload = execute(request("/api/artifacts/${android.net.Uri.encode(aid)}"))
+        val id = payload.str("id", "aid") ?: aid
+        val meta = runCatching { payload.obj("entry")?.obj("meta") }.getOrNull()
+        val item = ArtifactItem(
+            id = id,
+            title = payload.str("title") ?: "未命名成果",
+            kind = payload.str("kind") ?: "page",
+            status = payload.str("status") ?: "open",
+            updatedAt = FieldReader.parseIsoMillis(payload.str("updatedAt", "updated_at", "createdAt")) ?: 0L,
+            previewUrl = origin.trimEnd('/') + "/api/artifacts/$id/thumb",
+            agent = payload.str("agent"),
+            annotationCount = payload.int("open_notes") ?: 0,
+        )
+        val notes = payload["annotations"]?.let { runCatching { it.jsonArray }.getOrNull() }
+            ?.mapNotNull { element ->
+                val note = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+                AnnotationItem(
+                    id = note.str("id") ?: return@mapNotNull null,
+                    seq = note.int("seq") ?: 0,
+                    surface = note.str("surface") ?: "image",
+                    severity = note.str("severity") ?: "minor",
+                    body = note.str("body") ?: "",
+                    anchor = runCatching { note["anchor"]!!.jsonObject }.getOrDefault(buildJsonObject { }),
+                    status = note.str("status") ?: "open",
+                    createdAt = FieldReader.parseIsoMillis(note.str("created_at", "createdAt")) ?: 0L,
+                    author = note.str("author") ?: "",
+                )
+            }.orEmpty()
+        ArtifactDetail(
+            item = item,
+            annotations = notes,
+            duration = meta?.let { runCatching { it["duration"]!!.jsonPrimitive.content.toDouble() }.getOrNull() } ?: 0.0,
+            fps = meta?.let { runCatching { it["fps"]!!.jsonPrimitive.content.toDouble() }.getOrNull() } ?: 0.0,
+        )
+    }
+
+    /** 新增手绘标注：anchor 里放归一化 rect/strokes，视频另带 t/fps/frame。 */
+    suspend fun addAnnotation(aid: String, payload: JsonObject): JsonObject = withContext(Dispatchers.IO) {
+        execute(request("/api/artifacts/${android.net.Uri.encode(aid)}/annotations", "POST", payload))
+    }
+
+    suspend fun deleteAnnotation(aid: String, nid: String): JsonObject = withContext(Dispatchers.IO) {
+        execute(request("/api/artifacts/${android.net.Uri.encode(aid)}/annotations/${android.net.Uri.encode(nid)}", "DELETE"))
+    }
+
+    /** 带鉴权下载成果原文件；MediaMetadataRetriever 不能带 header，抽帧前先落本地。 */
+    suspend fun downloadArtifactBytes(aid: String, dest: File): File = withContext(Dispatchers.IO) {
+        val req = request("/api/artifacts/${android.net.Uri.encode(aid)}/raw")
+            .newBuilder().header("Accept", "*/*").build()
+        http.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) throw errorOf(response, response.body?.string().orEmpty())
+            val bytes = response.body?.bytes() ?: throw ApiException("成果文件为空")
+            dest.parentFile?.mkdirs()
+            dest.writeBytes(bytes)
+        }
+        dest
     }
 
     suspend fun rooms(): List<RoomSummary> = withContext(Dispatchers.IO) {
