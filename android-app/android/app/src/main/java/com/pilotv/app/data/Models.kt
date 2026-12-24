@@ -118,6 +118,20 @@ data class Project(
     val sessionCount: Int = 0,
 )
 
+/** 宿主文件系统里的一个目录项（来自 GET /api/browse-filesystem）。 */
+data class DirectoryEntry(
+    val name: String,
+    val path: String,
+    val type: String = "directory",
+)
+
+/** 目录浏览结果：path 是服务端解析后的绝对路径，rootsPath 为盘符/根入口。 */
+data class DirectoryListing(
+    val path: String,
+    val entries: List<DirectoryEntry> = emptyList(),
+    val rootsPath: String? = null,
+)
+
 /**
  * 会话摘要。字段名在上游改过一轮（title/summary/name），所以这里用候选键读取，
  * 读不到就给默认值 —— 手机端不该因为多了一个字段就整页空白。

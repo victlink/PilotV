@@ -355,6 +355,32 @@ class PilotVRepository(context: Context) {
         }
     }
 
+    /** 浏览宿主目录；目录选择器在 IO 线程直接挂起调用，避免回调嵌套。 */
+    suspend fun browseDirectories(path: String? = null, showHidden: Boolean = false): DirectoryListing =
+        client?.browseDirectories(path, showHidden) ?: throw ApiException("未连接宿主")
+
+    /** 在宿主上新建目录，返回规范化后的路径。 */
+    suspend fun createFolder(path: String): String =
+        client?.createFolder(path) ?: throw ApiException("未连接宿主")
+
+    /** 创建/注册工作区，成功后同步项目列表并切到新项目。 */
+    fun createWorkspace(workspaceType: String, path: String, onResult: (Result<Project>) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                val project = client?.createWorkspace(workspaceType, path) ?: throw ApiException("未连接宿主")
+                val existing = _projects.value.firstOrNull { it.path == project.path }
+                if (existing == null) {
+                    _projects.value = _projects.value + project
+                    openProject(project)
+                } else {
+                    openProject(existing)
+                }
+                project
+            }
+            onResult(result)
+        }
+    }
+
     fun openSession(session: SessionSummary) {
         _current.value = session
         _messages.value = emptyList()

@@ -78,8 +78,9 @@ fun WorkSidebar(
     val active = book.hosts.firstOrNull { it.id == book.activeId }
     var hostSheet by remember { mutableStateOf(false) }
     var newProjectDialog by remember { mutableStateOf(false) }
-    var projectName by remember { mutableStateOf("") }
     var projectPath by remember { mutableStateOf("") }
+    var showFolderPicker by remember { mutableStateOf(false) }
+    var createError by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         Row(
@@ -211,34 +212,63 @@ fun WorkSidebar(
             title = { Text("新建项目") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = projectName,
-                        onValueChange = { projectName = it },
-                        label = { Text("项目名称") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
+                    Text(
+                        "选择电脑上的目录作为工作区，或新建文件夹；也可以直接粘贴路径（不存在时会自动创建）。项目名默认取目录名。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedTextField(
                         value = projectPath,
                         onValueChange = { projectPath = it },
-                        label = { Text("项目路径") },
+                        label = { Text("项目目录") },
+                        placeholder = { Text("例如：C:\\Users\\leo\\projects\\my-project") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        trailingIcon = {
+                            IconButton(onClick = { showFolderPicker = true }) {
+                                Icon(Icons.Filled.CreateNewFolder, "浏览目录")
+                            }
+                        },
                     )
+                    TextButton(onClick = { showFolderPicker = true }) {
+                        Icon(Icons.Outlined.Folder, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("从目录中选择 / 新建文件夹")
+                    }
+                    if (createError != null) {
+                        Text(createError!!, style = MaterialTheme.typography.labelSmall, color = RiskCritical)
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
-                    enabled = projectName.isNotBlank() && projectPath.isNotBlank(),
+                    enabled = projectPath.isNotBlank(),
                     onClick = {
-                        repo.createProject(projectName.trim(), projectPath.trim()) { result ->
-                            result.onSuccess { newProjectDialog = false; projectName = ""; projectPath = "" }
-                                .onFailure { newProjectDialog = false }
+                        val path = projectPath.trim().trimEnd('/', '\\')
+                        if (path.isNotBlank()) {
+                            createError = null
+                            repo.createWorkspace("new", path) { result ->
+                                result.onSuccess { newProjectDialog = false; projectPath = ""; createError = null }
+                                    .onFailure { createError = it.message ?: "创建项目失败" }
+                            }
                         }
                     },
                 ) { Text("创建") }
             },
             dismissButton = { TextButton(onClick = { newProjectDialog = false }) { Text("取消") } },
+        )
+    }
+
+    if (showFolderPicker) {
+        FolderPickerDialog(
+            repo = repo,
+            initialPath = projectPath.ifBlank { selected?.path },
+            onDismiss = { showFolderPicker = false },
+            onPicked = { path ->
+                projectPath = path
+                createError = null
+                showFolderPicker = false
+            },
         )
     }
 }

@@ -204,6 +204,58 @@ class PilotVClient(
         )
     }
 
+    /**
+     * 浏览宿主机器上的目录（GET /api/browse-filesystem）。
+     * path 为空时后端默认从 WORKSPACES_ROOT 开始；path="/" 在 Windows 上返回盘符列表。
+     * 与 Web 端项目创建向导共用同一个接口，所以手机上也能远程点选电脑里的目录。
+     */
+    suspend fun browseDirectories(path: String? = null, showHidden: Boolean = false): DirectoryListing = withContext(Dispatchers.IO) {
+        val params = mutableListOf<String>()
+        if (!path.isNullOrBlank()) params += "path=" + android.net.Uri.encode(path)
+        if (showHidden) params += "showHidden=true"
+        val endpoint = if (params.isEmpty()) "/api/browse-filesystem" else "/api/browse-filesystem?" + params.joinToString("&")
+        val payload = execute(request(endpoint))
+        val array = payload["suggestions"]?.let { runCatching { it.jsonArray }.getOrNull() } ?: JsonArray(emptyList())
+        DirectoryListing(
+            path = payload.str("path") ?: path.orEmpty(),
+            entries = array.mapNotNull { element ->
+                val item = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val entryPath = item.str("path") ?: return@mapNotNull null
+                DirectoryEntry(
+                    name = item.str("name") ?: entryPath.substringAfterLast('/').substringAfterLast('\\'),
+                    path = entryPath,
+                    type = item.str("type") ?: "directory",
+                )
+            },
+            rootsPath = payload.str("rootsPath"),
+        )
+    }
+
+    /** 在宿主上新建目录（POST /api/create-folder），返回服务端规范化后的绝对路径。 */
+    suspend fun createFolder(path: String): String = withContext(Dispatchers.IO) {
+        val payload = execute(request("/api/create-folder", "POST", buildJsonObject { put("path", path) }))
+        payload.str("path") ?: path
+    }
+
+    /**
+     * 注册/创建工作区（POST /api/projects/create-workspace）。
+     * workspaceType="new" 时后端会先 mkdir -p（目录已存在则直接使用），再登记为项目；
+     * 因此「选已有目录」「浏览器里新建目录」「手输新路径」都能走同一条路径。
+     */
+    suspend fun createWorkspace(workspaceType: String, path: String): Project = withContext(Dispatchers.IO) {
+        val body = buildJsonObject {
+            put("workspaceType", workspaceType)
+            put("path", path)
+        }
+        val payload = execute(request("/api/projects/create-workspace", "POST", body))
+        val project = payload["project"] as? JsonObject ?: payload
+        Project(
+            name = project.str("name") ?: path.substringAfterLast('/').substringAfterLast('\\'),
+            path = project.str("path", "fullPath", "full_path") ?: path,
+            sessionCount = project.int("sessionCount", "session_count") ?: 0,
+        )
+    }
+
     suspend fun sessions(project: Project, limit: Int = 30): List<SessionSummary> = withContext(Dispatchers.IO) {
         val encoded = android.net.Uri.encode(project.name)
         val payload = execute(request("/api/projects/$encoded/sessions?limit=$limit&offset=0"))

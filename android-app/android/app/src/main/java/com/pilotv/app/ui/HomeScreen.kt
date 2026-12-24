@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,8 +71,9 @@ fun HomeScreen(
     val selectedProject by repo.selectedProject.collectAsStateWithLifecycle()
     var sheet by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
-    var newProjectName by remember { mutableStateOf("") }
     var newProjectPath by remember { mutableStateOf("") }
+    var showFolderPicker by remember { mutableStateOf(false) }
+    var createError by remember { mutableStateOf<String?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     val active = book.hosts.firstOrNull { it.id == book.activeId }
 
@@ -231,43 +233,52 @@ fun HomeScreen(
             onDismissRequest = { showNewProjectDialog = false },
             title = { Text("新建项目") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedTextField(
-                        value = newProjectName,
-                        onValueChange = { newProjectName = it },
-                        label = { Text("项目名称") },
-                        placeholder = { Text("例如：我的项目") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "选择电脑上的目录作为工作区，或新建文件夹；也可以直接粘贴路径（不存在时会自动创建）。项目名默认取目录名。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedTextField(
                         value = newProjectPath,
                         onValueChange = { newProjectPath = it },
-                        label = { Text("项目路径") },
-                        placeholder = { Text("例如：/Users/leo/projects/my-project") },
+                        label = { Text("项目目录") },
+                        placeholder = { Text("例如：C:\\Users\\leo\\projects\\my-project") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        trailingIcon = {
+                            IconButton(onClick = { showFolderPicker = true }) {
+                                Icon(Icons.Filled.CreateNewFolder, "浏览目录")
+                            }
+                        },
                     )
+                    TextButton(onClick = { showFolderPicker = true }) {
+                        Icon(Icons.Outlined.Folder, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("从目录中选择 / 新建文件夹")
+                    }
+                    if (createError != null) {
+                        Text(createError!!, style = MaterialTheme.typography.labelSmall, color = RiskCritical)
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (newProjectName.isNotBlank() && newProjectPath.isNotBlank()) {
-                            repo.createProject(newProjectName, newProjectPath) { result ->
-                                result.onSuccess { project ->
-                                    repo.openProject(project)
-                                    newProjectName = ""
+                        val path = newProjectPath.trim().trimEnd('/', '\\')
+                        if (path.isNotBlank()) {
+                            createError = null
+                            repo.createWorkspace("new", path) { result ->
+                                result.onSuccess {
                                     newProjectPath = ""
                                     showNewProjectDialog = false
                                 }.onFailure { error ->
-                                    // 错误处理：显示通知
-                                    showNewProjectDialog = false
+                                    createError = error.message ?: "创建项目失败"
                                 }
                             }
                         }
                     },
-                    enabled = newProjectName.isNotBlank() && newProjectPath.isNotBlank(),
+                    enabled = newProjectPath.isNotBlank(),
                 ) {
                     Text("创建")
                 }
@@ -276,6 +287,19 @@ fun HomeScreen(
                 TextButton(onClick = { showNewProjectDialog = false }) {
                     Text("取消")
                 }
+            },
+        )
+    }
+
+    if (showFolderPicker) {
+        FolderPickerDialog(
+            repo = repo,
+            initialPath = newProjectPath.ifBlank { selectedProject?.path },
+            onDismiss = { showFolderPicker = false },
+            onPicked = { path ->
+                newProjectPath = path
+                createError = null
+                showFolderPicker = false
             },
         )
     }
