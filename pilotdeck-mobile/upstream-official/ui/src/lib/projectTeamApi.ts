@@ -26,7 +26,10 @@ export async function sessionExecutionMode(projectRoot: string, sessionKey: stri
         method: executionMode === undefined ? 'GET' : 'PUT',
         ...(executionMode !== undefined ? { body: JSON.stringify({ executionMode }) } : {}),
     });
-    if (!response.ok) throw new ProjectTeamRequestError(await readErrorDetail(response) || 'Could not load or save execution mode.', response.status);
+    if (!response.ok) {
+        const failure = await readErrorDetail(response);
+        throw new ProjectTeamRequestError(failure.detail || 'Could not load or save execution mode.', response.status, failure.code);
+    }
     const result = (await response.json()).executionMode;
     if (result !== 'autoSplit' && result !== 'solo') throw new Error('Invalid session execution mode.');
     return result;
@@ -38,7 +41,10 @@ export async function sessionAgentBinding(projectRoot: string, sessionKey: strin
         method: agentId === undefined ? 'GET' : 'PUT',
         ...(agentId !== undefined ? { body: JSON.stringify({ agentId }) } : {}),
     });
-    if (!response.ok) throw new ProjectTeamRequestError(await readErrorDetail(response) || '会话角色加载或保存失败', response.status);
+    if (!response.ok) {
+        const failure = await readErrorDetail(response);
+        throw new ProjectTeamRequestError(failure.detail || '会话角色加载或保存失败', response.status, failure.code);
+    }
     return (await response.json()).agentId;
 }
 
@@ -52,24 +58,55 @@ export class ProjectTeamConflictError extends Error {
 
 export class ProjectTeamRequestError extends Error {
     readonly status: number;
+    readonly code: string;
 
-    constructor(message: string, status: number) {
+    constructor(message: string, status: number, code = '') {
         super(message);
         this.name = 'ProjectTeamRequestError';
         this.status = status;
+        this.code = code;
     }
+}
+
+/** 旧版后端没有 /api/project-team 路由时的固定 404 错误码。 */
+export const PROJECT_TEAM_ROUTE_MISSING_CODE = 'API_ROUTE_NOT_FOUND';
+
+/**
+ * 旧版后端缺少 project-team 路由（404 + API_ROUTE_NOT_FOUND）。
+ * 团队功能不可用时不应把整段对话一起锁死，调用方据此降级。
+ */
+export function isProjectTeamUnsupported(error: unknown): boolean {
+    if (!(error instanceof ProjectTeamRequestError)) return false;
+    if (error.status !== 404) return false;
+    return error.code === PROJECT_TEAM_ROUTE_MISSING_CODE || /API route not found/i.test(error.message);
 }
 
 function teamUrl(projectRoot: string): string {
     return `${PROJECT_TEAM_API_BASE}?projectRoot=${encodeURIComponent(projectRoot)}`;
 }
 
-async function readErrorDetail(response: Response): Promise<string> {
+type ProjectTeamErrorBody = { error?: unknown; message?: unknown } | null;
+
+function parseErrorBody(body: ProjectTeamErrorBody): { detail: string; code: string } {
+    const error = body?.error;
+    if (typeof error === 'string') return { detail: error, code: '' };
+    if (error && typeof error === 'object') {
+        const record = error as { message?: unknown; code?: unknown };
+        return {
+            detail: typeof record.message === 'string'
+                ? record.message
+                : typeof record.code === 'string' ? record.code : '',
+            code: typeof record.code === 'string' ? record.code : '',
+        };
+    }
+    return { detail: typeof body?.message === 'string' ? body.message : '', code: '' };
+}
+
+async function readErrorDetail(response: Response): Promise<{ detail: string; code: string }> {
     try {
-        const body = await response.json() as { error?: string; message?: string } | null;
-        return body?.error || body?.message || '';
+        return parseErrorBody(await response.json() as ProjectTeamErrorBody);
     } catch {
-        return '';
+        return { detail: '', code: '' };
     }
 }
 
@@ -83,10 +120,11 @@ export async function fetchProjectTeam(
         ...(options.signal ? { signal: options.signal } : {}),
     });
     if (!response.ok) {
-        const detail = await readErrorDetail(response);
+        const failure = await readErrorDetail(response);
         throw new ProjectTeamRequestError(
-            `读取项目团队配置失败（HTTP ${response.status}${detail ? `：${detail}` : ''}）`,
+            `读取项目团队配置失败（HTTP ${response.status}${failure.detail ? `：${failure.detail}` : ''}）`,
             response.status,
+            failure.code,
         );
     }
     const data = await response.json();
@@ -115,14 +153,15 @@ export async function saveProjectTeam(input: {
     });
 
     if (response.status === 409) {
-        const detail = await readErrorDetail(response);
-        throw new ProjectTeamConflictError(detail || undefined);
+        const failure = await readErrorDetail(response);
+        throw new ProjectTeamConflictError(failure.detail || undefined);
     }
     if (!response.ok) {
-        const detail = await readErrorDetail(response);
+        const failure = await readErrorDetail(response);
         throw new ProjectTeamRequestError(
-            `保存项目团队配置失败（HTTP ${response.status}${detail ? `：${detail}` : ''}）`,
+            `保存项目团队配置失败（HTTP ${response.status}${failure.detail ? `：${failure.detail}` : ''}）`,
             response.status,
+            failure.code,
         );
     }
 

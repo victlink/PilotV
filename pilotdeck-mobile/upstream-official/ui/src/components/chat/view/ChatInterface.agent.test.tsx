@@ -120,6 +120,7 @@ vi.mock('../hooks/useChatComposerState', async (importOriginal) => {
 
 vi.mock('../../../lib/projectTeamApi', () => ({
   fetchProjectTeam: chatMocks.fetchProjectTeam,
+  isProjectTeamUnsupported: (error: unknown) => Boolean((error as { legacyBackend?: boolean } | null)?.legacyBackend),
   sessionAgentBinding: chatMocks.sessionAgentBinding,
   sessionExecutionMode: chatMocks.sessionExecutionMode,
 }));
@@ -332,6 +333,20 @@ describe('ChatInterfaceV2 project agents', () => {
     await waitFor(() => expect(sendMessage).toHaveBeenCalled());
     expect(sendMessage.mock.calls[0][0].options.agentId).toBe('agent-a');
     expect(screen.queryByRole('button', { name: '重试会话角色' })).toBeNull();
+  });
+
+  it('degrades gracefully when the backend has no project-team routes', async () => {
+    const legacy = Object.assign(new Error('API route not found: GET /api/project-team/session-agent'), { legacyBackend: true });
+    chatMocks.sessionAgentBinding.mockRejectedValueOnce(legacy);
+    chatMocks.sessionExecutionMode.mockRejectedValueOnce(legacy);
+    const sendMessage = vi.fn();
+    renderChat(sendMessage);
+    await waitFor(() => expect(chatMocks.sessionExecutionMode).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByRole('button', { name: '重试会话角色' })).toBeNull();
+    expect(screen.queryByText('Execution mode unavailable — retry')).toBeNull();
+    fireEvent.click(screen.getByTestId('regenerate'));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalled());
   });
 
   it('retries the failed save explicitly without silently discarding the selected agent', async () => {

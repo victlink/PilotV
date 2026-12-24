@@ -87,6 +87,7 @@ dist
 # so we build to dist.next and rename) — keep the files, keep them out of git.
 dist.old-*
 dist.next
+dist.new
 .output
 
 # Gatsby files

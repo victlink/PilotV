@@ -10,7 +10,7 @@ import { useTasksSettings } from '../../../contexts/TasksSettingsContext';
 import { useToast } from '../../../contexts/ToastContext';
 import { api } from '../../../utils/api';
 import type { ChatInterfaceProps, ChatMessage, ChatRunMode, PermissionMode, Provider } from '../types/types';
-import { fetchProjectTeam, sessionAgentBinding, sessionExecutionMode, type ExecutionMode, ProjectTeamConflictError, saveProjectTeam } from '../../../lib/projectTeamApi';
+import { fetchProjectTeam, isProjectTeamUnsupported, sessionAgentBinding, sessionExecutionMode, type ExecutionMode, ProjectTeamConflictError, saveProjectTeam } from '../../../lib/projectTeamApi';
 import type { ProjectAgentModel, ProjectTeamAgent, ProjectTeamConfig } from '../../../lib/projectTeam';
 import { withAgentModel } from './agentModelScope';
 import {
@@ -386,9 +386,15 @@ function ChatInterface({
       if (!cancelled && request === bindingRequestRef.current) setAgentBinding({ scope: bindingScope, agentId, ready: true });
     }).catch((error) => {
       if (!cancelled && request === bindingRequestRef.current) {
+        if (isProjectTeamUnsupported(error)) {
+          // 旧版后端没有 /api/project-team：团队角色不可用，但不能因此把对话锁死。
+          setAgentBinding({ scope: bindingScope, agentId: undefined, ready: true });
+          return;
+        }
+        const message = error instanceof Error ? error.message : String(error);
         setAgentBinding({ scope: bindingScope, agentId: undefined, ready: false });
-        setBindingError({ scope: bindingScope, operation: 'load', message: error.message });
-        addToast('error', error.message);
+        setBindingError({ scope: bindingScope, operation: 'load', message });
+        addToast('error', message);
       }
     });
     return () => { cancelled = true; };
@@ -424,7 +430,12 @@ function ChatInterface({
     let cancelled = false;
     void sessionExecutionMode(projectRoot, bindingSessionId)
       .then(mode => { if (!cancelled) setExecution({ scope: bindingScope, mode, status: 'ready' }); })
-      .catch(() => { if (!cancelled) setExecution({ scope: bindingScope, mode: 'autoSplit', status: 'error' }); });
+      .catch((error) => {
+        if (!cancelled) {
+          // 旧版后端没有 /api/project-team：按默认模式继续，不阻塞发送。
+          setExecution({ scope: bindingScope, mode: 'autoSplit', status: isProjectTeamUnsupported(error) ? 'ready' : 'error' });
+        }
+      });
     return () => { cancelled = true; };
   }, [projectRoot, isDraftExecution, sessionIsReadOnly, bindingSessionId, bindingScope, executionReload]);
 
