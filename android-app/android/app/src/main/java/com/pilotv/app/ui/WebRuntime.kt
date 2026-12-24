@@ -1,12 +1,16 @@
 package com.pilotv.app.ui
 
 import android.Manifest
+import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.content.ContextWrapper
 import android.net.Uri
 import android.net.http.SslCertificate
 import android.net.http.SslError
 import android.os.Message
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
@@ -16,6 +20,11 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebView.WebViewTransport
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.pilotv.app.MainActivity
 import com.pilotv.app.data.CertFingerprint
 import com.pilotv.app.data.Host
 import java.security.cert.X509Certificate
@@ -67,8 +76,13 @@ object WebRuntime {
         webView: WebView,
         host: Host,
         callbacks: Callbacks,
+        /** 弹窗输出窗口的全屏容器；主 WebView 留空，默认挂到 Activity 顶层。 */
+        customViewHost: FrameLayout? = null,
     ): () -> Unit {
         val context = webView.context
+        val activity = generateSequence<Context>(context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -90,6 +104,15 @@ object WebRuntime {
         webView.overScrollMode = WebView.OVER_SCROLL_NEVER
 
         val dialogs = mutableListOf<Dialog>()
+        var customView: View? = null
+        var customCallback: WebChromeClient.CustomViewCallback? = null
+        fun hideCustomView() {
+            customView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+            customView = null
+            customCallback?.onCustomViewHidden()
+            customCallback = null
+            (activity as? MainActivity)?.let { it.setStatusBarHidden(it.isImmersiveStatusBar()) }
+        }
         webView.webViewClient = object : WebViewClient() {
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 val pinned = host.pinnedSha256
@@ -115,6 +138,26 @@ object WebRuntime {
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            /** Web 端「⛶ 全屏」走 HTML Fullscreen API，必须把 customView 提到最顶层并隐藏系统顶栏。 */
+            override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+                hideCustomView()
+                val container = customViewHost
+                    ?: activity?.findViewById<FrameLayout>(android.R.id.content)
+                    ?: run { callback.onCustomViewHidden(); return }
+                container.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+                customView = view
+                customCallback = callback
+                (activity as? MainActivity)?.setStatusBarHidden(true)
+            }
+
+            override fun onHideCustomView() = hideCustomView()
+
             override fun onPermissionRequest(request: PermissionRequest) {
                 val needed = mutableListOf<String>()
                 request.resources.forEach { res ->
@@ -153,21 +196,38 @@ object WebRuntime {
             ): Boolean {
                 val transport = resultMsg.obj as? WebViewTransport ?: return false
                 val popup = WebView(context)
-                configure(popup, host, callbacks)
+                val dialogRoot = FrameLayout(context)
+                configure(popup, host, callbacks, customViewHost = dialogRoot)
                 transport.webView = popup
                 resultMsg.sendToTarget()
-                val dialog = Dialog(context, android.R.style.Theme_NoTitleBar_Fullscreen)
-                dialog.setContentView(popup)
-                dialog.setOnDismissListener {
-                    dialogs.remove(dialog)
-                    popup.destroy()
+                val dialog = Dialog(context, android.R.style.Theme_NoTitleBar_Fullscreen).apply {
+                    setContentView(dialogRoot)
+                    setOnDismissListener {
+                        dialogs.remove(this)
+                        popup.destroy()
+                        (activity as? MainActivity)?.let { it.setStatusBarHidden(it.isImmersiveStatusBar()) }
+                    }
                 }
                 dialogs.add(dialog)
                 dialog.show()
+                // 输出窗口是独立 Window，必须单独隐藏系统顶栏，否则安卓顶栏会盖在画面上方。
+                dialog.window?.let { w ->
+                    w.setLayout(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    )
+                    WindowCompat.setDecorFitsSystemWindows(w, false)
+                    WindowInsetsControllerCompat(w, w.decorView).apply {
+                        hide(WindowInsetsCompat.Type.statusBars())
+                        systemBarsBehavior =
+                            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    }
+                }
                 return true
             }
         }
         return {
+            hideCustomView()
             dialogs.toList().forEach { runCatching { it.dismiss() } }
             dialogs.clear()
         }

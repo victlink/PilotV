@@ -1,9 +1,9 @@
 {
-  "versionName": "0.5.2",
-  "versionCode": 16,
+  "versionName": "0.5.3",
+  "versionCode": 17,
   "apk": "pilotv-android-latest.apk",
-  "sha256": "27f9d5f07861b5e927231f138e36990aa846d597d116e5517d47132cb7442195",
+  "sha256": "d06fb5dbf0a539399f9c39f18d13a6a1a2239e898e5dc94a08c247811fe6c081",
   "size": 2625051,
-  "notes": "新建项目支持浏览/选择宿主本地目录并新建文件夹，不再只能手输路径；选已有目录或粘贴新路径均可创建工作区",
+  "notes": "连接后沉浸式全屏：隐藏安卓系统顶栏，输出窗口与 Web 全屏画面置于最前端，不再被系统状态栏遮挡",
   "updatedAt": "2026-12-24"
 }

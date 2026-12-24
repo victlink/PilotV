@@ -37,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +53,9 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.ImageLoader
 import com.pilotv.app.data.PilotVRepository
@@ -87,6 +91,41 @@ class MainActivity : ComponentActivity() {
      */
     private val deepLink = mutableStateOf<String?>(null)
 
+    /** 已配对宿主后常驻沉浸；从边缘下滑可临时唤出系统栏。 */
+    private var immersiveStatusBar = false
+
+    override fun onResume() {
+        super.onResume()
+        if (immersiveStatusBar) setStatusBarHidden(true)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && immersiveStatusBar) setStatusBarHidden(true)
+    }
+
+    /** 连接后 / 全屏输出时调用：隐藏安卓顶栏，让画面真正铺到屏幕最上沿。 */
+    fun setImmersiveStatusBar(immersive: Boolean) {
+        immersiveStatusBar = immersive
+        setStatusBarHidden(immersive)
+    }
+
+    fun isImmersiveStatusBar(): Boolean = immersiveStatusBar
+
+    /** 仅调整当前显示态，不改变常驻沉浸开关（供 WebView 全屏进出使用）。 */
+    fun setStatusBarHidden(hidden: Boolean) {
+        WindowCompat.setDecorFitsSystemWindows(window, !hidden)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            if (hidden) {
+                hide(WindowInsetsCompat.Type.statusBars())
+                systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                show(WindowInsetsCompat.Type.statusBars())
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val repo = (application as PilotVApp).repo
@@ -102,6 +141,7 @@ class MainActivity : ComponentActivity() {
                         deviceName = Build.MODEL ?: "Android",
                         deepLink = deepLink.value,
                         onDeepLinkHandled = { deepLink.value = null },
+                        onImmersiveChange = { hidden -> setImmersiveStatusBar(hidden) },
                     )
                 }
             }
@@ -147,6 +187,7 @@ private fun PilotVHost(
     deviceName: String,
     deepLink: String? = null,
     onDeepLinkHandled: () -> Unit = {},
+    onImmersiveChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -174,6 +215,13 @@ private fun PilotVHost(
     var chatOpen by remember { mutableStateOf(false) }
     var newProject by remember { mutableStateOf<Project?>(null) }
     var annotationTarget by remember { mutableStateOf<AnnotationTarget?>(null) }
+
+    // 配对连接后进入沉浸全屏；配对页/未连接时保留系统顶栏方便操作。
+    val connected = book.hosts.isNotEmpty() && !pairing
+    DisposableEffect(connected, onImmersiveChange) {
+        onImmersiveChange(connected)
+        onDispose { }
+    }
 
     val host = book.hosts.firstOrNull { it.id == book.activeId } ?: book.hosts.firstOrNull()
     val imageLoader = remember(host?.id, host?.token, host?.deviceOrigin, host?.origin, context) {
