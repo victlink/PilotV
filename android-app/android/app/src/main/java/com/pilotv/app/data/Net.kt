@@ -3,6 +3,7 @@ package com.pilotv.app.data
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -190,11 +191,15 @@ class PilotVClient(
             put("name", name)
             put("path", path)
         }
-        val payload = execute(request("/api/projects", "POST", body))
+        // 端点是 /api/projects/create：后端只认 body.path，项目名由路径推导。
+        // 响应形如 { success:true, project:{...} } —— 字段嵌在 project 下，必须下钻再解析，
+        // 否则读到的全是 null、只能回落成用户输入的名字和手填路径。
+        val payload = execute(request("/api/projects/create", "POST", body))
+        val project = payload["project"] as? JsonObject ?: payload
         Project(
-            name = payload.str("name") ?: name,
-            path = payload.str("path", "fullPath", "full_path") ?: path,
-            sessionCount = payload.int("sessionCount", "session_count") ?: 0,
+            name = project.str("name") ?: name,
+            path = project.str("path", "fullPath", "full_path") ?: path,
+            sessionCount = project.int("sessionCount", "session_count") ?: 0,
         )
     }
 
@@ -471,6 +476,35 @@ class PilotVClient(
         payload.str("text", "transcript") ?: throw ApiException("识别成功但没有返回文字")
     }
 
+    /**
+     * 上传聊天附件（对齐 Web 端 POST /api/projects/:projectName/upload-attachments）。
+     *
+     * 后端 multer 以字段名 `attachments` 接收（≤10 个、单文件 20MB），落盘到项目根的
+     * `.tmp/chat-attachments/<ts>-<rand>/`，再按 MIME 分流回传两份结构化结果：
+     *   { images: [{ name, data:"data:<mime>;base64,...", path, size, mimeType }],
+     *     files:  [{ name, path, size, mimeType }] }
+     * 这个形状正好是 bridge uiImagesToAttachments / uiFilesToAttachments 期望的入参，
+     * 因此把返回值原样塞进 sendChat 的 options.images / options.attachments 即可。
+     * multipart 绕过只处理 JSON 的统一 request()，照抄 voiceTranscribe 的写法。
+     */
+    suspend fun uploadAttachments(projectPath: String, files: List<File>): JsonObject = withContext(Dispatchers.IO) {
+        require(files.isNotEmpty()) { "没有可上传的文件" }
+        val builder = MultipartBody.Builder().setType(MultipartBody.FORM)
+        files.forEach { file ->
+            // 不猜 MIME 会让后端无法分桶，这里统一给 octet-stream，后端仍以真实 mimetype 为准
+            val part = MultipartBody.Part.createFormData("attachments", file.name, file.asRequestBody("application/octet-stream".toMediaType()))
+            builder.addPart(part)
+        }
+        val req = Request.Builder()
+            .url(url("/api/projects/" + android.net.Uri.encode(projectPath) + "/upload-attachments"))
+            .header("Authorization", "Bearer ${host.token}")
+            .header("Accept", "application/json")
+            .apply { if (host.deviceOrigin.isNotBlank()) header("X-PilotV-Device", host.deviceOrigin) }
+            .post(builder.build())
+            .build()
+        execute(req)
+    }
+
     suspend fun downloadAudio(path: String, dest: File): File = withContext(Dispatchers.IO) {
         val full = if (path.startsWith("http")) path else origin.trimEnd('/') + path
         val req = Request.Builder()
@@ -596,6 +630,9 @@ class PilotVClient(
     /**
      * 聊天：与 Web 端同一条 WS 协议（`pilotdeck-command`）。
      * 会话级长连接由 [EventSocket] 持有，这里只借它发一帧。
+     *
+     * @param images uploadAttachments 返回的 `images` 数组原样传入（bridge 会转成 image 附件）
+     * @param attachments uploadAttachments 返回的 `files` 数组原样传入
      */
     fun sendChat(
         socket: WebSocket,
@@ -604,6 +641,8 @@ class PilotVClient(
         sessionId: String?,
         model: String? = null,
         selection: JsonObject? = null,
+        images: JsonArray = JsonArray(emptyList()),
+        attachments: JsonArray = JsonArray(emptyList()),
     ): Boolean {
         val options = buildJsonObject {
             put("projectPath", projectPath)
@@ -617,6 +656,10 @@ class PilotVClient(
             // Web 端以 modelSelection 为准；model 只是给老执行器兜底。
             if (selection != null) put("modelSelection", selection)
             else if (!model.isNullOrBlank()) put("model", model)
+            // WS 的 options.images / options.attachments 由 bridge submitTurn 直接消费
+            // （uiImagesToAttachments + uiFilesToAttachments），与 HTTP 提交同一套字段，无需另发请求。
+            if (images.size() > 0) put("images", images)
+            if (attachments.size() > 0) put("attachments", attachments)
         }
         val frame = buildJsonObject {
             put("type", "pilotdeck-command")

@@ -19,8 +19,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /** 发到通知栏的东西。谁发通知不在这里决定（见 service/Notifier）。 */
@@ -342,33 +345,84 @@ class PilotVRepository(context: Context) {
         }
     }
 
-    fun send(text: String) {
+    fun send(text: String, files: List<File> = emptyList()) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        val session = _current.value ?: return
+        if (trimmed.isEmpty() && files.isEmpty()) return
+        val session = _current.value ?: run {
+            // 新会话还没有 session.id，但项目路径是已知的，直接按项目起一轮
+            projectPathOf()?.let { startNewSession(it, trimmed, files); return } ?: return
+        }
         val sock = socket?.webSocket ?: run {
             _notice.tryEmit("实时通道未连接，消息没有发出去")
             return
         }
-        val api = client ?: return
-        val optimistic = ChatItem.User("local-${System.currentTimeMillis()}", System.currentTimeMillis(), trimmed)
-        _messages.value = _messages.value + optimistic
-        val delivered = api.sendChat(
-            sock, trimmed, session.projectPath, session.id,
-            selection = _modelChoice.value.asJson(),
-        )
-        if (!delivered) {
-            _messages.value = _messages.value + ChatItem.Notice(
-                "local-err-${System.currentTimeMillis()}", System.currentTimeMillis(), "发送失败：实时通道已断开", error = true,
+        val api = client ?: run {
+            _notice.tryEmit("未连接宿主，无法发送")
+            return
+        }
+
+        scope.launch {
+            // 先传附件拿到 images/files 结构化结果，再带着它发 WS 帧 —— bridge 会原样消费这两段
+            val (images, attachments) = runCatching { uploadAttachmentsFor(session.projectPath, files) }
+                .getOrElse {
+                    _messages.value = _messages.value + ChatItem.Notice(
+                        "local-err-${System.currentTimeMillis()}", System.currentTimeMillis(),
+                        "附件上传失败：${it.message}", error = true,
+                    )
+                    Pair(JsonArray(emptyList()), JsonArray(emptyList()))
+                }
+            val optimistic = ChatItem.User(
+                id = "local-${System.currentTimeMillis()}", at = System.currentTimeMillis(), text = trimmed,
+                attachments = attachmentNames(images, attachments),
             )
+            _messages.value = _messages.value + optimistic
+            val delivered = api.sendChat(
+                sock, trimmed, session.projectPath, session.id,
+                selection = _modelChoice.value.asJson(),
+                images = images, attachments = attachments,
+            )
+            if (!delivered) {
+                _messages.value = _messages.value + ChatItem.Notice(
+                    "local-err-${System.currentTimeMillis()}", System.currentTimeMillis(), "发送失败：实时通道已断开", error = true,
+                )
+            }
         }
     }
 
-    fun startNewSession(projectPath: String, text: String) {
+    /** 当前会话的项目路径；没有会话时退回最近打开的项目。 */
+    private fun projectPathOf(): String? = _current.value?.projectPath ?: _projects.value.firstOrNull()?.path
+
+    private suspend fun uploadAttachmentsFor(projectPath: String, files: List<File>): Pair<JsonArray, JsonArray> {
+        if (files.isEmpty()) return Pair(JsonArray(emptyList()), JsonArray(emptyList()))
+        val payload = client?.uploadAttachments(projectPath, files) ?: throw ApiException("未连接宿主")
+        return Pair(payload["images"] as? JsonArray ?: JsonArray(emptyList()), payload["files"] as? JsonArray ?: JsonArray(emptyList()))
+    }
+
+    /** 把上传结果里的名字拼成一行，用于气泡回显。 */
+    private fun attachmentNames(images: JsonArray, attachments: JsonArray): List<String> =
+        (images + attachments).mapNotNull { entry ->
+            (entry as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        }
+
+    fun startNewSession(projectPath: String, text: String, files: List<File> = emptyList()) {
         val sock = socket?.webSocket ?: return
         val api = client ?: return
-        _messages.value = listOf(ChatItem.User("local-${System.currentTimeMillis()}", System.currentTimeMillis(), text))
-        api.sendChat(sock, text, projectPath, null, selection = _modelChoice.value.asJson())
+        val at = System.currentTimeMillis()
+        _messages.value = listOf(ChatItem.User("local-$at", at, text))
+        scope.launch {
+            val (images, attachments) = runCatching { uploadAttachmentsFor(projectPath, files) }.getOrElse {
+                _messages.value = _messages.value + ChatItem.Notice(
+                    "local-err-${System.currentTimeMillis()}", System.currentTimeMillis(),
+                    "附件上传失败：${it.message}", error = true,
+                )
+                Pair(JsonArray(emptyList()), JsonArray(emptyList()))
+            }
+            // 用真实文件名回填乐观消息（占位时还拿不到名字）
+            _messages.value = _messages.value.map { item ->
+                if (item is ChatItem.User && item.id == "local-$at") item.copy(attachments = attachmentNames(images, attachments)) else item
+            }
+            api.sendChat(sock, text, projectPath, null, selection = _modelChoice.value.asJson(), images = images, attachments = attachments)
+        }
     }
 
     fun stopTurn() {

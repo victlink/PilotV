@@ -174,7 +174,13 @@ sealed interface ChatItem {
     val id: String
     val at: Long
 
-    data class User(override val id: String, override val at: Long, val text: String) : ChatItem
+    /** attachments 是本条消息随带的附件名（图片 + 文档），用于在气泡里回显"我传了什么"。 */
+    data class User(
+        override val id: String,
+        override val at: Long,
+        val text: String,
+        val attachments: List<String> = emptyList(),
+    ) : ChatItem
     data class Assistant(override val id: String, override val at: Long, val text: String, val streaming: Boolean = false) : ChatItem
     data class Tool(override val id: String, override val at: Long, val name: String, val detail: String, val ok: Boolean? = null) : ChatItem
     data class Notice(override val id: String, override val at: Long, val text: String, val error: Boolean = false) : ChatItem

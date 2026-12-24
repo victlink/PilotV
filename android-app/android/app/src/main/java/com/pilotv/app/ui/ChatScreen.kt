@@ -1,6 +1,11 @@
 package com.pilotv.app.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,6 +73,15 @@ fun ChatScreen(
     val choice by repo.modelChoice.collectAsStateWithLifecycle()
     var modelPickerOpen by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
+    // 待发附件：对齐 Web 端输入框的「输入文件」。SAF 返回的是 content:// uri，
+    // 而上传走的是 multipart（需要真实文件名 + 可读取的流），所以这里先落到本地缓存再传。
+    var pendingFiles by remember { mutableStateOf<List<PendingAttachment>>(emptyList()) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val attachPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch { pendingFiles = pendingFiles + uris.mapNotNull { PendingAttachment.resolve(context, it) } }
+    }
     val listState = rememberLazyListState()
     val relevant = approvals.filter { session == null || it.sessionId == session?.id }
     val modelLabel = if (choice.mode == "auto") {
