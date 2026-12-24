@@ -366,7 +366,10 @@ function buildArgs(kind, args, { model } = {}) {
   const auto = args.autoApprove !== false;
   if (kind === 'opencode') {
     // opencode run <message> ...（-m 是 provider/model#variant）
-    const a = ['run'];
+    // --standalone: 用私有 server 跑本次调用，不共享桌面版后台 service；
+    // 这样 CLI 升级到 2.6.7 后即使桌面端仍是旧版，执行核心也是新版本，
+    // 且并行多次 delegate 之间不会互相占用同一 service 会话。
+    const a = ['run', '--standalone'];
     if (args.emitJson !== false) a.push('--format', 'json');
     if (args.sessionId) a.push('--session', String(args.sessionId));
     if (auto) a.push('--auto');

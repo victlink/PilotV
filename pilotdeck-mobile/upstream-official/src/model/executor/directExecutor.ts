@@ -265,7 +265,8 @@ function lastUserText(request: CanonicalModelRequest): string {
 
 function buildArgs(kind: string, prompt: string, model?: string): string[] {
   if (kind === "opencode") {
-    const a = ["run", "--format", "json", "--auto"];
+    // 私有 server：不共享桌面版后台 service，避免版本不一致与并行调用互相占用。
+    const a = ["run", "--standalone", "--format", "json", "--auto"];
     if (model) a.push("--model", model);
     a.push(prompt);
     return a;
