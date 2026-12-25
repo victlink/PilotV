@@ -389,6 +389,39 @@
         "releaseLink": "PilotV release notes & app downloads",
         "projectLink": "PilotV project home",
         "footnote": "App release notes, packages and installation docs are published in the PilotV project Releases. This QR code and the standalone /pair page share the same one-time pairing credentials."
+      },
+      "updateCard": {
+        "title": "App & PC updates",
+        "summary": "Manage updates for the Android app and the PC host (this server): check manually or enable automatic updates.",
+        "app": {
+          "title": "Android app",
+          "summary": "Check for and install the latest Android app. You can switch between manual and automatic updates in the dialog.",
+          "open": "Open app update",
+          "footnote": "Automatic mode checks for new versions after connecting to a host and shows a reminder dialog; manual mode only checks when you open this entry."
+        },
+        "pc": {
+          "title": "PC host",
+          "summary": "Update the PilotV service running on this computer. Automatic mode checks periodically, prepares the update, and restarts the service in the background.",
+          "modeLabel": "PC update mode",
+          "modeManual": "Manual",
+          "modeAuto": "Automatic",
+          "manualHint": "Manual mode: the PC host only updates after you click Check and confirm.",
+          "autoHint": "Automatic mode: checks periodically in the background and automatically prepares the update and restarts the service (official clean main deployments only).",
+          "currentVersion": "Current PC version:",
+          "unknownVersion": "Unknown",
+          "check": "Check PC updates",
+          "checking": "Checking…",
+          "apply": "Update PC now",
+          "applying": "Preparing update…",
+          "restart": "Restart service to apply",
+          "restarting": "Restarting…",
+          "restartHint": "The new release is prepared. Restart the service to apply it; the page reloads automatically.",
+          "updateAvailable": "New version available:",
+          "updateInProgress": "An update is already in progress. Please wait.",
+          "modeUnavailable": "This PC host does not support update mode settings (it may be an older version).",
+          "modeSaveFailed": "Failed to save update mode:",
+          "loadFailed": "Failed to read PC update info:"
+        }
       }
     },
     "invalidYaml": {

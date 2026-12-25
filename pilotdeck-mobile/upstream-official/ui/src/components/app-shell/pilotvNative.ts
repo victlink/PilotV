@@ -8,6 +8,8 @@
 export interface PilotVNativeBridge {
   /** 调起原生扫码配对：扫电脑上的 PilotV 配对二维码，成功后 App 会自动切到新宿主。 */
   startScan?: () => void;
+  /** 打开原生 App 更新对话框：检查新版本、切换手动/自动升级模式、下载安装。 */
+  showAppUpdate?: () => void;
 }
 
 declare global {
@@ -21,11 +23,27 @@ export function nativeScanAvailable(): boolean {
   return typeof window !== 'undefined' && typeof window.PilotVApp?.startScan === 'function';
 }
 
+/** 当前 App 壳是否提供原生更新入口（手动升级 + 手动/自动模式切换）。 */
+export function nativeAppUpdateAvailable(): boolean {
+  return typeof window !== 'undefined' && typeof window.PilotVApp?.showAppUpdate === 'function';
+}
+
 /** 调起原生扫码；浏览器里返回 false。 */
 export function startNativeScan(): boolean {
   if (!nativeScanAvailable()) return false;
   try {
     window.PilotVApp?.startScan?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 调起原生 App 更新对话框；浏览器里返回 false。 */
+export function showNativeAppUpdate(): boolean {
+  if (!nativeAppUpdateAvailable()) return false;
+  try {
+    window.PilotVApp?.showAppUpdate?.();
     return true;
   } catch {
     return false;

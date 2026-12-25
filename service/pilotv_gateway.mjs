@@ -684,6 +684,15 @@ const PILOTV_API_PREFIX = '/api/pilotv/';
 // 直接回 400「设备名不能为空」，二维码永远停在「正在生成」；GET /render.svg
 // 则被回成设备清单 JSON，图片也永远加载不出来。
 const PILOTV_PAIR_PREFIX = '/api/pilotv/pair/';
+// 电脑端升级模式接口也由后端提供（写在 ~/.pilotdeck/update-settings.json，并驱动
+// 后台自动更新循环），网关只负责透传，不能当成设备清单接口处理。
+const PILOTV_UPDATE_MODE_PREFIX = '/api/pilotv/update-mode';
+
+function isBackendPilotVApi(pathname) {
+  return pathname.startsWith(PILOTV_PAIR_PREFIX)
+    || pathname === PILOTV_UPDATE_MODE_PREFIX
+    || pathname.startsWith(`${PILOTV_UPDATE_MODE_PREFIX}/`);
+}
 
 function readJsonBody(request, limit = 64 * 1024) {
   return new Promise((resolve, reject) => {
@@ -885,9 +894,9 @@ export function createGateway(config) {
       return sendAndroidUpdateApk(request, response, downloadDir);
     }
 
-    // 只有网关自己的设备管理接口才就地处理；扫码配对一律转发给当前设备的后端。
+    // 只有网关自己的设备管理接口才就地处理；扫码配对与电脑端升级模式一律转发给当前设备的后端。
     if (registry && url.pathname.startsWith(PILOTV_API_PREFIX)
-      && !url.pathname.startsWith(PILOTV_PAIR_PREFIX)) {
+      && !isBackendPilotVApi(url.pathname)) {
       return handleRegistryApi(request, response, url, config, registry);
     }
 

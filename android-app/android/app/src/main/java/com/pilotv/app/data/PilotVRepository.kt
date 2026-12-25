@@ -675,6 +675,29 @@ class PilotVRepository(context: Context) {
         }
     }
 
+    /** App 端升级模式：manual=手动检查，auto=连接后自动检查并提醒。落盘并立刻发布给 UI。 */
+    fun setUpdateMode(hostId: String, mode: String) {
+        val normalized = if (mode.equals("manual", ignoreCase = true)) "manual" else "auto"
+        scope.launch {
+            ioLock.withLock {
+                publish(
+                    hostStore.patch(hostId) { host -> host.copy(updateMode = normalized) },
+                )
+            }
+        }
+    }
+
+    /** auto 模式弹过更新提醒后记下版本号，避免每次启动重复打扰。 */
+    fun markUpdateNotified(hostId: String, version: String) {
+        scope.launch {
+            ioLock.withLock {
+                publish(
+                    hostStore.patch(hostId) { host -> host.copy(updateNotifiedVersion = version) },
+                )
+            }
+        }
+    }
+
     /** 更新检查走网关 /api/android/update/info，版本清单来自 downloads/android-version.json。 */
     fun checkUpdate(onInfo: (AndroidUpdateInfo) -> Unit, onError: (String) -> Unit) {
         val api = client ?: run { onError("还未连接宿主，请先扫码配对"); return }

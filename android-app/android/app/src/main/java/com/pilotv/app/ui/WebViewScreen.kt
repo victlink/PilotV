@@ -74,7 +74,8 @@ import java.util.Date
  * 4. 通知仍由 PilotVApp 的 EventService 在后台独立维持。
  *
  * 不额外叠加任何悬浮按钮或自定义菜单：界面、设备选择、扫码添加入口全部来自官方 UI。
- * 官方 UI 的「增加设备 -> 扫码添加」通过 JS 桥 window.PilotVApp.startScan() 调起原生扫码配对。
+ * 官方 UI 通过 JS 桥 window.PilotVApp 调起原生能力：startScan()（扫码配对）、
+ * showAppUpdate()（打开原生 App 更新对话框，含手动/自动升级模式切换）。
  *
  * 入口选择（0.6.3）：WebView 走系统 DNS，Android 上经常解析不了 Tailscale MagicDNS
  * （*.ts.net），OkHttp 有 TailnetDns 兜底而 WebView 没有。所以加载前先按「IP 字面量
@@ -154,6 +155,26 @@ fun WebViewScreen(
         var webView by remember { mutableStateOf<WebView?>(null) }
         var cleanupFullscreen by remember { mutableStateOf<(() -> Unit)?>(null) }
         var fileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+        var showAppUpdateDialog by remember { mutableStateOf(false) }
+        val autoUpdateChecked = remember { mutableStateOf(false) }
+
+        // auto 模式下宿主页面加载成功后自动查一次新版本；同一入口只查一次，
+        // 且只在「发现新版本且该版本还没提醒过」时弹窗，避免每次启动都打扰。
+        fun maybeAutoCheckAppUpdate() {
+            if (autoUpdateChecked.value) return
+            autoUpdateChecked.value = true
+            val h = currentHost
+            if (!h.updateMode.equals("auto", ignoreCase = true)) return
+            repo.checkUpdate(
+                onInfo = { info ->
+                    if (info.hasUpdate && info.latest.isNotBlank() && info.latest != h.updateNotifiedVersion) {
+                        showAppUpdateDialog = true
+                        repo.markUpdateNotified(h.id, info.latest)
+                    }
+                },
+                onError = { /* auto 模式静默失败，不打扰用户 */ },
+            )
+        }
 
         val fileChooser = rememberLauncherForActivityResult(
             ActivityResultContracts.OpenMultipleDocuments()
@@ -204,12 +225,13 @@ fun WebViewScreen(
                         cleanupFullscreen = { hideCustomView() }
                         configureSettings(this)
                         val currentWebView = this
-                        // 官方 UI「增加设备 -> 扫码添加」的唯一原生入口。
+                        // 官方 UI「增加设备 -> 扫码添加」「检查 App 更新」的原生入口。
                         // JS 桥回调运行在后台线程，切回主线程再改 Compose 状态。
                         addJavascriptInterface(
-                            AppScanBridge {
-                                Handler(Looper.getMainLooper()).post { currentOnAddHost() }
-                            },
+                            PilotVBridge(
+                                onScan = { Handler(Looper.getMainLooper()).post { currentOnAddHost() } },
+                                onShowAppUpdate = { Handler(Looper.getMainLooper()).post { showAppUpdateDialog = true } },
+                            ),
                             "PilotVApp",
                         )
                         CookieManager.getInstance().apply {
@@ -271,6 +293,7 @@ fun WebViewScreen(
                                 } else {
                                     // 真正加载成功：记住这个入口，原生 API/WS 也切过来。
                                     scope.launch { repo.adoptEndpoint(currentHost.id, currentEndpoint) }
+                                    maybeAutoCheckAppUpdate()
                                 }
                             }
 
@@ -361,14 +384,23 @@ fun WebViewScreen(
                     if (view.url != url) view.loadUrl(url)
                 },
             )
+            if (showAppUpdateDialog) {
+                AppUpdateDialog(repo, onDismiss = { showAppUpdateDialog = false })
+            }
         }
     }
 }
 
-/** JS 桥对象：方法名与官方 UI 里 pilotvNative.ts 调用的 window.PilotVApp.startScan 对应。 */
-class AppScanBridge(private val onScan: () -> Unit) {
+/** JS 桥对象：方法名与官方 UI 里 pilotvNative.ts 调用的 window.PilotVApp.* 对应。 */
+class PilotVBridge(
+    private val onScan: () -> Unit,
+    private val onShowAppUpdate: () -> Unit,
+) {
     @JavascriptInterface
     fun startScan() = onScan()
+
+    @JavascriptInterface
+    fun showAppUpdate() = onShowAppUpdate()
 }
 
 /** 官方 UI 的 WS 与 REST 都读 localStorage 中的 token；用配对凭据免掉二次登录。 */

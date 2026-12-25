@@ -1338,6 +1338,21 @@ test('扫码配对接口转发给后端，不再被设备管理接口吞掉', as
   });
 });
 
+test('电脑端升级模式接口转发给后端，不被设备管理接口吞掉', async () => {
+  await withGateway(async ({ get, send, originB }) => {
+    const read = await get('/api/pilotv/update-mode');
+    assert.equal(read.status, 200);
+    assert.equal(JSON.parse(read.body).backend, 'A');
+    assert.equal(JSON.parse(read.body).url, '/api/pilotv/update-mode');
+
+    const written = await send('PUT', '/api/pilotv/update-mode', { mode: 'auto' },
+      { [DEVICE_HEADER]: originB });
+    assert.equal(written.status, 200);
+    assert.equal(JSON.parse(written.body).backend, 'B');
+    assert.equal(JSON.parse(written.body).url, '/api/pilotv/update-mode');
+  });
+});
+
 test('/pair?d= 会把设备选择带到后续配对请求', async () => {
   await withGateway(async ({ get, originB }) => {
     const page = await get('/pair?d=' + encodeURIComponent(originB));

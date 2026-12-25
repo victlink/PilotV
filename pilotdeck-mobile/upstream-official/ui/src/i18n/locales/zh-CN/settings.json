@@ -389,6 +389,39 @@
         "releaseLink": "PilotV 版本介绍与客户端下载",
         "projectLink": "PilotV 项目主页",
         "footnote": "客户端版本说明、发行包与安装文档均发布于 PilotV 项目 Releases；关于页上的二维码与独立 /pair 扫码页使用同一套一次性配对凭据。"
+      },
+      "updateCard": {
+        "title": "应用与电脑端更新",
+        "summary": "管理安卓客户端与当前电脑端宿主（服务端）的升级方式：可以手动检查更新，也可以开启自动升级。",
+        "app": {
+          "title": "安卓客户端（App 端）",
+          "summary": "检查并安装最新版安卓 App，可在弹窗中切换手动 / 自动升级模式。",
+          "open": "打开 App 更新",
+          "footnote": "自动模式会在连接宿主后检查新版本并弹窗提醒；手动模式只有点此入口才会检查。"
+        },
+        "pc": {
+          "title": "电脑端宿主（PC 端）",
+          "summary": "更新当前这台电脑上运行的 PilotV 服务。自动模式会定时检查并在后台准备更新、重启服务。",
+          "modeLabel": "电脑端升级模式",
+          "modeManual": "手动",
+          "modeAuto": "自动",
+          "manualHint": "手动模式：只有点击「检查更新」并确认后才会升级电脑端。",
+          "autoHint": "自动模式：后台定时检查，发现新版本会自动准备并重启服务（仅限官方 clean main 部署）。",
+          "currentVersion": "当前电脑端版本：",
+          "unknownVersion": "未知",
+          "check": "检查电脑端更新",
+          "checking": "正在检查…",
+          "apply": "立即更新电脑端",
+          "applying": "正在准备更新…",
+          "restart": "重启服务以应用更新",
+          "restarting": "正在重启…",
+          "restartHint": "新版本已准备好，重启服务后生效；页面会自动刷新。",
+          "updateAvailable": "发现新版本：",
+          "updateInProgress": "已有更新正在进行，请稍候。",
+          "modeUnavailable": "当前电脑端不支持设置升级模式（可能版本较旧）。",
+          "modeSaveFailed": "保存升级模式失败：",
+          "loadFailed": "读取电脑端更新信息失败："
+        }
       }
     },
     "invalidYaml": {

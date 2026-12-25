@@ -20,6 +20,61 @@ const router = express.Router();
 router.use(createWebUpdateRouter());
 
 /**
+ * Restart PilotV without an HTTP req/res pair. Returns the restart mode
+ * ('docker' | 'supervisor' | 'direct') and schedules process exit; throws on
+ * failure so callers can surface the normalized message.
+ */
+export async function restartPilotV({
+  env = process.env,
+  spawnImpl = spawn,
+  exit = process.exit,
+  setTimeoutImpl = setTimeout,
+  requestSupervisorRestartImpl = requestSupervisorRestart,
+  resolveRestartCommandImpl = resolveRestartCommand,
+  isSupervisorRestartEnabledImpl = isSupervisorRestartEnabled,
+  projectRoot = PROJECT_ROOT,
+  platform = process.platform,
+} = {}) {
+  const isDocker = env.DOCKER === '1' || env.container === 'docker';
+
+  if (isDocker) {
+    setTimeoutImpl(() => exit(0), 500);
+    return 'docker';
+  }
+
+  if (isSupervisorRestartEnabledImpl(env)) {
+    requestSupervisorRestartImpl({ env });
+    setTimeoutImpl(() => exit(RESTART_EXIT_CODE), 500);
+    return 'supervisor';
+  }
+
+  // Local: spawn a replacement process detached from this one.
+  const restartCommand = await resolveRestartCommandImpl({ projectRoot, env });
+  const child = spawnImpl(restartCommand.command, restartCommand.args, {
+    cwd: projectRoot,
+    detached: true,
+    stdio: 'ignore',
+    env: { ...env },
+    windowsHide: platform === 'win32',
+  });
+
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      callback(value);
+    };
+    child.once('spawn', () => settle(resolve));
+    child.once('error', (spawnError) => settle(reject, spawnError));
+  });
+
+  child.unref();
+  setTimeoutImpl(() => exit(0), 500);
+  return 'direct';
+}
+
+/**
  * POST /api/update/restart
  * Restart PilotV. In supervised source runtimes the outer supervisor
  * relaunches the full process group; direct server runs fall back to
@@ -54,46 +109,19 @@ export function createRestartHandler({
     try {
       log('[update] Preparing replacement process and exit...');
 
-      const isDocker = env.DOCKER === '1' || env.container === 'docker';
-
-      if (isDocker) {
-        res.status(202).json(createAcceptedBody(req, 'docker'));
-        setTimeoutImpl(() => exit(0), 500);
-        return;
-      }
-
-      if (isSupervisorRestartEnabledImpl(env)) {
-        requestSupervisorRestartImpl({ env });
-        res.status(202).json(createAcceptedBody(req, 'supervisor'));
-        setTimeoutImpl(() => exit(RESTART_EXIT_CODE), 500);
-        return;
-      }
-
-      // Local: spawn a replacement process detached from this one.
-      const restartCommand = await resolveRestartCommandImpl({ projectRoot, env });
-      const child = spawnImpl(restartCommand.command, restartCommand.args, {
-        cwd: projectRoot,
-        detached: true,
-        stdio: 'ignore',
-        env: { ...env },
-        windowsHide: platform === 'win32',
+      const restartMode = await restartPilotV({
+        env,
+        spawnImpl,
+        exit,
+        setTimeoutImpl,
+        requestSupervisorRestartImpl,
+        resolveRestartCommandImpl,
+        isSupervisorRestartEnabledImpl,
+        projectRoot,
+        platform,
       });
 
-      await new Promise((resolve, reject) => {
-        let settled = false;
-        const settle = (callback, value) => {
-          if (settled) return;
-          settled = true;
-          callback(value);
-        };
-        child.once('spawn', () => settle(resolve));
-        child.once('error', (spawnError) => settle(reject, spawnError));
-      });
-
-      child.unref();
-
-      res.status(202).json(createAcceptedBody(req, 'direct'));
-      setTimeoutImpl(() => exit(0), 500);
+      res.status(202).json(createAcceptedBody(req, restartMode));
     } catch (caughtError) {
       const message = normalizeUpdateRuntimeError(caughtError);
       error(`[update] Restart failed: ${message}`);

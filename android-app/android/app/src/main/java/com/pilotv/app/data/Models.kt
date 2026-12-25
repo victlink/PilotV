@@ -58,6 +58,10 @@ data class Host(
     val lastProjectPath: String? = null,
     val notifyTasks: Boolean = true,
     val notifyApprovals: Boolean = true,
+    /** App 端升级模式："manual"=只在用户点「检查更新」时查；"auto"=连接后自动检查并提醒。 */
+    val updateMode: String = "auto",
+    /** auto 模式下已经提醒过的版本号，避免每次启动都重复弹窗。 */
+    val updateNotifiedVersion: String = "",
 ) {
     /** 按优先级排列的候选入口；老记录退化成单入口。 */
     val candidates: List<HostEndpoint>

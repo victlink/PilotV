@@ -24,6 +24,15 @@ beforeEach(() => {
     if (String(url).startsWith("/api/pilotv/pair/render.svg")) {
       return new Response("<svg/>", { status: 200, headers: { "content-type": "image/svg+xml" } });
     }
+    if (String(url) === "/api/pilotv/update-mode") {
+      return jsonResponse({ mode: "manual", modes: ["manual", "auto"] });
+    }
+    if (String(url) === "/api/update/info") {
+      return jsonResponse({ current: { tagName: "v2026.12.25", sourceSha: "a".repeat(40) } });
+    }
+    if (String(url) === "/api/update/status") {
+      return jsonResponse({ updateInProgress: false, currentUpdateId: null, lastUpdateResult: null });
+    }
     return jsonResponse({ state: "pending" });
   });
 });
@@ -55,5 +64,6 @@ describe("Web About page", () => {
     expect(await screen.findByAltText("settingsPage.about.appClient.qrAlt")).toBeTruthy();
     expect(screen.getByText("settingsPage.about.appClient.title")).toBeTruthy();
     expect(screen.getByText("settingsPage.about.appClient.releaseLink")).toBeTruthy();
+    expect(await screen.findByText("settingsPage.about.updateCard.title")).toBeTruthy();
   });
 });

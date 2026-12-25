@@ -4,6 +4,7 @@ import DesktopAboutSections from "./DesktopAboutSections";
 import { SettingsCard } from "../../shared/view";
 import { PILOTV_RELEASES_URL } from "../../../../lib/pilotvLinks";
 import AppClientPairCard from "./AppClientPairCard";
+import PilotVUpdateCard from "./PilotVUpdateCard";
 
 export type AboutSectionsProps = {
   title: string;
@@ -21,6 +22,7 @@ export default function AboutSections(props: AboutSectionsProps) {
         ? <DesktopAboutSections {...props} />
         : <WebAboutSections versionInfo={props.versionInfo} />}
       <AppClientPairCard />
+      <PilotVUpdateCard />
     </div>
   );
 }

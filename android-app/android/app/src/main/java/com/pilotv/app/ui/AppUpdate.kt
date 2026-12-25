@@ -1,6 +1,8 @@
 package com.pilotv.app.ui
 
 import android.content.Intent
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,12 +11,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -25,7 +29,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pilotv.app.BuildConfig
 import com.pilotv.app.data.AndroidUpdate
 import com.pilotv.app.data.AndroidUpdateInfo
@@ -53,6 +59,8 @@ fun AppUpdateDialog(repo: PilotVRepository, onDismiss: () -> Unit) {
 @Composable
 private fun AppUpdateContent(repo: PilotVRepository) {
     val context = LocalContext.current
+    val book by repo.book.collectAsStateWithLifecycle()
+    val activeHost = book.hosts.firstOrNull { it.id == book.activeId } ?: book.hosts.firstOrNull()
     var checking by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf<AndroidUpdateInfo?>(null) }
     var error by remember { mutableStateOf("") }
@@ -109,6 +117,24 @@ private fun AppUpdateContent(repo: PilotVRepository) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
+        if (activeHost != null) {
+            Spacer(Modifier.height(2.dp))
+            Text("升级模式", style = MaterialTheme.typography.titleSmall)
+            UpdateModeToggle(
+                mode = activeHost.updateMode,
+                onSelect = { repo.setUpdateMode(activeHost.id, it) },
+            )
+            Text(
+                if (activeHost.updateMode.equals("manual", ignoreCase = true))
+                    "手动模式：只有点「检查更新」才会查询新版本。"
+                else
+                    "自动模式：连接宿主后自动检查新版本并提醒，点一下即可下载安装。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(onClick = ::check, enabled = !checking && !downloading) {
                 if (checking) {
@@ -140,6 +166,33 @@ private fun AppUpdateContent(repo: PilotVRepository) {
         if (error.isNotBlank()) {
             Text(error, style = MaterialTheme.typography.bodySmall, color = RiskCritical)
         }
+    }
+}
+
+/** 手动 / 自动 升级模式的二选一切换。 */
+@Composable
+private fun UpdateModeToggle(mode: String, onSelect: (String) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        UpdateModeOption("手动", mode.equals("manual", ignoreCase = true), Modifier.weight(1f)) { onSelect("manual") }
+        UpdateModeOption("自动", !mode.equals("manual", ignoreCase = true), Modifier.weight(1f)) { onSelect("auto") }
+    }
+}
+
+@Composable
+private fun UpdateModeOption(label: String, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Surface(
+        modifier = modifier.clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) PilotOrange.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, if (selected) PilotOrange else MaterialTheme.colorScheme.outline),
+    ) {
+        Text(
+            label,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            textAlign = TextAlign.Center,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (selected) PilotOrange else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

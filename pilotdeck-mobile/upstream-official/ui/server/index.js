@@ -152,7 +152,11 @@ import {
 import { startPilotDeckConfigWatcher, stopPilotDeckConfigWatcher } from './services/pilotdeckConfigWatcher.js';
 import { getAlwaysOnDashboardEvents } from './services/always-on-events.js';
 import agentRoutes from './routes/agent.js';
-import updateRoutes from './routes/update.js';
+import updateRoutes, { restartPilotV } from './routes/update.js';
+import { sharedWebUpdateService } from './routes/webUpdate.js';
+import { createPilotVUpdateModeRouter } from './routes/pilotv-update-mode.js';
+import { createUpdateModeStore } from './services/updateModeStore.js';
+import { createUpdateAutoLoop } from './services/updateAutoLoop.js';
 import projectsRoutes, { WORKSPACES_ROOT, validateWorkspacePath } from './routes/projects.js';
 import projectTeamRoutes from './routes/project-team.js';
 import onboardingRoutes from './routes/onboarding.js';
@@ -445,6 +449,15 @@ app.locals.restartInstanceInfo = {
 };
 const server = http.createServer(app);
 
+// 电脑端（宿主）升级模式与后台自动更新：模式存 ~/.pilotdeck/update-settings.json，
+// 自动模式下定时检查并应用新版本后重启服务；手动模式下只有 /api/update/* 被调用才更新。
+const updateModeStore = createUpdateModeStore();
+const updateAutoLoop = createUpdateAutoLoop({
+    service: sharedWebUpdateService,
+    getMode: () => updateModeStore.getMode(),
+    restart: () => restartPilotV(),
+});
+
 const ptySessionsMap = new Map();
 const PTY_SESSION_TIMEOUT = 30 * 60 * 1000;
 const SHELL_URL_PARSE_BUFFER_LIMIT = 32768;
@@ -711,6 +724,13 @@ app.use('/api/usage', authenticateToken, createUsageRouter());
 // 挂在这里而不是网关：JWT 的签发密钥只在本进程里，网关不该持有它。
 app.use('/api/pilotv/pair', createPilotVPairRouter({
     serverName: process.env.PILOTV_SERVER_NAME || os.hostname(),
+}));
+
+// 电脑端升级模式：GET 读取 / PUT 切换 manual / auto。与 /api/pilotv/pair/* 一样属于
+// 后端自身能力，网关必须透传而不是当设备清单接口处理。
+app.use('/api/pilotv/update-mode', authenticateToken, createPilotVUpdateModeRouter({
+    store: updateModeStore,
+    onModeChanged: () => updateAutoLoop.kick(),
 }));
 
 // PilotV unified YAML config routes (protected)
@@ -3885,6 +3905,9 @@ async function startServer() {
                     // Start background memory scheduler for auto index/dream.
                     startMemoryScheduler();
 
+                    // Start PC-side auto-update loop (no-op while mode is manual).
+                    updateAutoLoop.start();
+
                     // Start server-side plugin processes for enabled plugins
                     startEnabledPluginServers().catch(err => {
                         console.error('[Plugins] Error during startup:', err.message);
@@ -3913,6 +3936,7 @@ async function startServer() {
                     await searchRoutes.close();
                     await computerUse.stop().catch(error => console.error('[computer-use] Shutdown:', error.message));
                     stopMemoryScheduler();
+                    updateAutoLoop.stop();
                     closeMemoryServices();
                     stopPilotDeckConfigWatcher();
                     await stopAllPlugins();

@@ -3,7 +3,11 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createWebUpdateService } from '../services/webUpdateService.js';
 
-export function createWebUpdateRouter(service = createWebUpdateService()) {
+// 整个进程共用一个更新服务：HTTP 路由和后台自动更新循环必须看到同一份
+// updateInProgress / lastUpdateResult 状态，否则后台能在手动更新时再次进入。
+export const sharedWebUpdateService = createWebUpdateService();
+
+export function createWebUpdateRouter(service = sharedWebUpdateService) {
   const router = express.Router();
   router.get('/context', (_req, res) => res.json({ projectRoot: realpathSync(fileURLToPath(new URL('../../../', import.meta.url))) }));
   router.get('/info', (_req, res) => res.json(service.info()));
