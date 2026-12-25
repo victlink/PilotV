@@ -59,6 +59,14 @@ class HostBookTest {
     }
 
     @Test
+    fun fallsBackToFirstHostWhenActiveIdIsMissing() {
+        val book = HostBook(hosts = listOf(host("a"), host("b")), activeId = "gone")
+        assertEquals("a", book.activeHost()?.id)
+        assertEquals("b", book.copy(activeId = "b").activeHost()?.id)
+        assertNull(HostBook().activeHost())
+    }
+
+    @Test
     fun highRiskMustGoBackToSourceSession() {
         assertTrue(Risk.of("high").requiresSourceSession)
         assertTrue(Risk.of("CRITICAL").requiresSourceSession)

@@ -37,9 +37,11 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pilotv.app.data.PilotVRepository
 import com.pilotv.app.service.EventService
+import com.pilotv.app.ui.HostPickerScreen
 import com.pilotv.app.ui.PairScreen
 import com.pilotv.app.ui.PilotVTheme
 import com.pilotv.app.ui.WebViewScreen
+import com.pilotv.app.ui.shortOrigin
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -132,6 +134,8 @@ private fun PilotVHost(
     val notice by repo.notice.collectAsStateWithLifecycle(initialValue = "")
     val snackbar = remember { SnackbarHostState() }
     var pairing by remember { mutableStateOf(false) }
+    var showHosts by remember { mutableStateOf(false) }
+    var pickerNotice by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(book.hosts.size) {
         if (book.hosts.isNotEmpty()) EventService.start(context, "已连接 ${book.hosts.size} 台宿主")
@@ -143,9 +147,7 @@ private fun PilotVHost(
         if (notice.isNotBlank()) snackbar.showSnackbar(notice)
     }
 
-    val activeHost = remember(book) {
-        book.hosts.firstOrNull { it.id == book.activeId } ?: book.hosts.firstOrNull()
-    }
+    val activeHost = remember(book) { book.activeHost() }
 
     // 给系统状态栏和软键盘留出空间：连接后也保留手机顶栏，不再让 Web 顶栏顶到屏幕上沿。
     Box(
@@ -154,31 +156,62 @@ private fun PilotVHost(
             .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.ime))
     ) {
         if (activeHost == null) {
+            // 一台宿主都没配过：直接进配对页打开扫描器，配对成功后自动进入 WebView。
             PairScreen(
                 repo = repo,
                 deviceName = deviceName,
-                onPaired = { pairing = false },
+                onPaired = {
+                    pairing = false
+                    showHosts = false
+                    pickerNotice = null
+                },
                 onCancel = null,
                 initialLink = deepLink,
                 onInitialLinkConsumed = onDeepLinkHandled,
             )
         } else {
-            androidx.compose.runtime.key(activeHost.id, activeHost.origin) {
-                WebViewScreen(
-                    host = activeHost,
+            if (showHosts) {
+                HostPickerScreen(
                     repo = repo,
+                    notice = pickerNotice,
+                    onSelected = {
+                        showHosts = false
+                        pickerNotice = null
+                    },
                     onAddHost = { pairing = true },
-                    onRepair = { pairing = true },
                 )
+            } else {
+                androidx.compose.runtime.key(activeHost.id, activeHost.origin) {
+                    WebViewScreen(
+                        host = activeHost,
+                        repo = repo,
+                        onAddHost = { pairing = true },
+                        onRepair = { pairing = true },
+                        onSwitchHost = {
+                            pickerNotice = null
+                            showHosts = true
+                        },
+                        onUnreachable = {
+                            // 活动宿主断联时不要把人困在错误页：直接展示设备列表，
+                            // 让用户切到其它已配对宿主（如另一台电脑）或重新扫码。
+                            pickerNotice = "「${activeHost.name.ifBlank { shortOrigin(activeHost.origin) }}」暂时连不上，请选择其他设备，或扫码添加新宿主。"
+                            showHosts = true
+                        },
+                    )
+                }
             }
-            // 扫码 / 添加宿主以整屏浮层盖在 WebView 上：取消后 Web 页面保持原状，
+            // 扫码 / 添加宿主以整屏浮层盖在当前页上：取消后原页面保持原状，
             // 配对成功则 activeHost 变更，key 触发重载到新宿主。
             if (pairing) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     PairScreen(
                         repo = repo,
                         deviceName = deviceName,
-                        onPaired = { pairing = false },
+                        onPaired = {
+                            pairing = false
+                            showHosts = false
+                            pickerNotice = null
+                        },
                         onCancel = { pairing = false },
                         initialLink = deepLink,
                         onInitialLinkConsumed = onDeepLinkHandled,

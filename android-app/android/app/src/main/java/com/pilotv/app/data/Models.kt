@@ -73,7 +73,10 @@ data class HostBook(
     val version: Int = 1,
     val hosts: List<Host> = emptyList(),
     val activeId: String? = null,
-)
+) {
+    /** 当前活动宿主；activeId 失效（被移除 / 旧数据）时回落到第一台，避免直接卡在配对页。 */
+    fun activeHost(): Host? = hosts.firstOrNull { it.id == activeId } ?: hosts.firstOrNull()
+}
 
 @Serializable
 data class PairNewResponse(

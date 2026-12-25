@@ -88,9 +88,15 @@ fun WebViewScreen(
     repo: PilotVRepository,
     onAddHost: () -> Unit,
     onRepair: () -> Unit,
+    /** 宿主入口全部不可达时返回设备列表，让用户切到其它已配对宿主。 */
+    onSwitchHost: () -> Unit = {},
+    /** 当前宿主自动探测失败时上抛一次，原生层可直接落到设备选择页。 */
+    onUnreachable: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val currentOnSwitchHost by rememberUpdatedState(onSwitchHost)
+    val currentOnUnreachable by rememberUpdatedState(onUnreachable)
     var endpoint by remember(host.id) { mutableStateOf<HostEndpoint?>(null) }
     var failed by remember(host.id) { mutableStateOf(false) }
     var failureDetail by remember(host.id) { mutableStateOf("") }
@@ -109,6 +115,7 @@ fun WebViewScreen(
             } else {
                 "已尝试：${tried.joinToString("、") { it.substringAfter("://") }}"
             }
+            currentOnUnreachable()
         } else {
             endpoint = picked
         }
@@ -128,7 +135,9 @@ fun WebViewScreen(
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(20.dp))
-            Button(onClick = { tried.clear(); attempt += 1 }) { Text("重试") }
+            Button(onClick = currentOnSwitchHost) { Text("选择其他设备") }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = { tried.clear(); attempt += 1 }) { Text("重试当前设备") }
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = onRepair) { Text("重新扫码配对") }
         }
@@ -246,6 +255,15 @@ fun WebViewScreen(
                             attempt += 1
                         }
                         webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                // 用户在 Web 设备选择器里切到别的设备时 URL 会带新的 ?d=，
+                                // 记回宿主记录，下次启动直接进这台而不是回到旧设备。
+                                val switched = deviceOriginFromWebUrl(url) ?: return
+                                if (switched != currentHost.deviceOrigin) {
+                                    scope.launch { repo.adoptDeviceOrigin(currentHost.id, switched) }
+                                }
+                            }
+
                             @SuppressLint("WebViewClientOnReceivedSslError")
                             override fun onReceivedSslError(
                                 view: WebView?,
@@ -437,6 +455,21 @@ private fun buildWebUrl(host: Host, endpoint: HostEndpoint): String {
     return if (host.deviceOrigin.isNotBlank()) {
         "$base/?d=${Uri.encode(host.deviceOrigin)}"
     } else base + "/"
+}
+
+/** 从 Web UI 当前 URL 的 `?d=` 参数取出设备源 origin；不是合法 http(s) 地址就忽略。 */
+internal fun deviceOriginFromWebUrl(url: String?): String? {
+    if (url.isNullOrBlank()) return null
+    val rawQuery = runCatching { java.net.URI(url).rawQuery }.getOrNull() ?: return null
+    val raw = rawQuery.split('&')
+        .firstOrNull { it == "d" || it.startsWith("d=") }
+        ?.substringAfter('=', "")
+        .orEmpty()
+    if (raw.isBlank()) return null
+    val decoded = runCatching {
+        java.net.URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
+    }.getOrNull() ?: return null
+    return decoded.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
 }
 
 @SuppressLint("SetJavaScriptEnabled")

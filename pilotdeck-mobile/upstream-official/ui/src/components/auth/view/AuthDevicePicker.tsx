@@ -7,7 +7,7 @@
 import DeviceSwitcher from '../../app-shell/DeviceSwitcher';
 import { getPilotVRuntime } from '../../app-shell/pilotvRuntime';
 
-export default function AuthDevicePicker() {
+export default function AuthDevicePicker({ hint }: { hint?: string } = {}) {
   const runtime = getPilotVRuntime();
   const currentName = runtime?.device?.name || runtime?.defaultName || '当前设备';
   const currentOrigin = runtime?.backend || '';
@@ -24,7 +24,7 @@ export default function AuthDevicePicker() {
       </div>
       <DeviceSwitcher compact />
       <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-        这台设备需要登录才能使用。登录不上也没关系，先切到别的设备继续。
+        {hint || '这台设备需要登录才能使用。登录不上也没关系，先切到别的设备继续。'}
       </p>
     </div>
   );

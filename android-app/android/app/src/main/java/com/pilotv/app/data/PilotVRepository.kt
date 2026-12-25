@@ -176,7 +176,7 @@ class PilotVRepository(context: Context) {
     @Volatile private var switchingEndpoint: Boolean = false
 
     val activeHost: Host?
-        get() = book.value.hosts.firstOrNull { it.id == book.value.activeId }
+        get() = book.value.activeHost()
 
     fun currentSocket(): EventSocket? = socket
 
@@ -256,6 +256,16 @@ class PilotVRepository(context: Context) {
         val changed = endpointIndex != chosenIndex
         endpointIndex = chosenIndex
         if (changed || socket == null) connect()
+    }
+
+    /**
+     * Web UI 内部切换设备（/?d=<设备源>）成功后，把新的设备源写回宿主记录。
+     * 否则下次冷启动仍按旧 deviceOrigin 打开，又回到已断联的那台。
+     */
+    suspend fun adoptDeviceOrigin(hostId: String, deviceOrigin: String): Unit = ioLock.withLock {
+        val host = bookState.value.hosts.firstOrNull { it.id == hostId } ?: return@withLock
+        if (host.deviceOrigin == deviceOrigin) return@withLock
+        publish(hostStore.patch(hostId) { it.copy(deviceOrigin = deviceOrigin) })
     }
 
     /**
@@ -620,25 +630,30 @@ class PilotVRepository(context: Context) {
         }
     }
 
-    fun setActiveHost(hostId: String) {
+    fun setActiveHost(hostId: String, onDone: () -> Unit = {}) {
         scope.launch {
-            endpointIndex = 0
-            switchingEndpoint = false
-            closeRoom()
-            socket?.close()
-            socket = null
-            client = null
-            _messages.value = emptyList()
-            _current.value = null
-            _approvals.value = emptyList()
-            _artifacts.value = emptyList()
-            _sessions.value = emptyList()
-            ioLock.withLock {
-                // 切宿主同样要 publish：connect() 紧接着读 activeHost，
-                // 只落盘不发布的话会拿旧宿主（或空书）去建连接。
-                publish(hostStore.setActive(hostId))
+            try {
+                endpointIndex = 0
+                switchingEndpoint = false
+                closeRoom()
+                socket?.close()
+                socket = null
+                client = null
+                _messages.value = emptyList()
+                _current.value = null
+                _approvals.value = emptyList()
+                _artifacts.value = emptyList()
+                _sessions.value = emptyList()
+                ioLock.withLock {
+                    // 切宿主同样要 publish：connect() 紧接着读 activeHost，
+                    // 只落盘不发布的话会拿旧宿主（或空书）去建连接。
+                    publish(hostStore.setActive(hostId))
+                }
+                connect()
+            } finally {
+                // 回调用于通知界面「activeHost 已切换完成」，Compose 状态只能在主线程改。
+                withContext(Dispatchers.Main) { onDone() }
             }
-            connect()
         }
     }
 

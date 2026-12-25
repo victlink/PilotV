@@ -1,9 +1,9 @@
 {
-  "versionName": "0.6.5",
-  "versionCode": 22,
+  "versionName": "0.6.6",
+  "versionCode": 23,
   "apk": "pilotv-android-latest.apk",
-  "sha256": "728c6796bfb44bedb8b97467d297de17439dc7de292afe7a7f65c4c8d2bd1ae0",
+  "sha256": "d0fed2af0196a166a1cb40c616e93cdf7a837d648790963fd3a9fd4533f7a0f8",
   "size": 2309659,
-  "notes": "新增「关于 → 应用与电脑端更新」入口：App 端可手动打开更新对话框并切换手动/自动升级；电脑端可检查/立即更新/重启服务，并支持切换手动/自动升级模式（自动模式下宿主后台定时检查并更新）",
+  "notes": "修复当前设备断联时 App 无法打开的问题：宿主不可达时自动进入设备选择页，可切换其它已配对宿主或扫码添加；Web 启动错误页也保留设备切换器，并在切换设备后记住新的设备选择。",
   "updatedAt": "2026-12-25"
 }

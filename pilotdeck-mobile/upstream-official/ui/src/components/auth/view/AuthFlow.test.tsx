@@ -45,7 +45,12 @@ beforeEach(() => {
   mocks.login.mockImplementation(async () => response(session));
   mocks.register.mockImplementation(async () => response(session));
 });
-afterEach(() => { cleanup(); localStorage.clear(); });
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  vi.unstubAllGlobals();
+  delete (window as unknown as { __PILOTV__?: unknown }).__PILOTV__;
+});
 
 describe('active authentication entry points', () => {
   it('opens the workspace without account setup or login in the default single-user mode', async () => {
@@ -127,6 +132,35 @@ describe('active authentication entry points', () => {
     mocks.user.mockImplementation(async () => response({ user: session.user }));
     fireEvent.click(screen.getByRole('button', { name: 'Restart' }));
     expect(await screen.findByText('workspace')).toBeTruthy();
+  });
+
+  it('shows the device switcher on startup failure so an offline device can be switched away from', async () => {
+    const marc = 'http://marc-pc.tail2b98e5.ts.net:3001';
+    const leo = 'http://leos-mac-studio.tail2b98e5.ts.net:3001';
+    mocks.status.mockImplementation(async () => response({ error: 'unavailable' }, 503));
+    (window as unknown as { __PILOTV__?: unknown }).__PILOTV__ = {
+      backend: marc,
+      device: { name: 'marc-pc', origin: marc },
+      source: 'query',
+      unknownDevice: false,
+      artifactsPerDevice: false,
+      defaultBackend: leo,
+      defaultName: 'leo-mac-studio',
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      devices: [
+        { name: 'marc-pc', origin: marc },
+        { name: 'leo-mac-studio', origin: leo },
+      ],
+      writable: true,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })));
+
+    await mount();
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    const select = await screen.findByLabelText('选择设备') as HTMLSelectElement;
+    expect(select.value).toBe(marc);
+    await waitFor(() =>
+      expect(Array.from(select.options).map(option => option.textContent)).toContain('leo-mac-studio'));
   });
 
   it('returns to login when the server rejects an expired session', async () => {
